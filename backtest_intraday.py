@@ -210,7 +210,7 @@ def main():
     parser.add_argument("--fee-bps", type=float, required=True, help="Estimated cost per side in basis points")
     parser.add_argument("--context", type=Path, help="JSON array of timestamped evidence records")
     parser.add_argument("--exit-policy", choices=("both", "fixed", "policy"), default="both",
-                        help="fixed keeps the legacy +2%/30-minute comparison; policy applies the sell rule")
+                        help="fixed keeps the legacy +2%%/30-minute comparison; policy applies the sell rule")
     args = parser.parse_args()
     evidence = json.loads(args.context.read_text(encoding="utf-8-sig")) if args.context else None
     if not math.isfinite(args.fee_bps) or not 0 <= args.fee_bps < 10_000:

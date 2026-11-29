@@ -1511,7 +1511,7 @@ def korean_intraday_leaders(market, app_key, app_secret):
     if body.get("rt_cd") != "0" or not isinstance(body.get("output"), list):
         raise RuntimeError("KIS 장중 거래대금 순위 응답 오류")
     ranked = select_intraday_leaders(body["output"], limit=30)
-    INTRADAY_RANK_QUOTES[market] = turnover_quote_rows(body["output"])
+    INTRADAY_RANK_QUOTES[market] = turnover_quote_rows(body["output"], market)
     dart_key = os.getenv("DART_API_KEY", "").strip()
     catalysts = []
     if dart_key:
