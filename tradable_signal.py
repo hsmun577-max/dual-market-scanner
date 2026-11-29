@@ -6,6 +6,7 @@ import asset_regime
 from entry_policy import reward_check, score_floor
 from catalyst_track import entry_gate
 from exit_policy import classify_asset, exit_policy_for
+from plan_rule import block_rule, shared_parts
 from rebound_track import entry_state as rebound_entry_state
 from early_entry_track import entry_state as early_entry_state
 
@@ -272,7 +273,7 @@ TRACK_LABELS = {
 }
 
 
-def plan_line(plan):
+def plan_line(plan, rule=None):
     """One compact entry for a conditional plan that could not be confirmed yet.
 
     The short form the owner asked for on 2026-11-25: the name, what the news was, and
@@ -306,13 +307,14 @@ def plan_line(plan):
         price_line.append(f"매수 {band[0]}")
     take_profit = plan.get('take_profit_pct')
     if isinstance(take_profit, (int, float)) and not isinstance(take_profit, bool):
-        price_line.append(f"목표 +{take_profit:.0%}(5거래일)")
+        if rule is None or not rule.covers_target(take_profit):
+            price_line.append(f"목표 +{take_profit:.0%}(5거래일)")
         if isinstance(target, (int, float)):
             price_line.append(f"강세 참고 {text(target)}")
     elif isinstance(target, (int, float)):
         price_line.append(f"참고 {text(target)}")
     stop = plan.get('stop_pct')
-    if isinstance(stop, (int, float)):
+    if isinstance(stop, (int, float)) and (rule is None or not rule.covers_stop(stop)):
         price_line.append(f"손절 −{stop:.0%}")
     if price_line:
         lines.append('  ' + ' · '.join(price_line))
@@ -327,6 +329,12 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
     lines=[*([*regime_lines,''] if regime_lines else []),*sector_lines,*([*market_note] if market_note else []),'']
     if ready:
         lines.append(f'🟢 매수 신호 · {at:%m/%d %H:%M:%S} KST')
+        # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말한다(2026-11-30 지시:
+        # "매수계획에 목표6 손절3이건 공통이니까 한번만 적어").
+        plan_rule = block_rule([(row.get('take_profit_pct'), row.get('stop_pct'))
+                                for row in ready[:5]])
+        if plan_rule:
+            lines.append(plan_rule.text())
         for row in ready[:5]:
             code = str(row.get('symbol','')).split('.')[0]
             target = row.get('bull_target') or row.get('base_target')
@@ -336,10 +344,20 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
                 until = None
             if row.get('track')=='early_entry':
                 # The early entry is a limit 1% under the session's own open.
-                lines.extend(['',f"• {row['name']} ({code}) · 단기 상승 초입 · 종합 {row.get('score', 0):.1f}",
-                    f"  시가 −1% 지정가 {row['entry_limit']:,.0f}원 (시가 {row['day_open']:,.0f}원) · 추격 없음",
-                    f"  목표 +{row['take_profit_pct']:.0%} · 손절 −{row['stop_pct']:.0%} · 5거래일 보유"
-                    + (f" · {until}까지" if until else ""), *tighter_stock_stop_warning(row)])
+                head=f"• {row['name']} ({code}) · 단기 상승 초입 · 종합 {row.get('score', 0):.1f}"
+                limit_line=(f"  시가 −1% 지정가 {row['entry_limit']:,.0f}원 (시가 {row['day_open']:,.0f}원) · 추격 없음")
+                rule_parts = shared_parts(plan_rule, row['take_profit_pct'], row['stop_pct'],
+                                          f"목표 +{row['take_profit_pct']:.0%}",
+                                          f"손절 −{row['stop_pct']:.0%}")
+                if plan_rule is None:
+                    rule_parts.append('5거래일 보유')
+                if rule_parts:
+                    lines.extend(['',head,limit_line,
+                        '  ' + ' · '.join(rule_parts + ([f"{until}까지"] if until else [])),
+                        *tighter_stock_stop_warning(row)])
+                else:
+                    lines.extend(['',head,limit_line + (f" · {until}까지" if until else ""),
+                        *tighter_stock_stop_warning(row)])
                 continue
             if row.get('track')=='rebound':
                 # A rebound entry has no +6% target and no -2% stop on purpose.
@@ -348,10 +366,12 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
                     + (f" · {until}까지" if until else "")])
                 continue
             evidence=row.get('catalyst') or {}
+            price_parts=[f"매수 {row['entry_limit']:,.0f}원",f"목표 {target:,.0f}원"]
+            if plan_rule is None or not plan_rule.covers_stop(row['stop_pct']):
+                price_parts.append(f"손절 −{row['stop_pct']:.0%}")
             lines.extend(['',f"• {row['name']} ({code}) · 종합 {row['score']:.1f}",
                 *([f"  호재: {evidence['summary']}"] if evidence.get('summary') else []),
-                f"  매수 {row['entry_limit']:,.0f}원 · 목표 {target:,.0f}원 · 손절 −{row['stop_pct']:.0%}"
-                + (f" · {until}까지" if until else ""),
+                '  ' + ' · '.join(price_parts) + (f" · {until}까지" if until else ""),
                 *([f"  눌림 지지 {row['pullback_support']:,.0f}원 · 기준 손절가 {row['stop_price']:,.0f}원"]
                   if row.get('pullback_support') else []),
                 *tighter_stock_stop_warning(row)])
@@ -359,7 +379,8 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
             from telegram_text import rest_note
             lines.append(f"   {rest_note(len(ready), 5)} (분석자료 참고)")
         lines.append('')
-        lines.append('※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
+        lines.append('※ 급등 시 트레일링 보유 · 실제 체결가 기준' if plan_rule
+                     else '※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
     elif any(row.get('reason')=='waiting_for_entry_price' for row in signals):
         lines.extend([f'🟡 매수 대기 · {at:%m/%d %H:%M} KST','분석 조건 충족 · 현재 호가가 매수 상한 초과'])
     elif evaluation.get('decision_completed',0)>0 and not signals:
@@ -375,7 +396,12 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
         lines.extend([f'🟡 조건부 계획 · {at:%m/%d %H:%M} KST',
                       '지금 체결 기준 미확인 · 매수 신호 아님'])
         shown = [plan for plan in (plans or [])][:5]
-        lines.extend(['', *[plan_line(plan) for plan in shown]] if shown else
+        # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말한다(2026-11-30 지시).
+        plan_rule = block_rule([(plan.get('take_profit_pct'), plan.get('stop_pct'))
+                                for plan in shown])
+        if plan_rule:
+            lines.append(plan_rule.text())
+        lines.extend(['', *[plan_line(plan, plan_rule) for plan in shown]] if shown else
                      ['실시간 호가·가격 조건 미확인 또는 미충족'])
         if len(plans or []) > 5:
             from telegram_text import rest_note
