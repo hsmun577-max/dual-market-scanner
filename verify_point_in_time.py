@@ -3,7 +3,7 @@ from collections import Counter
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
-import json,os,subprocess
+import json,os,shutil,subprocess
 import exchange_calendars
 import requests
 import yfinance as yf
@@ -22,6 +22,9 @@ def gh(*args):
 
 def download(run,artifact):
     folder=ROOT/str(run)/artifact
+    # gh는 이미 있는 파일을 덮어쓰지 않고 'file exists'로 실패한다. 같은 작업공간에서 두 번
+    # 돌리면 모든 세션이 artifact_unavailable로 둔갑했으므로(2026-11-29 실측) 먼저 비운다.
+    if folder.exists():shutil.rmtree(folder,ignore_errors=True)
     code,_=gh('run','download',str(run),'--name',artifact,'--dir',str(folder))
     return folder if code==0 else None
 
@@ -70,6 +73,9 @@ def archived_coverage():
     archives=successful_runs()
     sessions=SESSIONS or sorted(archives)
     for day in sessions:
+        # 스캔 산출물의 키는 실행이 만들어진 KST 날짜다. 00:00 KST 스캔은 토요일 몫으로
+        # 남으므로, 세션이 아닌 날짜는 previous_session에서 예외가 난다(2026-11-28 실측).
+        if not cal.is_session(day): continue
         run=archives.get(day)
         previous=cal.previous_session(day).strftime('%Y-%m-%d')
         cutoff=datetime.fromisoformat(day+'T08:50:00').replace(tzinfo=KST)

@@ -1371,16 +1371,6 @@ def telegram_candidate_line(item):
             + reference_note(preopen) + quote_note(item))
 
 
-def _nonchart_catalyst_line(item):
-    """후보 아래에 붙는 공시 촉매 한 줄 — 없으면 빈 문자열.
-
-    공시 촉매가 붙은 후보는 목록 위로 올라오고(``send_telegram_summary``의 정렬), 근거를
-    한 줄로 보여 준다. 점수·계획은 그대로다(검증: 연 23건, 해별 부호 불안정 → 표시만).
-    """
-    from nonchart_evidence import catalyst_line
-    return catalyst_line(item)
-
-
 CAVEAT_LABELS = {
     "valuation_outlook": "밸류에이션", "sector_pressure": "업종 수급", "events": "이벤트",
     "unread_event_bodies": "기사 본문", "cash_flow_quality": "현금흐름",
