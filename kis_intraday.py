@@ -32,6 +32,7 @@ from candidate_selection import (INVERSE_BENCHMARKS, instrument_rejection_reason
 from theme_sectors import sector_section, theme_membership, theme_sector_snapshot
 from telegram_text import rest_note, split_telegram_text
 from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
+from plan_rule import block_rule, shared_parts
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -2204,25 +2205,42 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
             if incomplete:lines.append(f"자료 부족 {incomplete}종목 제외")
         else:
             lines.append("매수 판정 보류 · 분석자료 미확인" if incomplete else "매수 조건 충족 종목 없음")
+    # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말한다(2026-11-30 지시:
+    # "매수계획에 목표6 손절3이건 공통이니까 한번만 적어").
+    plans = []
     for symbol, _ratio, _spread, _price, entry_limit, _stop, _projection in confirmed[:5]:
         ticker = symbol[4:] if overseas else symbol
         name = US_SYMBOL_NAMES.get(ticker, ticker) if overseas else (
             KR_SYMBOL_NAMES.get(symbol+".KS") or KR_SYMBOL_NAMES.get(symbol+".KQ") or symbol)
         forecast = companies[symbol]["forecast"]
-        limit = floor_order_price(entry_limit, overseas=overseas,
-                                  fund=intraday_asset_class(symbol, overseas, companies.get(symbol)) == 'fund')
-        entry_label = "$" + f"{limit:,.2f}" if overseas else f"{limit:,.0f}원"
-        upside = forecast["bull_price"]
+        fund = intraday_asset_class(symbol, overseas, companies.get(symbol)) == 'fund'
+        limit = floor_order_price(entry_limit, overseas=overseas, fund=fund)
         # 목표는 매도 규칙(+6% · 5거래일)이다. 예측 시나리오(bull)는 참고로만 붙는다
         # (장전 조건부 계획과 같은 기준 — 2026-11-26 전수점검 2항).
         policy = exit_policy_for(dict(symbol=symbol, name=name,
                                       company_analysis=companies.get(symbol)))
+        plans.append(dict(ticker=ticker, name=name, forecast=forecast, limit=limit,
+                          policy=policy, upside=forecast["bull_price"], fund=fund))
+    plan_rule = block_rule([(item['policy'].take_profit_pct, item['policy'].stop_pct)
+                            for item in plans])
+    if plan_rule:
+        lines.append(plan_rule.text())
+    for item in plans:
+        policy = item['policy']
+        entry_label = "$" + f"{item['limit']:,.2f}" if overseas else f"{item['limit']:,.0f}원"
+        upside = item['upside']
         scenario = (f" · 강세 참고 ${upside:,.2f}" if overseas else f" · 강세 참고 {upside:,.0f}원") \
             if isinstance(upside, (int, float)) and not isinstance(upside, bool) else ""
-        lines.extend(["", f"• {name} ({ticker}) · 종합 {forecast['composite_score']:.1f}",
-                      f"  매수 상한 {entry_label} · 목표 +{policy.take_profit_pct:.0%} · 손절 −{policy.stop_pct:.0%}"
+        rule_parts = shared_parts(plan_rule, policy.take_profit_pct, policy.stop_pct,
+                                  f"목표 +{policy.take_profit_pct:.0%}",
+                                  f"손절 −{policy.stop_pct:.0%}")
+        lines.extend(["", f"• {item['name']} ({item['ticker']})"
+                      + (" · ETF" if item['fund'] else '')
+                      + f" · 종합 {item['forecast']['composite_score']:.1f}",
+                      f"  매수 상한 {entry_label}" + "".join(f" · {part}" for part in rule_parts)
                       + scenario,
-                      f"  {(closes+timedelta(seconds=30)):%H:%M:%S}까지 재확인 · 5거래일 보유"])
+                      f"  {(closes+timedelta(seconds=30)):%H:%M:%S}까지 재확인"
+                      + ("" if plan_rule else " · 5거래일 보유")])
     if len(confirmed) > 5:
         lines.append(f"   {rest_note(len(confirmed), 5)} (분석자료 참고)")
     if urgent:

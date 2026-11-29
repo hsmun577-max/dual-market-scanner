@@ -25,6 +25,7 @@ from company_forecast import build_company_forecast
 from delivery_policy import delivery_status
 from exit_policy import (DEFAULT_EXIT_POLICY, FUND_STOP_PCT, STOCK_STOP_PCT,
                          exit_policy_for, policy_snapshot)
+from plan_rule import block_rule, shared_parts
 import yfinance as yf
 
 KR_SYMBOL_NAMES = {
@@ -1223,7 +1224,7 @@ def telegram_rebound_line(item):
             + f"  {entry} · 5일 보유 · 갭하락 −1%면 취소" + quote_note(item))
 
 
-def telegram_early_entry_line(item):
+def telegram_early_entry_line(item, rule=None):
     """An early entry in the short form: why this name, then the open −1% limit.
 
     The study's entry is a resting limit 1% under the next session's open (+0.530% over 5
@@ -1261,11 +1262,17 @@ def telegram_early_entry_line(item):
     if qualifier:
         numbers.append(qualifier)
     policy = exit_policy_for(item)
+    # 블록 공통 줄이 보유 기간과 손절을 이미 말하면 계획 줄에는 그 값이 다른 경우만 남긴다.
+    if rule is None:
+        rule_words = ["5거래일 보유", f"손절 −{policy.stop_pct:.0%}"]
+    else:
+        rule_words = [] if rule.covers_stop(policy.stop_pct) else [f"손절 −{policy.stop_pct:.0%}"]
     heading = (f"• {name} ({code}) · 종합 {score:.1f} · 단기 상승 초입" if score is not None
                else f"• {name} ({code}) · 단기 상승 초입")
     return (heading + "\n"
             + ("  " + " · ".join(numbers) + "\n" if numbers else "")
-            + f"  {limit_line} · 5거래일 보유 · 손절 −{policy.stop_pct:.0%} · 미체결 시 추격 없음"
+            + f"  {limit_line}" + "".join(f" · {word}" for word in rule_words)
+            + " · 미체결 시 추격 없음"
             + quote_note(item))
 
 
@@ -1314,14 +1321,36 @@ def scenario_note(bull_target, overseas=False):
     return f" · 강세 참고 {bull_target:,.2f}$" if overseas else f" · 강세 참고 {bull_target:,.0f}원"
 
 
-def telegram_candidate_line(item):
+def _exit_rule_text(rule, exit_policy):
+    """' · 목표 +6%(5거래일) · 손절 −3%' — 블록 공통 줄이 이미 말한 것은 뺀다."""
+    parts = shared_parts(rule, exit_policy.take_profit_pct, exit_policy.stop_pct,
+                         plan_target_line(exit_policy),
+                         f"손절 −{exit_policy.stop_pct:.0%}")
+    return "".join(f" · {part}" for part in parts)
+
+
+def _plan_rows(rows):
+    """계획 줄에 목표·손절이 붙는 후보만 — 공통 기준 줄은 이 후보들만 본다."""
+    shown = []
+    for item in rows:
+        if (item.get('preopen_signal') or {}).get('status') == 'conditional_buy':
+            shown.append(item)
+            continue
+        signal = item.get('signal') or {}
+        if (signal.get('confirmed') is True and signal.get('entry_limit') is not None
+                and (item.get('advance_signal') or {}).get('status') != 'advance_candidate'):
+            shown.append(item)
+    return shown
+
+
+def telegram_candidate_line(item, rule=None):
     forecast = item.get("company_forecast", {})
     signal = item.get("signal", {})
     preopen = item.get('preopen_signal', {})
     if preopen.get('track') == 'rebound':
         return telegram_rebound_line(item)
     if preopen.get('track') == 'early_entry':
-        return telegram_early_entry_line(item)
+        return telegram_early_entry_line(item, rule)
     conditional = preopen.get('status') == 'conditional_buy'
     entry = preopen.get('entry_limit') if conditional else signal.get("entry_limit")
     score = forecast.get("composite_score")
@@ -1360,13 +1389,13 @@ def telegram_candidate_line(item):
             basis_line=f"  호재: {evidence['summary']}" + (f' ({when})' if when else '') + '\n'
         return (f"• {name} ({code}) · 종합 {score:.1f} · {heading}{kind}\n"
                 f"{basis_line}"
-                f"  매수 {entry_zone} · {plan_target_line(exit_policy)}"
-                f" · 손절 −{exit_policy.stop_pct:.0%}"
+                f"  매수 {entry_zone}"
+                + _exit_rule_text(rule, exit_policy)
                 + scenario_note(upside, overseas) + reference_note(preopen) + quote_note(item))
     return (f"• {name} ({code}) · {label}{kind} · 종합 {score:.1f}\n"
             f"{_nonchart_catalyst_line(item)}"
-            f"  매수 상한 {entry_label} · {plan_target_line(exit_policy)}"
-            f" · 손절 −{exit_policy.stop_pct:.0%}"
+            f"  매수 상한 {entry_label}"
+            + _exit_rule_text(rule, exit_policy)
             + (scenario_note(upside, overseas) if conditional else '')
             + reference_note(preopen) + quote_note(item))
 
@@ -1713,6 +1742,12 @@ def send_telegram_summary(report):
         report.get('buy_evaluation', {}).get('completed') is True
         or report.get('buy_evaluation', {}).get('decision_completed', 0) > 0) else '🟡 분석 상태'
     lines.extend(["", heading])
+    # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말하고, 계획 줄에서는 뺀다
+    # (2026-11-30 지시: "매수계획에 목표6 손절3이건 공통이니까 한번만 적어").
+    plan_rule = block_rule([(policy.take_profit_pct, policy.stop_pct)
+                            for policy in map(exit_policy_for, _plan_rows(confirmed[:5]))])
+    if plan_rule:
+        lines.append(plan_rule.text())
     if not confirmed:
         evaluation=evaluation_view(report, market)
         if rebound:
@@ -1740,7 +1775,7 @@ def send_telegram_summary(report):
         from catalyst_track import MIN_ENTRY_VOLUME_RATIO
         lines.append(f"확정 공시 근거 · 장초반 시가 아래·거래량 {MIN_ENTRY_VOLUME_RATIO:.1f}배 미달이면 진입 안 함")
     for item in confirmed[:5]:
-        lines.append(telegram_candidate_line(item))
+        lines.append(telegram_candidate_line(item, plan_rule))
     if len(confirmed) > 5:
         lines.append(f"   {rest_note(len(confirmed), 5)} (분석자료 참고)")
     if rebound:
@@ -1803,7 +1838,9 @@ def send_telegram_summary(report):
     # 계획마다 반복되던 문단을 여기 한 줄씩으로 모았다.
     notes = []
     if conditional_rows:
-        notes.append("※ 익절 +6% · 급등 시 트레일링 보유 · 손절은 실제 체결가 기준")
+        # 공통 기준 줄이 목표 +6%를 이미 말한다 — 여기서는 트레일링과 체결가 기준만 남긴다.
+        notes.append("※ 급등 시 트레일링 보유 · 손절은 실제 체결가 기준" if plan_rule
+                     else "※ 익절 +6% · 급등 시 트레일링 보유 · 손절은 실제 체결가 기준")
     # 리스크 공시로 배제한 종목은 조용히 사라지지 않는다 — 왜 후보에 없는지를 한 줄로 남긴다.
     from nonchart_evidence import risk_exclusion_line
     risk_line = risk_exclusion_line(

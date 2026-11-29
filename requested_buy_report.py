@@ -15,6 +15,7 @@ from industry_flow import snapshot,format_report,Client
 from telegram_text import split_telegram_text
 from execution_quotes import execution_quote
 from tradable_signal import analysis_ready,validate_entry,format_requested_report
+from exit_policy import exit_policy_for
 import asset_regime
 
 KST=ZoneInfo('Asia/Seoul')
@@ -115,6 +116,8 @@ def main():
             composite_score=(row.get('company_forecast') or {}).get('composite_score'),
             catalyst_summary=(plan.get('catalyst') or {}).get('summary'),
             take_profit_pct=plan.get('take_profit_pct'),
+            # 손절은 %만 공통 기준 줄이 말하므로 계획에도 실어 보낸다(2026-11-30).
+            stop_pct=exit_policy_for(row).stop_pct,
             bull_target=(row.get('company_forecast') or {}).get('bull_price'),
             hold_reason=reason_by_symbol.get(row['symbol']),
             live_quote=row.get('live_quote')))
