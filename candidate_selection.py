@@ -18,8 +18,10 @@ MIN_DEMAND_VOLUME_RATIO = 1.2
 MIN_EXPANSION_VOLUME_RATIO = 1.8
 SPECIAL_SECURITY = re.compile(
     r"스팩|애퀴지션|우선주|유닛|워런트|\b(?:spac|acquisition|preferred|warrants?|units?)\b", re.I)
+# '국고채'·'국공채'·'특수채'·'전단채'는 '국채'를 포함하지 않아 이 목록을 빠져나갔다(2026-11-30
+# 점검: 471230 KODEX 국고채10년액티브가 10:56 스캔에서 국내 유일 'eligible'로 남았다).
 CASH_OR_BOND = re.compile(
-    r"머니마켓|KOFR|CD(?:\d|금리)|단기금리|단기채|채권|국채|회사채|통안채|"
+    r"머니마켓|KOFR|CD(?:\d|금리)|단기금리|단기채|채권|국채|국고채|국공채|특수채|전단채|회사채|통안채|"
     r"\b(?:treasury|treasuries|bonds?|money market|ultrashort|floating rate|"
     r"variable rate|t-bills?|clo)\b|\b1-3M\b|"
     # 표기 변형으로 빠져나간 미국 채권·만기매칭형 ETF. iShares iBonds는 'Bonds'가 단어 경계로

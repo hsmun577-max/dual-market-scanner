@@ -56,6 +56,13 @@ def main():
     import scanner
     local=datetime.now(ZoneInfo('America/New_York' if market=='US' else 'Asia/Seoul'))
     report['sectors']=scanner.sector_flow_snapshot(market,local)
+    # 지수만 다시 읽는다. 스캔이 15:40에 돌아 지수 봉이 아직 없었으면(2026-11-30: 지수 11-26,
+    # 종목 11-27) 장전 판정이 하루 전 국면으로 나간다. 실패해도 스캔 값을 그대로 쓴다.
+    try:
+        refresh=scanner.refresh_market_index(report,market)
+        print('MARKET_INDEX_REFRESH='+json.dumps(refresh,ensure_ascii=False),flush=True)
+    except Exception as exc:
+        print('Market index refresh unavailable: '+type(exc).__name__,flush=True)
     # 직전 전 종목 스캔이 계산해 둔 미국 세부 테마(간밤 미국장)는 아래에서 자기 시장 것만
     # 다시 만들기 전에 붙잡아 둔다. 국내 장전 블록의 '미국 연동' 맥락이 이 값이다.
     overnight_us_themes=[row for row in report.get('theme_sectors') or []
