@@ -7,6 +7,7 @@ from entry_policy import reward_check, score_floor
 from catalyst_track import entry_gate
 from exit_policy import classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
+import today_buy
 from rebound_track import entry_state as rebound_entry_state
 from early_entry_track import entry_state as early_entry_state
 
@@ -324,11 +325,19 @@ def plan_line(plan, rule=None):
 def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans=None,
                             market_note=None,plan_total=None):
     ready=[row for row in signals if row.get('trade_ready') is True]
+    # 당일 매수 종목: 지금 체결 조건을 통과한 신호가 먼저고, 없으면 오늘 계획을 쓴다.
+    # 머리에 한 줄 요약, 종목 줄에는 배지(2026-12-01 지시: "당일매수한종목은 눈에잘띄게").
+    today_entries=today_buy.signals([
+        (today_buy.code_for(row.get('symbol')), row.get('name'))
+        for row in (ready or plans or [])])
+    today_summary=today_buy.summary_line(today_entries)
     # 알림 최상단: 지금 상승 흐름 · 시장 분위기 · (바뀌었으면) 흐름 변화.
     regime_lines=asset_regime.header_lines(regime)
     lines=[*([*regime_lines,''] if regime_lines else []),*sector_lines,*([*market_note] if market_note else []),'']
     if ready:
         lines.append(f'🟢 매수 신호 · {at:%m/%d %H:%M:%S} KST')
+        if today_summary:
+            lines.append(today_summary)
         # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말한다(2026-11-30 지시:
         # "매수계획에 목표6 손절3이건 공통이니까 한번만 적어").
         plan_rule = block_rule([(row.get('take_profit_pct'), row.get('stop_pct'))
@@ -395,6 +404,8 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
         # the analysis did produce plans. They are printed as plans, never as a signal.
         lines.extend([f'🟡 조건부 계획 · {at:%m/%d %H:%M} KST',
                       '지금 체결 기준 미확인 · 매수 신호 아님'])
+        if today_summary:
+            lines.append(today_summary)
         shown = [plan for plan in (plans or [])][:5]
         # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말한다(2026-11-30 지시).
         plan_rule = block_rule([(plan.get('take_profit_pct'), plan.get('stop_pct'))
@@ -414,4 +425,4 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
     if evaluation.get("risk_disclosure_exclusions"):
         from nonchart_evidence import risk_exclusion_line
         lines.extend(["", risk_exclusion_line(evaluation["risk_disclosure_exclusions"])])
-    return '\n'.join(lines)
+    return today_buy.mark_text('\n'.join(lines), today_entries)

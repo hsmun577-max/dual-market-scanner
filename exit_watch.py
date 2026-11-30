@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from exit_policy import FUND_STOP_PCT, ExitTracker, exit_policy_for
 from theme_sectors import session_progress
+import today_buy
 
 KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
@@ -217,9 +218,16 @@ def format_block(rows, at=None, limit=5):
     if not rows:
         return []
     at = at or datetime.now(KST)
-    ordered = sorted(rows, key=lambda row: (row.get("status") != "open",
+    # 오늘 계획으로 산 종목은 목록 맨 위에 두고 배지를 붙인다(2026-12-01 지시). 진입가를
+    # 가정한 계산이라는 머리줄은 그대로다.
+    today_entries = today_buy.position_entries(rows, at)
+    ordered = sorted(rows, key=lambda row: (not today_buy.is_today_position(row, at),
+                                            row.get("status") != "open",
                                             -(row.get("current_return_pct") or 0)))
     lines = [f"{HEADING} · {at:%m/%d %H:%M} KST"]
+    today_summary = today_buy.summary_line(today_entries)
+    if today_summary:
+        lines.append(today_summary)
     for row in ordered[:limit]:
         market = row.get("market")
         code = str(row.get("symbol") or "").split(".")[0]
@@ -246,7 +254,7 @@ def format_block(rows, at=None, limit=5):
     if len(rows) > limit:
         lines.append(f"   외 {len(rows) - limit}건")
     lines.append(FOOTNOTE)
-    return lines
+    return today_buy.mark_lines(lines, today_entries)
 
 
 def watch(report, market=None, now=None, downloader=None, limit=5, max_age_days=5):
