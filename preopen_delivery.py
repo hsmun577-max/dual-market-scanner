@@ -70,6 +70,14 @@ def main():
     except Exception as exc:  # 테마 집계 실패가 장전 알림 자체를 막지 않는다
         print('Theme sectors unavailable: '+type(exc).__name__,flush=True)
     scanner.prepare_selected_analysis(report)
+    # 지수만 다시 읽는다. 스캔이 15:40에 돌아 지수 봉이 아직 없었으면(2026-11-30: 지수 11-26,
+    # 종목 11-27) 장전 판정이 하루 전 국면으로 나간다. 분석 대상의 지표는 회사 분석 단계가 다시
+    # 계산하므로, 그 뒤에 손다. 실패해도 스캔 값을 그대로 쓴다.
+    try:
+        refresh=scanner.refresh_market_index(report,market)
+        print('MARKET_INDEX_REFRESH='+json.dumps(refresh,ensure_ascii=False),flush=True)
+    except Exception as exc:
+        print('Market index refresh unavailable: '+type(exc).__name__,flush=True)
     import exchange_calendars
     from preopen_signals import evaluate_preopen
     cal=exchange_calendars.get_calendar('XNYS' if market=='US' else 'XKRX')

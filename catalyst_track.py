@@ -69,6 +69,15 @@ CATALYST_FRESH_HOURS_BY_KIND = {
 # demand floor the daily selection uses.
 MIN_ENTRY_VOLUME_RATIO = MIN_DEMAND_VOLUME_RATIO
 LABEL = "[실적·호재 촉매]"
+# 촉매 계획의 매수 상한. 잠정실적·실적 헤드라인은 전일 종가 위를 사지 않는다(시장이 그
+# 숫자를 이미 반영해 시가를 정했고, 10년 백테스트에서 그런 계획의 기대값이 0이었다). 반면
+# 공급계약·임상·기술이전·정책 뉴스 같은 비실적 촉매는 갭업해 미체결로 사라진 계획이
+# +3.27%(승률 61.0%)였다 — 2026-11-30 10년 백테스트(2,210계획): +2% 체결률 88.7%, 계획당
+# 기대값 +0.30% → +0.39%, 잠정실적 촉매만 −0.04%. 그래서 비실적 촉매에만 전일 종가
+# 대비 +2%까지 매수 상한을 연다(혜선 님 선택 2026-11-30 "공급계약·임상만 갭업 +2% 허용").
+NON_EARNINGS_CHASE_ALLOWANCE_PCT = 2.0
+# 체결 규칙은 그대로 둔다: 이 밴드는 진입가만 열고, 트레일링 청산·−3% 손절·5거래일
+# 만기는 `exit_policy`가 정한 그대로다(+6%/−3% 고정 브래킷으로 바꾸면 기대값이 깎인다).
 
 _QUANTIFIED = re.compile(r"\d[\d,]*(?:\.\d+)?\s*(?:%|％|억|조|원|건|대|톤|명)")
 _EARNINGS_WORDS = re.compile(r"영업이익|영업익|매출액|매출|순이익|당기순익|어닝|실적|"
@@ -329,6 +338,28 @@ def confirmed_news(company, at, market=None, hours=None):
                     source_name=event.get("source") or "기사",
                     metrics={}, basis="headline figure in a body that was read")
     return None
+
+
+def is_earnings_catalyst(evidence):
+    """실적이 재료인가 — 그렇다면 매수 상한은 전일 종가다.
+
+    촉매 종류는 `kind`로 갈리지만(`confirmed_news`는 계약 기사일 수도, 실적 기사일 수도 있다),
+    매수 밴드를 정하는 것은 기사의 형식이 아니라 내용이다. 잠정실적 공시와 '영업익 253% 급증'
+    같은 실적 헤드라인은 시장이 그 숫자를 이미 반영해 시가를 정하므로 전일 종가 위를 사지
+    않는다(10년 백테스트 기대값 −0.04%). 공급계약·임상은 갭업 체결로 연다(+2%, +0.55~+0.64%).
+    """
+    evidence = evidence or {}
+    kind = str(evidence.get("kind") or "")
+    if kind == "earnings_surprise":
+        return True
+    if kind == "confirmed_news":
+        return bool(_EARNINGS_WORDS.search(str(evidence.get("summary") or "")))
+    return False
+
+
+def entry_ceiling_pct(evidence):
+    """전일 종가 위로 매수 상한을 여는 폭(%): 비실적 촉매만 +2%, 나머지는 0."""
+    return 0.0 if is_earnings_catalyst(evidence) else NON_EARNINGS_CHASE_ALLOWANCE_PCT
 
 
 def confirmed_catalyst(company, at, market=None):

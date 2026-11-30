@@ -168,6 +168,24 @@ def quality_grade(fundamental, institutional_flow):
     return "supply_waiting_quality"
 
 
+def financial_statement_unavailable_by_industry(company):
+    """재무제표가 '없다'가 아니라 '제공처가 그 업종을 안 준다'인가.
+
+    DART의 전체재무제표 API는 금융업(증권·은행·보험)을 제공하지 않는다. 2026-11-30 08:50
+    산출물에서 NH투자증권·삼성증권이 이 이유로 6개 축 전부 결측 → `analysis_incomplete`가
+    되어, 수급유입 조건을 갖춘 단기 초입 후보 두 개가 사라졌다. 이 결측은 기업의 문제가 아니라
+    제공 범위의 문제이므로, 점수를 통째로 보류하지 않고 남은 축으로 평가한다. 스냅샷에 그 사유가
+    기록된 경우(`financial_statement_scope`)에만 적용하므로, 제공처 장애나 일시 오류는 이 길로
+    오지 않는다.
+    """
+    if str(company.get("financial_statement_scope") or "") != "provider_excludes_financial_industry":
+        return False
+    return (company.get("revenue_amount") is None
+            and company.get("operating_income_amount") is None
+            and company.get("operating_margin_pct") is None
+            and not company.get("quarter"))
+
+
 def financial_period_missing(company):
     """A newer periodic filing must not silently leave an older quarter scored."""
     try:
@@ -452,6 +470,10 @@ def build_company_forecast(company, indicators, price, at, events=(), sectors=()
     # spread and the base scenario, so a strong candidate's bear case is not a gain.
     width = max(width, abs(drift))
     missing = [key for key in weights if key not in components]
+    # 금융업이라 제공처가 재무제표를 주지 않은 기업: 그 결측을 점수 보류 사유로 쓰지 않는다.
+    statement_scope_gap = (not fund) and financial_statement_unavailable_by_industry(company)
+    if statement_scope_gap:
+        missing.append("income_statement_not_served_for_financial_industry")
     if not causal_valid:
         missing.append("causal_event_analysis")
     elif unread_required:
@@ -475,7 +497,8 @@ def build_company_forecast(company, indicators, price, at, events=(), sectors=()
             if not 0 <= (at.date()-quarter_at).days <= 200:
                 missing.append("current_financial_period")
         except ValueError:
-            missing.append("current_financial_period")
+            if not statement_scope_gap:
+                missing.append("current_financial_period")
     available = company.get("available_at") or company.get("checked_at")
     if available and datetime.fromisoformat(available)>at:
         missing.append("future_company_evidence")
@@ -483,8 +506,11 @@ def build_company_forecast(company, indicators, price, at, events=(), sectors=()
     if not fund and "growth" not in components and "earnings_quality" not in components:
         # No income statement at all would make the score a chart reading, not a company
         # assessment; that case stays unscored whatever else was collected. A fund is the
-        # one instrument whose score is meant to be a price reading of what it tracks.
-        blocking.append("financial_statements")
+        # one instrument whose score is meant to be a price reading of what it tracks, and
+        # a financial issuer the provider does not serve keeps its valuation, sector and
+        # demand evidence instead of being dropped as unanalysable.
+        if not statement_scope_gap:
+            blocking.append("financial_statements")
     status = "incomplete" if blocking else "partial" if missing else "complete"
     # The two broker-screen axes: what the company is worth against what the brokers
     # think it is worth, and who is buying it right now.
@@ -509,6 +535,9 @@ def build_company_forecast(company, indicators, price, at, events=(), sectors=()
         "quality_grade":grade, "quality_axis_min":QUALITY_FUNDAMENTAL_SCORE,
         "instrument":"listed_fund" if fund else "operating_company",
         **({"assessment_basis":"fund_price_demand_sector_events"} if fund else {}),
+        **({"financial_statement_scope":company.get("financial_statement_scope"),
+           "assessment_basis":"market_demand_and_valuation_without_income_statement"}
+          if statement_scope_gap else {}),
         "horizon_sessions":5,"data_coverage":round(coverage,4),
         "components":components,"weights":weights,"evidence":evidence,"priced_in_fraction":round(priced_in,4),
         "catalyst_context":catalyst,

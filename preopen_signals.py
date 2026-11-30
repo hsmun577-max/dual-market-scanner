@@ -9,6 +9,7 @@ from candidate_selection import (EVENT_SUPPORT_LIFTABLE_REASONS,
 import rebound_track
 import early_entry_track
 import headwind_watch
+import catalyst_track
 from advance_policy import ADVANCE_SCORE_FLOOR, advance_context,eligible_for_advance_research
 from catalyst_track import confirmed_catalyst,liftable_reason,stamp
 from entry_policy import entry_policy_snapshot, reward_check, score_floor
@@ -52,8 +53,12 @@ def catalyst_observation(row,evidence,at,status,score,lift_reason):
 def catalyst_plan(row, forecast, evidence, at, reference_date, expires_session, score, strategy):
     """A prior-close band entry for a confirmed catalyst: identify it early, never chase.
 
-    The band is the previous session's close less half the 14-day ATR, so a gap-up past it
-    is not bought; the upside case still has to leave the +6% policy room.
+    The band is the previous session's close less half the 14-day ATR. For an earnings
+    catalyst the previous close is also the ceiling: the market has already priced the
+    reported figure into the open. A non-earnings catalyst (supply contract, clinical
+    approval, policy news) may be bought up to +2% over that close — the 10-year study
+    found the gap-up plans it never bought returned +3.27% (61.0% win) against −0.04% for
+    the earnings ones. The upside case still has to leave the +6% policy room.
     """
     values=row['indicators']; price=values['price']; policy=exit_policy_for(row)
     for key in ('bull_price','base_price'):
@@ -69,8 +74,14 @@ def catalyst_plan(row, forecast, evidence, at, reference_date, expires_session, 
     order_type = dict(overseas=row.get('market') == 'US', fund=policy.stop_pct == FUND_STOP_PCT)
     if forecast['bull_price'] / (1 + policy.take_profit_pct) < price:
         return 'insufficient_catalyst_upside_room',None
-    entry_limit = floor_order_price(price, **order_type)
-    reward = reward_check(row, entry_limit, forecast['base_price'])
+    # The reward gate stays on the previous close: widening the ceiling must not shrink
+    # the reward an actual fill is measured against. The execution check re-reads it on
+    # the real ask (`tradable_signal.evaluate`), so a +2% fill still has to clear the gate.
+    reference_limit = floor_order_price(price, **order_type)
+    ceiling_pct = catalyst_track.entry_ceiling_pct(evidence)
+    entry_limit = (floor_order_price(price * (1 + ceiling_pct / 100), **order_type)
+                   if ceiling_pct > 0 else reference_limit)
+    reward = reward_check(row, reference_limit, forecast['base_price'])
     if not reward['allowed']:
         return 'insufficient_expected_reward', None
     entry_floor=None
@@ -84,6 +95,11 @@ def catalyst_plan(row, forecast, evidence, at, reference_date, expires_session, 
         entry_requirements=dict(min_score=score_floor(row, strategy), **reward),
         caveats=list(forecast.get('caveats',[])),
         entry_basis='source_dated_catalyst_pullback_band',fresh_execution_quote_required=True,
+        # How far above the previous close this plan may be filled, and why.
+        entry_ceiling_pct=ceiling_pct,
+        entry_ceiling_basis=('prior_close_plus_non_earnings_allowance' if ceiling_pct>0
+                             else 'prior_close_earnings_catalyst'),
+        prior_close_limit=reference_limit,
         target_basis='upside_scenario_not_expected_return',expires_session=expires_session,
         market_regime_lifted=False,
         # The stop follows the instrument: −2% on a fund, −3% on a single stock.

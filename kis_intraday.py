@@ -777,6 +777,54 @@ def dart_disclosures(api_key, corp_code, now):
     return shown, risks
 
 
+# 분기·반기보고서의 기간 표기: '분기보고서 (2026.09)', '[기재정정]반기보고서 (2026.06)'.
+PERIODIC_STATEMENT = re.compile(r"(분기보고서|반기보고서).*\((\d{4})\.(03|06|09)\)")
+# 손익계산서의 매출(수익) 계정. 업종마다 이름이 다르고 표준계정코드를 쓰지 않은 기업이 많아
+# 코드와 이름을 함께 본다. `ifrs_GrossProfit`은 일부 기업이 '영업수익'으로 쓰지만 제조업에서는
+# 매출총이익이라 코드로는 읽지 않는다(이름 '영업수익'으로만 걸린다).
+REVENUE_ACCOUNT_IDS = ("ifrs-full_Revenue", "ifrs_Revenue", "dart_OperatingRevenue",
+                       "ifrs-full_RevenueFromContractsWithCustomers")
+REVENUE_ACCOUNT_NAMES = ("매출액", "수익(매출액)", "매출", "영업수익")
+OPERATING_INCOME_ACCOUNT_IDS = ("dart_OperatingIncomeLoss", "ifrs-full_OperatingIncomeLoss",
+                                "ifrs_OperatingIncomeLoss")
+OPERATING_INCOME_ACCOUNT_NAMES = ("영업이익", "영업이익(손실)")
+# DART의 전체재무제표(`fnlttSinglAcntAll`)는 공식 문서상 **금융업 제외**다. 증권·은행·보험은
+# 어느 계정명으로도 이 API에서 나오지 않으므로, 그 사실을 스냅샷에 남겨 점수 계산이 "자료 없음"을
+# 업종 탓으로 읽고 종목을 통째로 버리지 않게 한다(2026-11-30: NH투자증권·삼성증권).
+FINANCIAL_INDUSTRIES = frozenset({"증권", "은행", "보험", "보험업", "금융업", "기타금융업",
+                                  "금융지주", "창업투자", "여신금융", "자산운용", "신탁업", "카드"})
+FINANCIAL_ISSUER_NAME = re.compile(r"증권|은행|보험|금융지주|카드|캐피탈|자산운용|저축은행|금융투자")
+
+
+def is_financial_issuer(company):
+    """증권·은행·보험처럼 DART 재무제표 API가 다루지 않는 업종인가."""
+    company = company or {}
+    industry = str(company.get("domestic_industry_name") or company.get("industry") or "").strip()
+    if industry in FINANCIAL_INDUSTRIES or str(company.get("sector") or "") == "Financial Services":
+        return True
+    name = str(company.get("company_name") or company.get("name") or "")
+    return bool(FINANCIAL_ISSUER_NAME.search(name))
+
+
+def latest_periodic_statement(filings):
+    """``(보고서, (연도, 월))`` — 가장 최근 *기간*의 분기·반기보고서.
+
+    공시 목록은 접수일 내림차순이라 기재정정된 반기보고서(2026-11-19)가 새 분기보고서
+    (2026-11-16)보다 앞에 온다. 목록 순서대로 첫 일치를 쓰면 3분기 실적 대신 2분기를 읽는다
+    (2026-11-30 점검의 삼성증권·NH투자증권이 이 자리에 있었다). 기간이 같으면 접수일이
+    늦은 쪽(정정본)을 쓴다.
+    """
+    best = None
+    for filing in filings or []:
+        match = PERIODIC_STATEMENT.search(str((filing or {}).get("form") or ""))
+        if not match:
+            continue
+        key = (match.group(2), match.group(3), str(filing.get("filing_date") or ""))
+        if best is None or key > best[0]:
+            best = (key, filing)
+    return (best[1], best[0][:2]) if best else (None, None)
+
+
 def dart_quarterly_financials(api_key, corp_code, filings, yfinance_revenue=None):
     """Read the income statement with an explicit period basis and scale guards.
 
@@ -787,12 +835,10 @@ def dart_quarterly_financials(api_key, corp_code, filings, yfinance_revenue=None
     component. The basis is therefore detected, recorded and cross-checked here.
     """
     codes = {"03": "11013", "06": "11012", "09": "11014"}
-    report = next((item for item in filings
-                   if re.search(r"(분기보고서|반기보고서).*\((\d{4})\.(03|06|09)\)", item["form"])), None)
+    report, period = latest_periodic_statement(filings)
     if report is None:
         return {}
-    match = re.search(r"(분기보고서|반기보고서).*\((\d{4})\.(03|06|09)\)", report["form"])
-    year, month = match.group(2, 3)
+    year, month = period
     response = requests.get("https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json",
                             params={"crtfc_key": api_key, "corp_code": corp_code, "bsns_year": year,
                                     "reprt_code": codes[month], "fs_div": "CFS"}, timeout=6)
@@ -811,10 +857,28 @@ def dart_quarterly_financials(api_key, corp_code, filings, yfinance_revenue=None
         if body.get("status") not in {"000", "013"}:
             raise ValueError("DART separate financial query failed")
     receipt = report["url"].rsplit("=", 1)[-1]
-    accounts = {row["account_id"]: row for row in body.get("list", [])
-                if row.get("sj_div") in {"IS", "CIS"} and row.get("rcept_no") == receipt and row.get("account_id")}
-    revenue = accounts.get("ifrs-full_Revenue") or accounts.get("ifrs_Revenue")
-    income = accounts.get("dart_OperatingIncomeLoss")
+    # 손익계산서 첫 줄은 업종마다 다른 이름을 쓴다: 제조업 '매출액'(ifrs-full_Revenue),
+    # 증권·서비스업 '영업수익'(dart_OperatingRevenue·표준계정코드 미사용·ifrs_Revenue).
+    # 표준계정코드를 쓰지 않은 기업이 많아 코드와 이름을 함께 본다.
+    statement_rows = [row for row in body.get("list", [])
+                      if row.get("sj_div") in {"IS", "CIS"}]
+    same_receipt = [row for row in statement_rows if row.get("rcept_no") == receipt]
+    # 기재정정본과 원본은 접수번호가 다르다. 이 응답은 한 기간을 물은 것이므로, 접수번호가
+    # 목록에 없으면 그 기간의 행으로 읽고 그 사실을 basis에 남긴다(다른 기간과 섞이지 않는다).
+    receipt_match = "exact" if same_receipt else ("period" if statement_rows else "missing")
+    scope_rows = same_receipt or statement_rows
+
+    def statement_account(ids, names):
+        for code in ids:
+            found = next((row for row in scope_rows if row.get("account_id") == code), None)
+            if found:
+                return found
+        normal = lambda text: re.sub(r"[^0-9a-z가-힣]", "", str(text or "").lower())
+        wanted = {normal(name) for name in names}
+        return next((row for row in scope_rows if normal(row.get("account_nm")) in wanted), None)
+
+    revenue = statement_account(REVENUE_ACCOUNT_IDS, REVENUE_ACCOUNT_NAMES)
+    income = statement_account(OPERATING_INCOME_ACCOUNT_IDS, OPERATING_INCOME_ACCOUNT_NAMES)
     if not revenue or not income:
         return {}
 
@@ -847,7 +911,11 @@ def dart_quarterly_financials(api_key, corp_code, filings, yfinance_revenue=None
                 "financial_basis": {"revenue": "cumulative" if not quarter_basis else "three_month",
                                     "cash_flow": "year_to_date",
                                     "scope": financial_scope,
-                                    "expected_quarters": expected_quarters},
+                                    "expected_quarters": expected_quarters,
+                                    "receipt_match": receipt_match,
+                                    "statement_accounts": {
+                                        "revenue": revenue.get("account_nm") or revenue.get("account_id"),
+                                        "operating_income": income.get("account_nm") or income.get("account_id")}},
                 "revenue_amount": sales,
                 "revenue_three_month_amount": sales if quarter_basis else None,
                 "revenue_cumulative_amount": cumulative_sales,
@@ -1212,6 +1280,11 @@ def company_context(market, symbols, now):
                     snapshot.pop("revenue_yoy_pct", None)
                     snapshot.pop("operating_margin_yoy_pp", None)
                     snapshot.update(dart_financials)
+                elif is_financial_issuer(snapshot):
+                    # DART의 전체재무제표 API는 금융업을 제공하지 않는다(문서 명시). 계정명
+                    # 문제가 아니라 제공 범위 문제이므로, 점수 계산이 이 결측을 '업종 탓'으로
+                    # 읽고 종목을 버리지 않도록 사유를 남긴다.
+                    snapshot["financial_statement_scope"] = "provider_excludes_financial_industry"
                 # 주기보고서를 공시 목록에 합쳐, 재무제표가 말하는 그 공시 시점을 실적 재료의
                 # 날짜로 쓸 수 있게 한다. 목록은 접수번호에서 복원한 공시일을 갖는다.
                 snapshot["filings"] = merge_periodic_filings(

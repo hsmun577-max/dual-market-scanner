@@ -1376,6 +1376,11 @@ def telegram_candidate_line(item, rule=None):
         floor_label=(f'${floor:,.2f}' if overseas else f'{floor:,.0f}원') if floor else None
         entry_zone=f'{floor_label}~{entry_label}' if floor_label else entry_label
         heading='[실적·호재 촉매]' if track else '[호재 촉매]'
+        # 비실적 촉매의 매수 상한은 전일 종가 +2%까지 열려 있다(실적 촉매는 그대로 전일 종가).
+        ceiling=preopen.get('entry_ceiling_pct')
+        ceiling_note=(f" (전일 종가 +{ceiling:g}%까지)"
+                      if isinstance(ceiling,(int,float)) and not isinstance(ceiling,bool) and ceiling>0
+                      else '')
         # 호재 한 줄: the disclosure and when it was made. Without it the name is a chart
         # with a number, and the reader cannot check what the news was.
         basis_line=''
@@ -1389,7 +1394,7 @@ def telegram_candidate_line(item, rule=None):
             basis_line=f"  호재: {evidence['summary']}" + (f' ({when})' if when else '') + '\n'
         return (f"• {name} ({code}) · 종합 {score:.1f} · {heading}{kind}\n"
                 f"{basis_line}"
-                f"  매수 {entry_zone}"
+                f"  매수 {entry_zone}{ceiling_note}"
                 + _exit_rule_text(rule, exit_policy)
                 + scenario_note(upside, overseas) + reference_note(preopen) + quote_note(item))
     return (f"• {name} ({code}) · {label}{kind} · 종합 {score:.1f}\n"
@@ -1619,6 +1624,114 @@ def market_regime_note(report, market=None):
                      f"({lag}세션 지연)")
         lines.append(note)
     return lines
+
+
+# 지수 재조회 캐시. 같은 실행에서 장전 단계가 여러 번 불려도 같은 지수를 다시 받지 않도록
+# 60초만 기억한다. 세션이 바뀌면 키가 달라진다.
+MARKET_INDEX_REFRESH_TTL_SECONDS = 60
+_market_index_refresh_cache = {}
+
+
+def refresh_market_index(report, market=None, at=None, ttl_seconds=MARKET_INDEX_REFRESH_TTL_SECONDS):
+    """Re-read the market's own index at preopen so the regime is not a session behind.
+
+    The full scan runs on the previous close (15:40 KST) while ^KS11/^KQ11 often have no
+    bar for that day yet, so the scan records the day before and the Monday preopen reuses
+    it: 2026-11-30 08:50 carried KOSPI/KOSDAQ at 11-26 while every stock was 11-27, which
+    left KOSDAQ's 20-day recovery that day unread (`market_above_ma20=False` on 159 names).
+    Preopen has no such gap — the session the stocks are priced on is finished — so the
+    index is re-fetched here and the rows' regime fields are updated with it.
+
+    Only the regime reading is replaced; the scan's selection decisions are kept as they
+    were written. Returns what changed, for the run log.
+    """
+    at = at or datetime.now(timezone.utc)
+    markets = [market] if market else [name for name in (report.get('market_regime') or {})
+                                       if name in MARKET_INDEX_SYMBOLS]
+    records = []
+    for name in markets:
+        rows = [row for row in report.get('results') or [] if row.get('market') == name]
+        sessions = [row['indicators'].get('data_date') for row in rows
+                    if isinstance(row.get('indicators'), dict) and row['indicators'].get('data_date')]
+        if not sessions:
+            continue
+        target = max(sessions)
+        registry = report.setdefault('market_regime', {}).setdefault(
+            name, {'index_symbol': BENCHMARKS.get(name), 'indices': {}})
+        indices = registry.setdefault('indices', {})
+        for symbol in MARKET_INDEX_SYMBOLS[name]:
+            # 종목은 자기 상장 시장의 지수로 판정된다(코스닥 종목에 코스피 국면을 붙이지 않는다).
+            symbol_rows = [row for row in rows
+                           if index_symbol_for(row.get('symbol'), name) == symbol]
+            symbol_sessions = [row['indicators'].get('data_date') for row in symbol_rows
+                               if isinstance(row.get('indicators'), dict)
+                               and row['indicators'].get('data_date')]
+            if not symbol_sessions:
+                continue
+            key = (symbol, target)
+            cached = _market_index_refresh_cache.get(key)
+            if cached and (at - cached[0]).total_seconds() < ttl_seconds:
+                values = cached[1]
+            else:
+                try:
+                    frame = download_prices(symbol, period='6mo')
+                    closes = frame['Close'].astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+                    closes = closes.loc[~closes.index.duplicated(keep='last')].sort_index()
+                    closes = closes.loc[closes > 0]
+                except Exception as exc:
+                    records.append({'market': name, 'index_symbol': symbol,
+                                    'status': 'unavailable', 'error': type(exc).__name__})
+                    continue
+                days = [moment.date() if hasattr(moment, 'date') else moment for moment in closes.index]
+                target_day = datetime.fromisoformat(target).date()
+                upto = closes.loc[[day <= target_day for day in days]]
+                if len(upto) < 20:
+                    records.append({'market': name, 'index_symbol': symbol,
+                                    'status': 'insufficient_history', 'bars': len(upto)})
+                    continue
+                last_day = days[len(upto) - 1].isoformat()
+                lag = sum(1 for session in symbol_sessions if session > last_day)
+                values = {'above_ma20': bool(float(upto.iloc[-1]) > float(upto.tail(20).mean())),
+                          'index_ma20': float(upto.tail(20).mean()),
+                          'index_date': last_day, 'lag_sessions': lag,
+                          'observed': True, 'status': 'refreshed'}
+                _market_index_refresh_cache[key] = (at, values)
+            before = (indices.get(symbol) or {}).get('index_date')
+            indices[symbol] = dict(values)
+            changed = sum(1 for row in symbol_rows
+                          if isinstance(row.get('indicators'), dict)
+                          and row['indicators'].get('market_above_ma20') is not values['above_ma20'])
+            for row in symbol_rows:
+                values_of_row = row.get('indicators')
+                if not isinstance(values_of_row, dict):
+                    continue
+                values_of_row['market_above_ma20'] = values['above_ma20']
+                values_of_row['market_ma20'] = values['index_ma20']
+                values_of_row['market_ma20_date'] = values['index_date']
+                values_of_row['market_lag_sessions'] = values['lag_sessions']
+            records.append({'market': name, 'index_symbol': symbol, 'status': 'refreshed',
+                            'scan_index_date': before, 'index_date': values['index_date'],
+                            'lag_sessions': values['lag_sessions'],
+                            'above_ma20': values['above_ma20'],
+                            'rows_regime_changed': changed, 'refreshed_at': at.isoformat()})
+            if symbol == BENCHMARKS.get(name):
+                registry.update({'above_ma20': values['above_ma20'],
+                                 'index_ma20': values['index_ma20'],
+                                 'index_date': values['index_date'],
+                                 'lag_sessions': values['lag_sessions'],
+                                 'observed': True})
+        registry['refreshed_at'] = at.isoformat()
+        registry['headwind_skipped'] = sum(
+            1 for row in rows if row.get('selection_filter') == 'market_headwind'
+            and (indices.get(index_symbol_for(row.get('symbol'), name)) or {}).get('above_ma20') is False)
+    if records:
+        report['market_index_refresh'] = records
+        for record in records:
+            if record.get('status') == 'refreshed' and (record.get('lag_sessions') or 0) > 0:
+                print(f"{record['market']} index {record['index_symbol']} still "
+                      f"{record['lag_sessions']} session(s) behind the stock data "
+                      f"({record['index_date']})", flush=True)
+    return records
 
 
 def evaluation_view(report, market=None):
@@ -1996,6 +2109,11 @@ def main():
                                  "headwind_skipped": headwind_skipped,
                                  "observed": head.get("above_ma20") is not None,
                                  "indices": indices}
+        # 지수 봉이 종목 봉보다 늦게 발행되면(15:40 KST 스캔에서 흔하다) 이 판정은 하루 전
+        # 국면이다. 장전이 `refresh_market_index`로 지수만 다시 읽으므로, 여기서는 남겨 둔다.
+        if isinstance(head.get("lag_sessions"), int) and head["lag_sessions"] > 0:
+            print(f"{market} market regime is {head['lag_sessions']} session(s) behind the stock "
+                  f"data (index {head.get('index_date')}); preopen re-reads the index", flush=True)
 
     report = {
         "generated_at": datetime.now(
