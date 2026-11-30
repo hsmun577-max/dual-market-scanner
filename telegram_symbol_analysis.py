@@ -13,6 +13,7 @@ import requests
 import kis_intraday
 import live_quote
 import scanner
+import today_buy
 from candidate_selection import is_inverse
 from company_forecast import build_company_forecast
 from execution_quotes import execution_quote
@@ -102,6 +103,10 @@ def render(row, at, entry=None, reason=None):
         title = "🟢 매수 조건 충족"
     else:
         title = "🟡 조건부 관찰" if plan else "🟡 매수 대기"
+    # 오늘 세션에 매수하라고 나간 계획이면 제목 앞에 배지를 붙인다(2026-12-01 지시:
+    # "당일매수한종목은 메세지에 눈에잘띄게").
+    if today_buy.is_today_plan(plan, market, at):
+        title = f"{today_buy.BADGE} {title}"
     lines = [f"{title} | {name} ({symbol})",
              f"{at.astimezone(KST):%m/%d %H:%M:%S} KST · {state_label}"]
     if values.get("price"):

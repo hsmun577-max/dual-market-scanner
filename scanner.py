@@ -26,6 +26,7 @@ from delivery_policy import delivery_status
 from exit_policy import (DEFAULT_EXIT_POLICY, FUND_STOP_PCT, STOCK_STOP_PCT,
                          exit_policy_for, policy_snapshot)
 from plan_rule import block_rule, shared_parts
+import today_buy
 import yfinance as yf
 
 KR_SYMBOL_NAMES = {
@@ -1855,10 +1856,18 @@ def send_telegram_summary(report):
         report.get('buy_evaluation', {}).get('completed') is True
         or report.get('buy_evaluation', {}).get('decision_completed', 0) > 0) else '🟡 분석 상태'
     lines.extend(["", heading])
+    # 당일 매수 종목(오늘 세션에 매수하라고 나간 계획)은 계획 줄 위에서 한 줄로 먼저 말한다
+    # (2026-12-01 지시: "당일매수한종목은 메세지에 눈에잘띄게"). 계획 줄·다른 블록의 같은
+    # 종목에는 아래 `today_buy.mark_lines`가 배지를 붙인다.
+    today_entries = today_buy.entries(report, market)
+    today_summary = today_buy.summary_line(today_entries)
     # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말하고, 계획 줄에서는 뺀다
     # (2026-11-30 지시: "매수계획에 목표6 손절3이건 공통이니까 한번만 적어").
     plan_rule = block_rule([(policy.take_profit_pct, policy.stop_pct)
                             for policy in map(exit_policy_for, _plan_rows(confirmed[:5]))])
+    # 없음/보류 안내 다음, 계획 줄 바로 위 — 이 블록에서 오늘 산 것이 무엇인지 먼저 보인다.
+    if today_summary:
+        lines.append(today_summary)
     if plan_rule:
         lines.append(plan_rule.text())
     if not confirmed:
@@ -1974,6 +1983,9 @@ def send_telegram_summary(report):
     # 분석 자료(`mid_term_watch`·`mid_term_watch_scope`)에만 남긴다(2026-11-24 지시:
     # "매수종목 뽑을 때 분석자료에 포함하라고 한건데").
 
+    # 오늘 매수 종목은 목록 줄에서 배지로도 표시한다 — 계획 블록 아래 관찰·참고 블록에 같은
+    # 이름이 다시 나와도 한눈에 알아보게.
+    lines = today_buy.mark_lines(lines, today_entries)
     messages = split_telegram_text("\n".join(lines))
     for message in messages:
         allowed,reason=delivery_status(os.getenv('DELIVERY_MARKET'),datetime.now(timezone.utc))

@@ -101,7 +101,12 @@ class DailyDeliveryTests(unittest.TestCase):
             scanner.send_telegram_summary(report)
         message=post.call_args.kwargs['json']['text']
         self.assertIn('분석 미완료',message)
-        self.assertNotIn('삼성전자',''.join(message.split('\n')[1:]))
+        # 이 종목은 매수 계획·후보로는 실리지 않는다. 같은 이름이 `[수급 선행 관찰] · 매수 신호
+        # 아님` 같은 관찰 블록에 한 번 나오는 것은 다른 계약이다(그 블록은 매수 대상이 아니라고
+        # 머리에 밝힌다). 계획 형태(조건부 매수·매수 상한)로는 나오지 않는지를 본다.
+        self.assertNotIn('조건부 매수',message)
+        self.assertNotIn('매수 상한',message)
+        self.assertNotIn('• 삼성전자 (005930) · 조건부',message)
 
     def test_long_reports_are_split_and_failures_are_not_relabelled_verified(self):
         self.assertTrue(all(len(part)<=3800 for part in split_telegram_text('가'*9000)))

@@ -33,6 +33,7 @@ from theme_sectors import sector_section, theme_membership, theme_sector_snapsho
 from telegram_text import rest_note, split_telegram_text
 from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
+import today_buy
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -2179,11 +2180,16 @@ def format_exit_watch(market, decisions, closes, regime=None):
     lines = ([*regime_lines, ""] if regime_lines else []) + [
         f"매도 규칙 점검 · {closes:%m/%d %H:%M} {'ET' if overseas else 'KST'} 신호 기준",
         "실제 체결은 확인되지 않았습니다. 신호가 기준가로 계산한 참고 판정입니다."]
+    # 이 블록의 종목은 그 세션에 나간 매수 신호로 산 종목이다. 머리에 한 줄로 모아 보이고
+    # 각 줄 앞에는 배지를 붙인다(2026-12-01 지시: "당일매수한종목은 메세지에 눈에잘띄게").
+    today_entries = []
+    body = []
     for row in decisions:
         symbol = row["symbol"]
         ticker = symbol[4:] if overseas else symbol
         name = US_SYMBOL_NAMES.get(ticker, ticker) if overseas else (
             KR_SYMBOL_NAMES.get(symbol + ".KS") or KR_SYMBOL_NAMES.get(symbol + ".KQ") or symbol)
+        today_entries.append(dict(symbol=symbol, code=ticker, name=name))
         decision = row["decision"]
 
         def price_label(value, step=Decimal("0.01" if overseas else "1")):
@@ -2195,7 +2201,7 @@ def format_exit_watch(market, decisions, closes, regime=None):
             state = {"stop_loss": "손절", "take_profit": "기본 익절",
                      "surge_trailing_exit": "급등 후 거래량 급감·고점 하락 청산",
                      "trailing_floor_breached": "급등 보유 하한 이탈"}.get(decision["reason"], decision["reason"])
-            lines.extend(["", f"• {name} ({ticker}) · 매도 신호 · {state}",
+            body.extend(["", f"• {name} ({ticker}) · 매도 신호 · {state}",
                           f"  청산 기준 {price_label(decision.get('exit_price'))} · 신호가 대비 {row['return_pct']:+.2f}%",
                           f"  기준가 {price_label(row['entry'])} · 고점 {price_label(decision.get('peak'))}"])
         else:
@@ -2207,10 +2213,12 @@ def format_exit_watch(market, decisions, closes, regime=None):
             extra = ""
             if decision["reason"] != "surge_hold" and decision.get("mode") == "fixed" and row.get("volume_baseline") is None:
                 extra = " · 급등 판정에 필요한 기준 거래량 없음"
-            lines.extend(["", f"• {name} ({ticker}) · 보유 · {state}{extra}",
+            body.extend(["", f"• {name} ({ticker}) · 보유 · {state}{extra}",
                           f"  현재 {price_label(row['last_price'])} · 신호가 대비 {row['return_pct']:+.2f}%",
                           f"  익절 {price_label(decision.get('target_price'))} · 손절 {price_label(decision.get('stop_price'))}"])
-    return "\n".join(lines)
+    summary = today_buy.summary_line(today_entries)
+    return today_buy.mark_text("\n".join(lines + ([summary] if summary else []) + body),
+                               today_entries)
 
 def confirmed_contract_events(companies, market, observed_at):
     return [
@@ -2296,6 +2304,13 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
                           policy=policy, upside=forecast["bull_price"], fund=fund))
     plan_rule = block_rule([(item['policy'].take_profit_pct, item['policy'].stop_pct)
                             for item in plans])
+    # 당일 매수 종목: 이 세션의 매수 신호는 그날 바로 사는 종목이다. 블록 머리에 한 줄로
+    # 요약하고, 같은 종목이 다른 블록(긴급 이슈 등)에 또 나오면 줄 앞에 배지를 붙인다
+    # (2026-12-01 지시: "당일매수한종목은 메세지에 눈에잘띄게").
+    today_entries = today_buy.signals(plans)
+    today_summary = today_buy.summary_line(today_entries)
+    if today_summary:
+        lines.append(today_summary)
     if plan_rule:
         lines.append(plan_rule.text())
     for item in plans:
@@ -2321,7 +2336,7 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
         block = urgent_issues.format_urgent_block(urgent)
         if block:
             lines.extend(["", *block])
-    return "\n".join(lines)
+    return today_buy.mark_text("\n".join(lines), today_entries)
 
 def notify(market, candidates, closes, token, chat_id, companies=None, sectors=None,
            mode="intraday", themes=None, urgent=None, premarket=None, kr_premarket=None,
