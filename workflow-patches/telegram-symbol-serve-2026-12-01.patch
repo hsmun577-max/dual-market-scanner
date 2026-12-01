@@ -1,0 +1,49 @@
+diff --git a/.github/workflows/telegram-symbol-analysis.yml b/.github/workflows/telegram-symbol-analysis.yml
+index 7769048..833ee23 100644
+--- a/.github/workflows/telegram-symbol-analysis.yml
++++ b/.github/workflows/telegram-symbol-analysis.yml
+@@ -2,7 +2,10 @@ name: Telegram stock analysis replies
+ 
+ on:
+   schedule:
+-    - cron: '2-57/5 * * * *'
++    # GitHub은 이 저장소의 5분 크론을 약 1시간에 한 번만 돌려 준다(2026-11-28~12-01 실측
++    # 중앙값 55분, 하루 24회). 크론을 5분으로 두어도 실행되지 않으므로, 시간마다 한 번 뜬
++    # 러너가 50분 동안 대기하며 도착한 질문에 바로 답한다.
++    - cron: '0 * * * *'
+   workflow_dispatch:
+   push:
+     branches: [main]
+@@ -19,28 +22,20 @@ concurrency:
+ jobs:
+   reply:
+     runs-on: ubuntu-latest
+-    timeout-minutes: 16
++    timeout-minutes: 60
+     steps:
+       - uses: actions/checkout@v4
+-      - name: Check for requests from the configured chat
+-        id: telegram
+-        env:
+-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+-        run: python3 telegram_symbol_bot.py --check
+       - uses: actions/setup-python@v5
+-        if: steps.telegram.outputs.pending == 'true'
+         with:
+           python-version: '3.11'
+           cache: pip
+-      - if: steps.telegram.outputs.pending == 'true'
++      - name: Install analysis dependencies
+         run: pip install -r requirements.txt
+-      - name: Analyse and reply
+-        if: steps.telegram.outputs.pending == 'true'
++      - name: Answer requests while this run is alive
+         env:
+           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+           DART_API_KEY: ${{ secrets.DART_API_KEY }}
+-        run: python -u telegram_symbol_bot.py
++        run: python -u telegram_symbol_bot.py --serve --window 3000

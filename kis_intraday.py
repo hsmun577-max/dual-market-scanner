@@ -1194,13 +1194,18 @@ def download_company_history(tickers, market, retries=2):
 
 
 def company_context(market, symbols, now):
+    from concurrent.futures import ThreadPoolExecutor
     from economic_graph import load_profiles
     cached_profiles = load_profiles()
     from valuation_data import domestic_valuations, apply_peer_valuations
     domestic_values = {} if market.startswith('US-') else domestic_valuations(symbols)
 
     overseas = market.startswith("US-")
-    global_events, global_coverage = world_events(now)
+    # 세계 정책 이벤트 스냅샷은 종목과 무관하고 한 번 만들면 5분간 재사용된다. 회사 자료를
+    # 읽는 동안 먼저 받아 두어, 종목 질문 하나가 이 네트워크 호출을 마칠 때까지 기다리지
+    # 않게 한다(2026-12-01 종목 답장 지연: 로컬 계측에서 22초).
+    event_pool = ThreadPoolExecutor(max_workers=1)
+    events_future = event_pool.submit(world_events, now)
     dart_key = "" if overseas else os.getenv("DART_API_KEY", "").strip()
     corp_codes = {}
     if dart_key:
@@ -1330,6 +1335,8 @@ def company_context(market, symbols, now):
         return symbol, snapshot, risks
 
     from analysis_batch import collect_company_results
+    global_events, global_coverage = events_future.result()
+    event_pool.shutdown(wait=False, cancel_futures=True)
     results = collect_company_results(fetch, symbols)
     snapshots = {symbol: snapshot for symbol, snapshot, _ in results}
     if overseas:
