@@ -1,10 +1,13 @@
 """On-demand analysis using the scanner's existing evidence and entry policies."""
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime
 from functools import lru_cache
 import json
 import os
+import re
 import sys
+import time
 import unicodedata
 from zoneinfo import ZoneInfo
 
@@ -54,13 +57,63 @@ def normalized(value):
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-@lru_cache(maxsize=1)
-def universe():
+@contextmanager
+def timed(stage):
+    """Leave one line per stage in the job log so the next slow reply can be read, not guessed."""
+    started = time.monotonic()
     try:
-        return scanner.load_universe()
+        yield
+    finally:
+        print(f"SYMBOL_TIMING {stage} {time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
+
+
+def candidate_markets(query):
+    """Whichever exchange listing can hold this request (2026-12-01 응답 지연).
+
+    A six-digit code or a Korean name is only in the Korean master files and an ASCII ticker
+    only in the US ones, so a bare answer no longer waits for the other market's listing.
+    ``lookup`` still falls back to every listing when the narrowed read finds nothing.
+    """
+    ticker = normalized(query).upper().removeprefix("$")
+    if re.fullmatch(r"[0-9]{6}", ticker):
+        return ("KR",)
+    if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", ticker):
+        return ("US",)
+    return ("KR",)
+
+
+@lru_cache(maxsize=3)
+def universe(markets=("KR", "US")):
+    markets = tuple(markets)
+    try:
+        return scanner.load_universe(markets)
     except (requests.RequestException, ValueError, OSError):
         print("Exchange listing unavailable; using the scanner watchlist", flush=True)
-        return {"KR": scanner.KR_SYMBOL_NAMES.copy(), "US": scanner.US_SYMBOL_NAMES.copy()}
+        fallback = {"KR": scanner.KR_SYMBOL_NAMES.copy(), "US": scanner.US_SYMBOL_NAMES.copy()}
+        return {market: fallback[market] for market in markets}
+
+
+def exact_match(query, row):
+    """Whether a row is the code or the whole name asked for, not a partial name hit."""
+    market, symbol, name = row
+    key = normalized(query)
+    ticker = key.upper().removeprefix("$")
+    return (ticker == symbol
+            or (market == "KR" and ticker == symbol.split(".")[0])
+            or (market == "US" and ticker.replace(".", "-") == symbol)
+            or normalized(name) == key)
+
+
+def lookup(query):
+    """Resolve one request to its listing rows, reading the listing it can actually be in."""
+    markets = candidate_markets(query)
+    with timed("listing"):
+        candidates = matches(query, universe(markets))
+        # 부분 이름만 맞았을 때는 좁힌 목록으로 답을 확정하지 않는다. 다른 시장에 같은 이름이
+        # 있을 수 있어서, 예전처럼 두 시장을 모두 읽고 어느 것인지 되물을 수 있어야 한다.
+        if markets != ("KR", "US") and not (candidates and exact_match(query, candidates[0])):
+            candidates = matches(query, universe())
+    return candidates
 
 
 def matches(query, listings):
@@ -148,7 +201,7 @@ def render(row, at, entry=None, reason=None):
 
 
 def analyse(query):
-    candidates = matches(query, universe())
+    candidates = lookup(query)
     if not candidates:
         return "🟡 종목을 확인하지 못했습니다. 정확한 종목명·6자리 종목코드·미국 티커를 보내주세요."
     if len(candidates) > 1:
@@ -163,54 +216,75 @@ def analyse(query):
     else:
         # company_context uses the suffix to pick the KOSPI or KOSDAQ benchmark.
         kis_intraday.KR_SYMBOL_NAMES[symbol] = name
-    companies, risks = kis_intraday.company_context("US-late" if overseas else "KRX",
-                                                    [key], now_for(market))
-    company = companies.get(key) or {}
-    values = company.get("price_indicators") or {}
-    row = dict(symbol=symbol, name=name, market=market, indicators=values,
-               company_analysis=company)
-    at = now_for(market)
-    if not values.get("price"):
-        return render(row, at, reason="price_session_mismatch")
-    inverse = is_inverse(symbol, name)
-    if inverse:
-        row["asset_type"] = "inverse_etf"
-    elif symbol in scanner.UNIVERSE_FUNDS[market]:
-        row["asset_type"] = "etf"
-    if is_fund(row):
-        company["instrument_class"] = "listed_fund"
-    row["signal"] = scanner.classify_signal(values, inverse=inverse)
-    row["risk_evidence"] = [item for item in risks if item.get("symbol") == key]
-    sectors = scanner.sector_flow_snapshot(market, at)
-    supply = evidence_for(row, company, at)
-    row["institutional_flows"] = supply
-    row["supply_line"] = share_line(supply)
-    consensus = consensus_for(row, company, at=at, price=values["price"])
-    report = {"results":[row], "sectors":sectors}
-    if not overseas:
-        attach_candidate_evidence(report, now_for(market))
-    at = now_for(market)
-    row["company_forecast"] = build_company_forecast(company, values, values["price"], at,
-        row["risk_evidence"], sectors, supply=supply, consensus=consensus)
-    reference = scanner.last_completed_session(market, at).isoformat()
-    report["preopen_session"] = next_session(reference, market)
-    evaluate_preopen(report, reference, at, market=market)
-    plan = row.get("preopen_signal")
-    if not plan:
-        return render(row, at, reason=row.get("preopen_decision"))
-    if live_quote.session_state(market, at) != "open":
-        return render(row, at)
-    if overseas:
-        return render(row, at, reason="us_live_confirmation_unavailable")
-    if not is_fund(row) and company.get("filing_status") != "checked":
-        return render(row, at, reason="filings_unverified")
+    # The sector reading is a whole-market download and does not depend on the company read,
+    # so it runs beside it instead of after it (2026-12-01 답장 지연: 한 종목 질문이 3분).
+    quote_pool = ThreadPoolExecutor(max_workers=1)
+    sectors_future = quote_pool.submit(scanner.sector_flow_snapshot, market, now_for(market))
     try:
-        quote = execution_quote(symbol, at, compare_volume=plan.get("strategy")=="earnings_catalyst")
-    except (RuntimeError, requests.RequestException, KeyError, TypeError, ValueError):
-        quote = None
-    at = now_for(market)
-    entry = validate_entry(row, quote, at, live_quote.session_state(market, at)=="open")
-    return render(row, at, entry, reason=None if entry.get("trade_ready") else entry.get("reason"))
+        with timed("company"):
+            companies, risks = kis_intraday.company_context("US-late" if overseas else "KRX",
+                                                            [key], now_for(market))
+        company = companies.get(key) or {}
+        values = company.get("price_indicators") or {}
+        row = dict(symbol=symbol, name=name, market=market, indicators=values,
+                   company_analysis=company)
+        at = now_for(market)
+        if not values.get("price"):
+            return render(row, at, reason="price_session_mismatch")
+        inverse = is_inverse(symbol, name)
+        if inverse:
+            row["asset_type"] = "inverse_etf"
+        elif symbol in scanner.UNIVERSE_FUNDS[market]:
+            row["asset_type"] = "etf"
+        if is_fund(row):
+            company["instrument_class"] = "listed_fund"
+        row["signal"] = scanner.classify_signal(values, inverse=inverse)
+        row["risk_evidence"] = [item for item in risks if item.get("symbol") == key]
+        # 수급·컨센서스·비차트 공시는 서로 독립이고 회사 분석 뒤에만 필요하므로 같이 읽는다.
+        sectors = sectors_future.result()
+        evidence_pool = ThreadPoolExecutor(max_workers=3)
+        try:
+            with timed("evidence"):
+                supply_future = evidence_pool.submit(evidence_for, row, company, at)
+                consensus_future = evidence_pool.submit(consensus_for, row, company,
+                                                        at=at, price=values["price"])
+                report = {"results":[row], "sectors":sectors}
+                nonchart_future = (None if overseas else
+                                   evidence_pool.submit(attach_candidate_evidence, report,
+                                                        now_for(market)))
+                supply = supply_future.result()
+                consensus = consensus_future.result()
+                if nonchart_future is not None:
+                    nonchart_future.result()
+        finally:
+            evidence_pool.shutdown(wait=False, cancel_futures=True)
+        row["institutional_flows"] = supply
+        row["supply_line"] = share_line(supply)
+        at = now_for(market)
+        with timed("forecast"):
+            row["company_forecast"] = build_company_forecast(company, values, values["price"], at,
+                row["risk_evidence"], sectors, supply=supply, consensus=consensus)
+        reference = scanner.last_completed_session(market, at).isoformat()
+        report["preopen_session"] = next_session(reference, market)
+        evaluate_preopen(report, reference, at, market=market)
+        plan = row.get("preopen_signal")
+        if not plan:
+            return render(row, at, reason=row.get("preopen_decision"))
+        if live_quote.session_state(market, at) != "open":
+            return render(row, at)
+        if overseas:
+            return render(row, at, reason="us_live_confirmation_unavailable")
+        if not is_fund(row) and company.get("filing_status") != "checked":
+            return render(row, at, reason="filings_unverified")
+        try:
+            quote = execution_quote(symbol, at, compare_volume=plan.get("strategy")=="earnings_catalyst")
+        except (RuntimeError, requests.RequestException, KeyError, TypeError, ValueError):
+            quote = None
+        at = now_for(market)
+        entry = validate_entry(row, quote, at, live_quote.session_state(market, at)=="open")
+        return render(row, at, entry, reason=None if entry.get("trade_ready") else entry.get("reason"))
+    finally:
+        quote_pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

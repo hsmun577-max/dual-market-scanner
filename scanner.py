@@ -5,6 +5,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -189,27 +190,44 @@ def parse_us_master(lines):
     return names, funds
 
 
-def load_universe():
-    names = {"KR": {}, "US": {}}
-    UNIVERSE_FUNDS["KR"].clear()
-    UNIVERSE_FUNDS["US"].clear()
-    # Tail widths exclude the newline counted by the KIS examples.
-    for filename, suffix, width in [
-        ("kospi_code.mst", "KS", 227),
-        ("kosdaq_code.mst", "KQ", 221),
-    ]:
-        instruments, funds = parse_kr_master(load_master(filename), suffix, width)
-        if not instruments:
-            raise ValueError(f"종목 목록을 읽을 수 없음: {filename}")
-        names["KR"].update(instruments)
-        UNIVERSE_FUNDS["KR"].update(funds)
+# Tail widths exclude the newline counted by the KIS examples.
+KR_MASTER_FILES = (("kospi_code.mst", "KS", 227), ("kosdaq_code.mst", "KQ", 221))
+US_MASTER_FILES = ("nasmst.cod", "nysmst.cod", "amsmst.cod")
 
-    for filename in ("nasmst.cod", "nysmst.cod", "amsmst.cod"):
-        instruments, funds = parse_us_master(load_master(filename))
-        if not instruments:
-            raise ValueError(f"종목 목록을 읽을 수 없음: {filename}")
-        names["US"].update(instruments)
-        UNIVERSE_FUNDS["US"].update(funds)
+def load_universe(markets=("KR", "US"), workers=5):
+    """Symbol names for the requested markets; the downloads are fetched in parallel.
+
+    ``markets`` lets an on-demand lookup read only the listing it needs. A six-digit code or
+    a Korean name only ever lives in the Korean master files, and a ticker only in the US
+    ones, so five files were being downloaded and parsed to answer a question about one
+    market (2026-12-01 종목 답장 지연). Parsing stays in the original file order so a fund is
+    classified exactly as before. ``UNIVERSE_FUNDS`` is refreshed for the markets read here
+    and left alone for the others, because a cached listing may still be in use.
+    """
+    wanted = tuple(market for market in ("KR", "US") if market in set(markets))
+    if not wanted:
+        raise ValueError(f"종목 목록 시장을 찾을 수 없음: {markets}")
+    files = [name for market in wanted
+             for name in ((entry[0] for entry in KR_MASTER_FILES) if market == "KR"
+                          else US_MASTER_FILES)]
+    with ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(files)))) as pool:
+        bodies = list(pool.map(load_master, files))
+    masters = dict(zip(files, bodies))
+
+    names = {"KR": {}, "US": {}}
+    for market in wanted:
+        UNIVERSE_FUNDS[market].clear()
+        entries = (KR_MASTER_FILES if market == "KR"
+                   else ((filename, None, None) for filename in US_MASTER_FILES))
+        for filename, suffix, width in entries:
+            if market == "KR":
+                instruments, funds = parse_kr_master(masters[filename], suffix, width)
+            else:
+                instruments, funds = parse_us_master(masters[filename])
+            if not instruments:
+                raise ValueError(f"종목 목록을 읽을 수 없음: {filename}")
+            names[market].update(instruments)
+            UNIVERSE_FUNDS[market].update(funds)
     return names
 
 

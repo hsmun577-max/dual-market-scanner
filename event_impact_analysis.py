@@ -1,5 +1,6 @@
 """Auditable causal event analysis. Rule inferences are not verified earnings forecasts."""
 from event_publication import MIN_VERIFIED_BODY_CHARS
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import urlparse,parse_qs,urlencode,urlunparse,urljoin
@@ -200,6 +201,21 @@ def article_text(url, redirects=0):
     return result
 
 
+def article_bodies(links, workers=10):
+    """Read several public article bodies at once.
+
+    기사 본문은 서로 독립인데도 목록 순서대로 한 건씩 받고 있어 세계 정책 스냅샷 한 번에
+    기사 20여 건을 40초 넘게 기다렸다. 종목 질문도 모든 알림도 이 스냅샷을 먼저 만드므로,
+    본문 읽기를 동시에 돌려 대기 시간을 가장 느린 한 건으로 줄인다(2026-12-01 응답 지연).
+    돌려주는 매핑은 입력 순서와 무관하게 url→(text, status)이며, 중복은 한 번만 읽는다.
+    """
+    unique=list(dict.fromkeys(link for link in links if link))
+    if not unique:
+        return {}
+    with ThreadPoolExecutor(max_workers=max(1,min(int(workers),len(unique)))) as pool:
+        return dict(zip(unique,pool.map(article_text,unique)))
+
+
 def _read_article_text(url, redirects=0):
     """Read public allowed publishers; no redirect to arbitrary hosts or paywall bypass."""
     url=canonical_article_url(url)
@@ -255,7 +271,7 @@ def _read_article_text(url, redirects=0):
 def _fetch_world_events(now):
     """Keep persistent policy events, with explicit feed coverage and publication dates."""
     from email.utils import parsedate_to_datetime
-    rows=[]; coverage=[]
+    picks=[]; coverage=[]
     for source,url in FEEDS:
         status='unavailable'; count=0
         try:
@@ -266,15 +282,14 @@ def _fetch_world_events(now):
                 try: published=parsedate_to_datetime(item.findtext('pubDate',''))
                 except (ValueError,TypeError): continue
                 if published.utcoffset() is None or not now-timedelta(days=90)<=published<=now: continue
-                link=item.findtext('link',''); text,body_status=article_text(link)
-                rows.append(dict(event_id=link,headline=item.findtext('title',''),url=link,
-                    source=source,available_at=published.isoformat(),body=text,body_status=body_status,
+                picks.append(dict(event_id=item.findtext('link',''),headline=item.findtext('title',''),
+                    url=item.findtext('link',''),source=source,available_at=published.isoformat(),
                     scope='world',expires_at=(published+timedelta(days=90)).isoformat()))
                 count+=1
             status='checked'
         except (requests.RequestException,ElementTree.ParseError,ValueError): pass
         coverage.append(dict(source=source,status=status,events=count,checked_at=now.isoformat()))
-    status='unavailable'; count=0
+    status='unavailable'; count=0; ofac=[]
     try:
         response=requests.get('https://ofac.treasury.gov/recent-actions',headers=HEADERS,timeout=5,allow_redirects=False)
         response.raise_for_status()
@@ -284,15 +299,19 @@ def _fetch_world_events(now):
             published=datetime.strptime(day,'%Y%m%d').replace(tzinfo=timezone.utc)+timedelta(days=1)
             if not now-timedelta(days=90)<=published<=now: continue
             link='https://ofac.treasury.gov/recent-actions/'+day
-            text,body_status=article_text(link)
-            rows.append(dict(event_id=link,headline='OFAC sanctions action '+day,url=link,
-                source='OFAC',available_at=published.isoformat(),body=text,body_status=body_status,
-                scope='world',expires_at=(published+timedelta(days=90)).isoformat()))
+            ofac.append(dict(event_id=link,headline='OFAC sanctions action '+day,url=link,
+                source='OFAC',available_at=published.isoformat(),scope='world',
+                expires_at=(published+timedelta(days=90)).isoformat()))
             count+=1
         status='checked' if days else 'listing_unparsed'
     except (requests.RequestException,ValueError): pass
     coverage.append(dict(source='OFAC',status=status,events=count,checked_at=now.isoformat()))
     korean_events,korean_coverage=korean_policy_events(now)
+    bodies=article_bodies([row['url'] for row in picks]+[row['url'] for row in ofac])
+    rows=[]
+    for row in [*picks,*ofac]:
+        text,body_status=bodies.get(row['url'],('','unavailable'))
+        rows.append({**row,'body':text,'body_status':body_status})
     rows.extend(korean_events); coverage.append(korean_coverage)
     return rows,coverage
 
@@ -575,8 +594,10 @@ def korean_policy_events(now):
                     links.append((canonical_article_url(url),title))
         unique={}
         for url,title in links:unique.setdefault(url,title)
-        for url,title in list(unique.items())[:16]:
-            text,body_status=article_text(url)
+        selected=list(unique.items())[:16]
+        bodies=article_bodies([url for url,_ in selected])
+        for url,title in selected:
+            text,body_status=bodies.get(url,('','unavailable'))
             metadata=_ARTICLE_METADATA.get(url,dict(available_at=datetime.now(now.tzinfo).isoformat(),
                 publication_verified=False,availability_basis='first_seen_not_original_publication'))
             rows.append(dict(event_id=url,url=url,headline=title,source='외교부' if 'mofa.go.kr/' in url else '대한민국 정책브리핑',
