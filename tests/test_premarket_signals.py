@@ -137,12 +137,12 @@ class MessageBlockTests(unittest.TestCase):
         self.assertIn('Jensen Huang reinstated', lines[2])
         self.assertEqual(format_block([]), [])
 
-    def test_intraday_message_puts_the_block_before_the_buy_heading(self):
+    def test_intraday_message_puts_the_block_after_the_buy_heading(self):
         from kis_intraday import format_notification
         text = format_notification('US-late', [], datetime(2026, 11, 23, 9, 15, tzinfo=NY),
                                    None, sectors=[], themes=None, premarket=self.items())
         self.assertIn(HEADING, text)
-        self.assertLess(text.index(HEADING), text.index('분석 결과'))
+        self.assertGreater(text.index(HEADING), text.index('분석 결과'))
 
     def test_daily_summary_renders_the_prepared_watch(self):
         import scanner
@@ -157,7 +157,7 @@ class MessageBlockTests(unittest.TestCase):
         message = post.call_args.kwargs['json']['text']
         self.assertIn(HEADING, message)
         self.assertIn('엔비디아 (NVDA)', message)
-        self.assertLess(message.index(HEADING), message.index('분석 결과'))
+        self.assertGreater(message.index(HEADING), message.index('분석 결과'))
 
 
 if __name__ == '__main__':

@@ -156,12 +156,33 @@ def render(row, at, entry=None, reason=None):
         title = "🟢 매수 조건 충족"
     else:
         title = "🟡 조건부 관찰" if plan else "🟡 매수 대기"
-    # 오늘 세션에 매수하라고 나간 계획이면 제목 앞에 배지를 붙인다(2026-12-01 지시:
-    # "당일매수한종목은 메세지에 눈에잘띄게").
-    if today_buy.is_today_plan(plan, market, at):
-        title = f"{today_buy.BADGE} {title}"
     lines = [f"{title} | {name} ({symbol})",
              f"{at.astimezone(KST):%m/%d %H:%M:%S} KST · {state_label}"]
+    if plan:
+        label = TRACK_LABELS.get(plan.get("strategy"), "조건부 진입")
+        session = "오늘 조건부 계획" if title.startswith("🟡") and today_buy.is_today_plan(plan, market, at) else "대상 거래일"
+        lines.extend(["", f"{label} · {session} {plan.get('expires_session') or '미확인'}"])
+        if entry and entry.get("trade_ready"):
+            lines.append(f"확인 매도호가 {price_text(entry['indicative_entry'], market)}")
+            if entry.get("take_profit_price"):
+                lines.append(f"익절 기준 {price_text(entry['take_profit_price'], market)}")
+            if entry.get("stop_price"):
+                lines.append(f"손절 {price_text(entry['stop_price'], market)}")
+            valid = entry.get("valid_until")
+            if valid:
+                expires = datetime.fromisoformat(valid).astimezone(KST)
+                lines.append(f"호가 유효 시각 {expires:%H:%M:%S} KST")
+        elif plan.get("entry_floor") and plan.get("entry_limit"):
+            lines.append(f"관찰 가격 {price_text(plan['entry_floor'], market)}~{price_text(plan['entry_limit'], market)}")
+        elif plan.get("entry_limit"):
+            lines.append(f"진입 상한 {price_text(plan['entry_limit'], market)}")
+        elif plan.get("entry_offset_pct") is not None:
+            lines.append(f"시가 대비 {plan['entry_offset_pct']:+.0%} 눌림 관찰")
+    if reason and not risk:
+        label = DECISION_LABELS.get(reason) or HOLD_REASON_LABELS.get(reason)
+        lines.append(label or "기존 스캐너 매수 조건 확인 대기")
+    if values or risk or row.get("signal") or forecast or row.get("supply_line") or plan:
+        lines.extend(["", "판정 근거"])
     if values.get("price"):
         lines.append(f"최근 종가 {price_text(values['price'], market)} ({values.get('data_date') or '일자 미확인'})")
     if risk:
@@ -177,26 +198,6 @@ def render(row, at, entry=None, reason=None):
         lines.append(f"확인된 재료 {str(catalyst)[:180]}")
     if row.get("supply_line"):
         lines.append(row["supply_line"])
-    if plan:
-        label = TRACK_LABELS.get(plan.get("strategy"), "조건부 진입")
-        lines.append(f"{label} · 대상 거래일 {plan.get('expires_session') or '미확인'}")
-        if entry and entry.get("trade_ready"):
-            lines.append(f"확인 매도호가 {price_text(entry['indicative_entry'], market)}")
-            if entry.get("stop_price") and entry.get("take_profit_price"):
-                lines.append(f"손절 {price_text(entry['stop_price'], market)} · 익절 기준 {price_text(entry['take_profit_price'], market)}")
-            valid = entry.get("valid_until")
-            if valid:
-                expires = datetime.fromisoformat(valid).astimezone(KST)
-                lines.append(f"호가 유효 시각 {expires:%H:%M:%S} KST")
-        elif plan.get("entry_floor") and plan.get("entry_limit"):
-            lines.append(f"관찰 가격 {price_text(plan['entry_floor'], market)}~{price_text(plan['entry_limit'], market)}")
-        elif plan.get("entry_limit"):
-            lines.append(f"진입 상한 {price_text(plan['entry_limit'], market)}")
-        elif plan.get("entry_offset_pct") is not None:
-            lines.append(f"시가 대비 {plan['entry_offset_pct']:+.0%} 눌림 관찰")
-    if reason and not risk:
-        label = DECISION_LABELS.get(reason) or HOLD_REASON_LABELS.get(reason)
-        lines.append(label or "기존 스캐너 매수 조건 확인 대기")
     return "\n".join(lines)
 
 

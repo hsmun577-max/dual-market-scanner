@@ -64,14 +64,15 @@ class SectorAndRecoveryTests(unittest.TestCase):
         self.assertTrue(row['starting'])
         self.assertFalse(row['active'])
 
-    def test_sector_summary_is_first_in_live_message(self):
+    def test_sector_summary_follows_live_decision(self):
         rows=[dict(market='KR',name='반도체',symbol='091160.KS',early=True,active=True,starting=True,
                    source='daily_vs_20d',data_date='2026-11-17',turnover_ratio=2.3,
                    return_pct=1.,market_excess_pct=.5)]
         text=format_notification('KRX',[('005930',2.,.1,10000.,10020.,9819.6,(10500.,'과거 저항'))],
                                  datetime(2026,11,18,9,15,tzinfo=KST),sectors=rows)
-        self.assertTrue(text.startswith('오늘의 주요 섹터'))
-        self.assertLess(text.index('반도체'),text.index('분석 결과'))
+        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertIn('오늘의 주요 섹터', text)
+        self.assertGreater(text.index('반도체'),text.index('분석 결과'))
         self.assertNotIn('대표 ETF',text)
         self.assertNotIn('매수 신호',text)
 

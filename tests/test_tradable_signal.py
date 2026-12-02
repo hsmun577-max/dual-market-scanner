@@ -74,7 +74,7 @@ class TradableSignalTests(unittest.TestCase):
         text=format_requested_report([], [s],dict(completed=True),AT)
         # Short form (2026-11-25): name, score, price, target, stop, and the 30-second
         # validity of the quote — the long sell-rule paragraph is gone.
-        for phrase in ['매수 신호','종합 65.0','매수 10,000원','목표 11,000원','손절 −3%','11:10:30']:
+        for phrase in ['매수 신호','종합 65.0','매수 10,000원','익절 기준 10,600원','손절 −3%','11:10:30']:
             self.assertIn(phrase,text)
 
     def test_empty_orderbook_is_not_executable(self):

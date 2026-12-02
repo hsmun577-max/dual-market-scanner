@@ -331,9 +331,10 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
         (today_buy.code_for(row.get('symbol')), row.get('name'))
         for row in (ready or plans or [])])
     today_summary=today_buy.summary_line(today_entries)
-    # 알림 최상단: 지금 상승 흐름 · 시장 분위기 · (바뀌었으면) 흐름 변화.
+    # 시장 흐름은 매수 판정 아래 참고 블록에 모은다.
     regime_lines=asset_regime.header_lines(regime)
-    lines=[*([*regime_lines,''] if regime_lines else []),*sector_lines,*([*market_note] if market_note else []),'']
+    lines=[]
+    context_lines=[*regime_lines, *sector_lines, *(market_note or [])]
     if ready:
         lines.append(f'🟢 매수 신호 · {at:%m/%d %H:%M:%S} KST')
         if today_summary:
@@ -346,7 +347,7 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
             lines.append(plan_rule.text())
         for row in ready[:5]:
             code = str(row.get('symbol','')).split('.')[0]
-            target = row.get('bull_target') or row.get('base_target')
+            target = row.get('take_profit_price')
             try:
                 until = datetime.fromisoformat(row['valid_until']).strftime('%H:%M:%S')
             except (KeyError, TypeError, ValueError):
@@ -375,7 +376,9 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
                     + (f" · {until}까지" if until else "")])
                 continue
             evidence=row.get('catalyst') or {}
-            price_parts=[f"매수 {row['entry_limit']:,.0f}원",f"목표 {target:,.0f}원"]
+            price_parts=[f"매수 {row['entry_limit']:,.0f}원"]
+            if target is not None:
+                price_parts.append(f"익절 기준 {target:,.0f}원")
             if plan_rule is None or not plan_rule.covers_stop(row['stop_pct']):
                 price_parts.append(f"손절 −{row['stop_pct']:.0%}")
             lines.extend(['',f"• {row['name']} ({code}) · 종합 {row['score']:.1f}",
@@ -425,4 +428,6 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
     if evaluation.get("risk_disclosure_exclusions"):
         from nonchart_evidence import risk_exclusion_line
         lines.extend(["", risk_exclusion_line(evaluation["risk_disclosure_exclusions"])])
+    if context_lines:
+        lines.extend(['', '시장·테마 참고', *context_lines])
     return today_buy.mark_text('\n'.join(lines), today_entries)

@@ -306,7 +306,7 @@ class MessageIntegrationTests(unittest.TestCase):
         self.assertIn('오늘의 주요 섹터', text)
         self.assertIn('1위 기계·장비', text)
 
-    def test_live_message_keeps_the_sector_heading_first_and_shows_the_theme(self):
+    def test_live_message_puts_the_theme_after_the_decision(self):
         from datetime import timezone
         from zoneinfo import ZoneInfo
 
@@ -314,11 +314,11 @@ class MessageIntegrationTests(unittest.TestCase):
         snapshot = self.snapshot()
         text = format_notification('KRX', [], datetime(2026, 11, 23, 9, 15, tzinfo=ZoneInfo('Asia/Seoul')),
                                    None, sectors=[], themes=snapshot)
-        self.assertTrue(text.startswith('세부 테마'))
+        self.assertTrue(text.startswith('🟡 분석 결과'))
         self.assertNotIn('오늘의 주요 섹터', text)
         self.assertIn('휴머노이드·로봇·액추에이터', text)
         self.assertIn('휴림로봇 +30.0%', text)
-        self.assertLess(text.index('휴머노이드'), text.index('분석 결과'))
+        self.assertGreater(text.index('휴머노이드'), text.index('분석 결과'))
 
 
 class SessionAlignmentTests(unittest.TestCase):

@@ -50,7 +50,7 @@ def bars_from_rows(rows, opens, closes, zone, date_keys=("xymd",), time_keys=("x
     Rows outside ``[opens, closes)`` are dropped rather than shifted into a slot: a bar the
     market did not trade is not an observation.
     """
-    slots = {}
+    minutes = {}
     for row in rows:
         day = next((str(row.get(key)) for key in date_keys if row.get(key)), "")
         clock = next((str(row.get(key)) for key in time_keys if row.get(key)), "")
@@ -72,6 +72,9 @@ def bars_from_rows(rows, opens, closes, zone, date_keys=("xymd",), time_keys=("x
                     if _number(row.get(key)) is not None), price)
         if price is None or volume is None or price <= 0 or volume < 0:
             continue
+        minutes.setdefault(at, (price, volume, high, low))
+    slots = {}
+    for at, (price, volume, high, low) in sorted(minutes.items()):
         slot = int((at - opens).total_seconds()) // 300
         bar = slots.get(slot)
         if bar is None:
@@ -85,11 +88,13 @@ def bars_from_rows(rows, opens, closes, zone, date_keys=("xymd",), time_keys=("x
     return slots
 
 
-def domestic_bars(client, symbol, opens, closes):
+def domestic_bars(client, symbol, opens, closes, *, market="KRX"):
     body = _get(client, "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
                 "FHKST03010200",
-                {"FID_ETC_CLS_CODE": "1", "FID_INPUT_ISCD": symbol,
-                 "FID_INPUT_HOUR_1": "", "FID_PW_DATA_INCU_YN": "N"})
+                {"FID_COND_MRKT_DIV_CODE": "NX" if market == "NXT" else "J",
+                 "FID_ETC_CLS_CODE": "", "FID_INPUT_ISCD": symbol,
+                 "FID_INPUT_HOUR_1": closes.astimezone(KST).strftime("%H%M%S"),
+                 "FID_PW_DATA_INCU_YN": "N"})
     rows = body.get("output2") or []
     return bars_from_rows(rows, opens, closes, KST,
                           date_keys=("stck_bsop_date",), time_keys=("stck_cntg_hour",),
@@ -97,9 +102,9 @@ def domestic_bars(client, symbol, opens, closes):
                           high_keys=("stck_hgpr",), low_keys=("stck_lwpr",))
 
 
-def domestic_quote(client, symbol):
+def domestic_quote(client, symbol, *, market="KRX"):
     body = _get(client, "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
-                {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": symbol})
+                {"FID_COND_MRKT_DIV_CODE": "NX" if market == "NXT" else "J", "FID_INPUT_ISCD": symbol})
     output = body.get("output") or {}
     ask, bid = _number(output.get("askp1")), _number(output.get("bidp1"))
     if not ask or not bid or ask <= 0 or bid <= 0 or ask < bid:
@@ -149,8 +154,8 @@ def market_snapshot(market, symbols, opens, closes, client=None):
                 found = overseas_bars(client, code, opens, closes)
                 quote = overseas_quote(client, code)
             else:
-                found = domestic_bars(client, code, opens, closes)
-                quote = domestic_quote(client, code)
+                found = domestic_bars(client, code, opens, closes, market=market)
+                quote = domestic_quote(client, code, market=market)
         except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
             print(f"{market} {symbol} REST fallback unavailable ({type(exc).__name__})")
             continue

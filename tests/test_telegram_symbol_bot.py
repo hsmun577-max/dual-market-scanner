@@ -108,18 +108,17 @@ class ReplyTests(unittest.TestCase):
         self.assertIn("4분", fallback.kwargs["text"])
         self.assertEqual(ack.kwargs["offset"], 5)
 
-    def test_a_question_that_takes_a_while_says_so_before_the_result(self):
-        """3분 가까이 걸리는 질문에서 침묵하지 않는다(2026-12-01 "답장이 안 오네")."""
+    def test_a_slow_question_sends_only_the_result(self):
         bot = Telegram("test", "10")
-        bot.call = Mock(side_effect=[[message(4, 10, "삼성전자")], {}, {}, []])
-        analyse = Mock(side_effect=lambda query: (__import__("time").sleep(0.05), "관찰")[1])
-        with patch("telegram_symbol_bot.ACK_DELAY_SECONDS", 0.001):
-            self.assertEqual(handle_requests(bot, analyse), 1)
+        bot.call = Mock(side_effect=[[message(4, 10, "삼성전자")], {}, []])
+        def analyse(query):
+            self.assertEqual([record.args[0] for record in bot.call.call_args_list],
+                             ["getUpdates"])
+            return "관찰"
+        self.assertEqual(handle_requests(bot, analyse), 1)
         texts = [record.kwargs["text"] for record in bot.call.call_args_list
                  if record.args[0] == "sendMessage"]
-        self.assertEqual(len(texts), 2)
-        self.assertIn("삼성전자 확인 중", texts[0])
-        self.assertEqual(texts[1], "관찰")
+        self.assertEqual(texts, ["관찰"])
 
     def test_check_does_not_acknowledge_an_authorized_pending_message(self):
         bot = Telegram("test", "10")

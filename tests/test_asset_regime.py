@@ -308,30 +308,32 @@ class HeaderWiringTests(unittest.TestCase):
     def block(self):
         return asset_regime.assess(now=NOW, downloader=lambda symbols: market_series())
 
-    def test_intraday_alert_starts_with_the_regime_block(self):
+    def test_intraday_alert_puts_decision_before_market_context(self):
         text = kis_intraday.format_notification(
             'KRX', [], datetime(2026, 11, 24, 9, 15, tzinfo=kis_intraday.KST),
             None, [dict(market='KR', rank=1, name='반도체', return_pct=1.2)], None,
             regime=self.block())
         lines = text.split('\n')
-        self.assertTrue(lines[0].startswith('📈 글로벌 자산 흐름'))
-        self.assertTrue(lines[1].startswith('🌡️ 시장 분위기: '))
+        self.assertTrue(lines[0].startswith('🟡 분석 결과'))
+        self.assertIn('📈 글로벌 자산 흐름', text)
+        self.assertIn('🌡️ 시장 분위기: ', text)
         self.assertIn('오늘의 주요 섹터', text)
 
     def test_intraday_alert_without_a_regime_block_is_unchanged(self):
         text = kis_intraday.format_notification(
             'KRX', [], datetime(2026, 11, 24, 9, 15, tzinfo=kis_intraday.KST),
             None, [dict(market='KR', rank=1, name='반도체', return_pct=1.2)], None)
-        self.assertTrue(text.startswith('오늘의 주요 섹터'))
+        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertIn('오늘의 주요 섹터', text)
 
-    def test_exit_watch_starts_with_the_regime_block(self):
+    def test_exit_watch_puts_exit_status_before_context(self):
         text = kis_intraday.format_exit_watch(
             'KRX', [], datetime(2026, 11, 24, 9, 30, tzinfo=kis_intraday.KST),
             regime=self.block())
-        self.assertTrue(text.startswith('📈 글로벌 자산 흐름'))
-        self.assertIn('매도 규칙 점검', text)
+        self.assertTrue(text.startswith('매도 규칙 점검'))
+        self.assertIn('📈 글로벌 자산 흐름', text)
 
-    def test_daily_summary_starts_with_the_regime_block(self):
+    def test_daily_summary_puts_decision_before_market_context(self):
         report = dict(sector_header_override=['오늘의 주요 섹터', '1위 반도체'],
                       results=[], buy_evaluation=dict(completed=True),
                       asset_regime=self.block())
@@ -353,10 +355,11 @@ class HeaderWiringTests(unittest.TestCase):
                 patch('scanner.requests.post', side_effect=post):
             result = scanner.send_telegram_summary(report)
         self.assertTrue(result['sent'])
-        self.assertTrue(sent['text'].startswith('📈 글로벌 자산 흐름'))
+        self.assertTrue(sent['text'].startswith('🟡 분석 결과'))
+        self.assertIn('📈 글로벌 자산 흐름', sent['text'])
         self.assertIn('오늘의 주요 섹터', sent['text'])
 
-    def test_daily_summary_without_a_block_keeps_the_sector_header_first(self):
+    def test_daily_summary_without_regime_keeps_sector_context(self):
         report = dict(sector_header_override=['오늘의 주요 섹터', '1위 반도체'],
                       results=[], buy_evaluation=dict(completed=True))
         sent = {}
@@ -376,12 +379,14 @@ class HeaderWiringTests(unittest.TestCase):
                 patch('scanner.delivery_status', return_value=(True, 'ok')), \
                 patch('scanner.requests.post', side_effect=post):
             scanner.send_telegram_summary(report)
-        self.assertTrue(sent['text'].startswith('오늘의 주요 섹터'))
+        self.assertTrue(sent['text'].startswith('🟡 분석 결과'))
+        self.assertIn('오늘의 주요 섹터', sent['text'])
 
-    def test_requested_report_starts_with_the_regime_block(self):
+    def test_requested_report_puts_decision_before_market_context(self):
         text = tradable_signal.format_requested_report(
             ['오늘의 주요 섹터'], [], dict(completed=True), NOW, regime=self.block())
-        self.assertTrue(text.startswith('📈 글로벌 자산 흐름'))
+        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertIn('📈 글로벌 자산 흐름', text)
         self.assertIn('오늘의 주요 섹터', text)
 
     def test_attach_stores_the_block_on_the_report(self):
