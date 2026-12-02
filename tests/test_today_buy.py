@@ -20,6 +20,17 @@ NY = ZoneInfo("America/New_York")
 # 한국장 오전 8시 = 뉴욕 전날 저녁. 미국 계획의 '오늘'과 한국 계획의 '오늘'이 갈리는 시각이다.
 NOW = datetime(2026, 12, 1, 8, 0, tzinfo=KST)
 
+# `send_telegram_summary`는 그 순간의 시각으로 '오늘'을 계산한다(주입할 인자가 없다). 그래서
+# 스캐너 메시지를 만드는 테스트는 기준 시각 NOW의 날짜를 쓰게 고정해야 한다 — 고정하지 않으면
+# 실행 날짜가 2026-12-02로 넘어간 2026-12-02 05:35 CI에서 2026-12-01 계획이 '오늘 것'이 아니게
+# 되어 배지·요약 줄이 사라졌다(run 46739425544).
+REAL_TODAY = today_buy.today
+
+
+def at_now(market=None, now=None):
+    """실행 날짜 대신 기준 시각 NOW로 그 시장의 '오늘'을 돌려준다."""
+    return REAL_TODAY(market, NOW)
+
 
 def row(symbol="009150.KS", name="삼성전기", market="KR", session="2026-12-01",
         status="conditional_buy", score=65.2):
@@ -48,6 +59,7 @@ def message(report_obj, market="KRX"):
                                    "TELEGRAM_CHAT_ID": "fake",
                                    "DELIVERY_MARKET": market}), \
             patch("scanner.delivery_status", return_value=(True, "test")), \
+            patch("today_buy.today", at_now), \
             patch("scanner.requests.post") as post:
         post.return_value = Mock(status_code=200, json=lambda: {"ok": True})
         scanner.send_telegram_summary(report_obj)
