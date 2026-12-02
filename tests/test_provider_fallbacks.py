@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import rest_fallback
@@ -26,7 +26,7 @@ class RestFallbackTests(unittest.TestCase):
                 domestic_row("20261120", "090501", 99, 30, high=100, low=98),
                 domestic_row("20261120", "091001", 105, 40),
                 domestic_row("20261120", "091501", 120, 50)]
-        bars = bars_from_rows(rows, OPENS, CLOSES, KST,
+        bars = bars_from_rows(list(reversed(rows)) + [rows[1]], OPENS, CLOSES, KST,
                               date_keys=("stck_bsop_date",), time_keys=("stck_cntg_hour",),
                               price_keys=("stck_prpr",), volume_keys=("cntg_vol",),
                               high_keys=("stck_hgpr",), low_keys=("stck_lwpr",))
@@ -48,6 +48,13 @@ class RestFallbackTests(unittest.TestCase):
                               price_keys=("stck_prpr",), volume_keys=("cntg_vol",),
                               high_keys=("stck_hgpr",), low_keys=("stck_lwpr",))
         self.assertEqual(sorted(bars), [0])
+
+    def test_domestic_minute_request_includes_exchange_and_decision_time(self):
+        with patch("rest_fallback._get", return_value={}) as get:
+            for market, code in (("KRX", "J"), ("NXT", "NX")):
+                rest_fallback.domestic_bars(Mock(), "005930", OPENS, CLOSES, market=market)
+                self.assertEqual(get.call_args.args[-1]["FID_COND_MRKT_DIV_CODE"], code)
+                self.assertEqual(get.call_args.args[-1]["FID_INPUT_HOUR_1"], "091500")
 
     def test_domestic_quote_requires_a_real_ask_and_bid(self):
         client = Mock(headers={})

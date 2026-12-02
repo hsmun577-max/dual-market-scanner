@@ -115,12 +115,12 @@ class EntryTests(unittest.TestCase):
 class SummaryTests(unittest.TestCase):
     def test_one_line_says_how_many_and_which(self):
         entries = [dict(name="삼성전기", code="009150"), dict(name="NC", code="036570")]
-        self.assertEqual(today_buy.summary_line(entries), "🔴 당일 매수 2종목 · 삼성전기 · NC")
+        self.assertEqual(today_buy.summary_line(entries), "📌 오늘 매수 계획·신호 2종목 · 삼성전기 · NC")
 
     def test_a_long_list_says_how_many_are_cut(self):
         entries = [dict(name=f"종목{index}", code=f"00000{index}") for index in range(8)]
         self.assertEqual(today_buy.summary_line(entries),
-                         "🔴 당일 매수 8종목 · 종목0 · 종목1 · 종목2 · 종목3 · 종목4 · 외 3종목")
+                         "📌 오늘 매수 계획·신호 8종목 · 종목0 · 종목1 · 종목2 · 종목3 · 종목4 · 외 3종목")
 
     def test_no_entry_is_no_line(self):
         self.assertEqual(today_buy.summary_line([]), "")
@@ -132,7 +132,7 @@ class BadgeTests(unittest.TestCase):
             ["🟡 조건부 매수 계획", "• 삼성전기 (009150) · 조건부 매수 · 종합 65.2",
              "  매수 상한 778,000원 · 목표 +6%"],
             [dict(name="삼성전기", code="009150")])
-        self.assertEqual(lines[1], "• 🔴 [당일매수] 삼성전기 (009150) · 조건부 매수 · 종합 65.2")
+        self.assertEqual(lines[1], "• 📌 [오늘 계획·신호] 삼성전기 (009150) · 조건부 매수 · 종합 65.2")
         self.assertEqual(lines[2], "  매수 상한 778,000원 · 목표 +6%")
 
     def test_another_symbol_keeps_its_line(self):
@@ -149,7 +149,7 @@ class BadgeTests(unittest.TestCase):
     def test_a_multi_line_block_is_marked_line_by_line(self):
         lines = today_buy.mark_lines(["• 삼성전기 (009150) · 조건부 매수\n  매수 상한 778,000원"],
                                      [dict(code="009150")])
-        self.assertEqual(lines, ["• 🔴 [당일매수] 삼성전기 (009150) · 조건부 매수",
+        self.assertEqual(lines, ["• 📌 [오늘 계획·신호] 삼성전기 (009150) · 조건부 매수",
                                  "  매수 상한 778,000원"])
 
     def test_a_line_without_a_code_is_left_alone(self):
@@ -160,8 +160,8 @@ class BadgeTests(unittest.TestCase):
 class ScannerMessageTests(unittest.TestCase):
     def test_the_message_opens_the_plan_block_with_the_today_buy_summary(self):
         text = message(report(row()))
-        self.assertIn("🔴 당일 매수 1종목 · 삼성전기", text)
-        self.assertIn("• 🔴 [당일매수] 삼성전기 (009150)", text)
+        self.assertIn("📌 오늘 매수 계획·신호 1종목 · 삼성전기", text)
+        self.assertIn("• 📌 [오늘 계획·신호] 삼성전기 (009150)", text)
 
     def test_a_plan_from_a_previous_session_carries_no_badge(self):
         text = message(report(row(session="2026-11-28")))
@@ -176,8 +176,8 @@ class ScannerMessageTests(unittest.TestCase):
             current_return_pct=2.8, sessions_held=1, target_price=824680,
             stop_price=754660, stop_pct=0.03, take_profit_pct=0.06)])
         self.assertIn("체결 미확인", lines[0])
-        self.assertIn("🔴 당일 매수 1종목 · 삼성전기", lines[1])
-        self.assertTrue(any(line.startswith("• 🔴 [당일매수] 삼성전기") for line in lines))
+        self.assertIn("📌 오늘 매수 계획·신호 1종목 · 삼성전기", lines[1])
+        self.assertTrue(any(line.startswith("• 📌 [오늘 계획·신호] 삼성전기") for line in lines))
 
     def test_todays_entry_is_listed_before_an_older_open_position(self):
         today = today_buy.today("KR", datetime.now(KST)).isoformat()
@@ -190,7 +190,7 @@ class ScannerMessageTests(unittest.TestCase):
                      current_return_pct=0.3, sessions_held=0, target_price=824680,
                      stop_price=754660)
         lines = exit_watch.format_block([older, newer])
-        self.assertTrue(lines[2].startswith("• 🔴 [당일매수] 삼성전기"))
+        self.assertTrue(lines[2].startswith("• 📌 [오늘 계획·신호] 삼성전기"))
 
 
 class IntradayMessageTests(unittest.TestCase):
@@ -200,8 +200,8 @@ class IntradayMessageTests(unittest.TestCase):
                           decision=dict(action="hold", reason="fixed", mode="fixed",
                                         target_price=74200, stop_price=67900, peak=71400))]
         text = kis_intraday.format_exit_watch("KRX", decisions, NOW)
-        self.assertIn("🔴 당일 매수 1종목 · 삼성전자", text)
-        self.assertIn("• 🔴 [당일매수] 삼성전자 (005930)", text)
+        self.assertIn("📌 오늘 매수 계획·신호 1종목 · 삼성전자", text)
+        self.assertIn("• 📌 [오늘 계획·신호] 삼성전자 (005930)", text)
 
     def test_the_intraday_buy_signal_block_names_the_today_buy(self):
         candidate = ("005930", 0.05, 0.001, 70000, 70500, 68000, None)
@@ -210,8 +210,8 @@ class IntradayMessageTests(unittest.TestCase):
                    "name": "삼성전자"}
         text = kis_intraday.format_notification("KRX", [candidate], NOW,
                                                 {"005930": company}, None, None)
-        self.assertIn("🔴 당일 매수 1종목 · 삼성전자", text)
-        self.assertIn("• 🔴 [당일매수] 삼성전자 (005930)", text)
+        self.assertIn("📌 오늘 매수 계획·신호 1종목 · 삼성전자", text)
+        self.assertIn("• 📌 [오늘 계획·신호] 삼성전자 (005930)", text)
 
 
 class SymbolReplyTests(unittest.TestCase):
@@ -230,8 +230,8 @@ class SymbolReplyTests(unittest.TestCase):
                 return telegram_symbol_analysis.render(row, at)
 
         today = today_buy.today("KR", datetime.now(KST)).isoformat()
-        self.assertTrue(reply(today).split("\n")[0].startswith("🔴 [당일매수] "))
-        self.assertFalse(reply("2026-11-28").split("\n")[0].startswith("🔴 [당일매수] "))
+        self.assertIn("오늘 조건부 계획", reply(today))
+        self.assertNotIn("오늘 조건부 계획", reply("2026-11-28"))
 
 
 if __name__ == "__main__":

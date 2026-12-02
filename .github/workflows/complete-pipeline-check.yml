@@ -23,14 +23,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt pytest
       - name: Compile repository Python
         run: python -m compileall -q .
       - name: Run every offline regression test
-        run: |
-          for test_file in tests/test_*.py; do
-            PYTHONPATH=. python "$test_file"
-          done
+        run: python -m pytest -q
       - name: Verify live provider coverage without sending
         if: github.event_name != 'push'
         env:

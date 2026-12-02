@@ -317,12 +317,12 @@ class MessageBlockTests(unittest.TestCase):
         self.assertIn('• 한화에어로스페이스', text)
         self.assertIn('촉매: 수주·M&A', text)
 
-    def test_intraday_message_puts_the_block_before_the_buy_heading(self):
+    def test_intraday_message_puts_the_block_after_the_buy_heading(self):
         from kis_intraday import format_notification
         text = format_notification('NXT', [], datetime(2026, 11, 24, 8, 15, tzinfo=KST),
                                    None, sectors=[], themes=None, kr_premarket=self.items())
         self.assertIn(HEADING, text)
-        self.assertLess(text.index(HEADING), text.index('분석 결과'))
+        self.assertGreater(text.index(HEADING), text.index('분석 결과'))
 
     def test_daily_summary_renders_the_prepared_watch(self):
         import scanner
@@ -340,7 +340,7 @@ class MessageBlockTests(unittest.TestCase):
         message = post.call_args.kwargs['json']['text']
         self.assertIn(HEADING, message)
         self.assertIn('삼성전자 (005930)', message)
-        self.assertLess(message.index(HEADING), message.index('분석 결과'))
+        self.assertGreater(message.index(HEADING), message.index('분석 결과'))
 
 
 if __name__ == '__main__':

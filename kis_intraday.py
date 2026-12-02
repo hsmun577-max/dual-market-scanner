@@ -1959,8 +1959,6 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         dump(samples_path.with_name(f"{samples_path.stem}-decisions-replay.json"),
              {"signal_at": decision_at.isoformat(), "counts": counts, "symbols": decisions,
               "composite_scores": composite_scores, "source": source}, indent=2)
-        if len(rejected_set) == len(symbols):
-            raise RuntimeError("개장 전 구독 승인에 성공한 종목이 없습니다")
         return dict(candidates=candidates, decisions=decisions, counts=counts,
                     composite_scores=composite_scores, source=source)
 
@@ -2007,6 +2005,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                         break
                     rejected.update(symbol for _, symbol in pending)
                     print(f"{market} 구독 검증 {len(symbols) - len(rejected)}/{len(symbols)}")
+                    if len(rejected) == len(symbols):
+                        break
                     flags["task"] = publish(rejected, "stream")
                     flags["deadline"] = closes + timedelta(minutes=followup_minutes, seconds=30)
                     continue
@@ -2065,10 +2065,10 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             attempts += 1
             if not flags["evaluated"] and datetime.now(KST) >= opens:
                 incomplete_tape.update(symbols)
-            print(f"{market} 실시간 연결 끊김 ({type(exc).__name__}) · 재연결 시도 {attempts}/{reconnect_attempts}", flush=True)
             if attempts > reconnect_attempts or datetime.now(KST) >= closes + timedelta(minutes=2):
-                print(f"{market} 실시간 재연결 포기 · REST 5분봉 대체 수집", flush=True)
+                print(f"{market} 실시간 재연결 종료 ({type(exc).__name__})", flush=True)
                 break
+            print(f"{market} 실시간 연결 끊김 ({type(exc).__name__}) · 재연결 {attempts}/{reconnect_attempts}", flush=True)
             await asyncio.sleep(RECONNECT_BACKOFF_SECONDS[min(attempts - 1, len(RECONNECT_BACKOFF_SECONDS) - 1)])
 
     if not flags["evaluated"]:
@@ -2086,7 +2086,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             print(f"{market} REST 5분봉 {len(rest_bars)}종목 · 호가 {len(rest_quotes)}종목", flush=True)
             # The bars are the opening bars, but the quote is taken now: the decision time
             # used to age-check that quote is therefore now, not the planned close time.
-            flags["task"] = publish(set(), "rest", datetime.now(KST))
+            rejected.difference_update(rest_bars)
+            flags["task"] = publish(rejected, "rest", datetime.now(KST))
         else:
             raise RuntimeError(f"{market} 실시간·REST 모두 시세를 받지 못해 판정할 수 없습니다")
 
@@ -2184,7 +2185,7 @@ def format_exit_watch(market, decisions, closes, regime=None):
     """One message that says what the sell rule says now, and that no fill was observed."""
     overseas = market.startswith("US-")
     regime_lines = asset_regime.header_lines(regime)
-    lines = ([*regime_lines, ""] if regime_lines else []) + [
+    lines = [
         f"매도 규칙 점검 · {closes:%m/%d %H:%M} {'ET' if overseas else 'KST'} 신호 기준",
         "실제 체결은 확인되지 않았습니다. 신호가 기준가로 계산한 참고 판정입니다."]
     # 이 블록의 종목은 그 세션에 나간 매수 신호로 산 종목이다. 머리에 한 줄로 모아 보이고
@@ -2224,7 +2225,8 @@ def format_exit_watch(market, decisions, closes, regime=None):
                           f"  현재 {price_label(row['last_price'])} · 신호가 대비 {row['return_pct']:+.2f}%",
                           f"  익절 {price_label(decision.get('target_price'))} · 손절 {price_label(decision.get('stop_price'))}"])
     summary = today_buy.summary_line(today_entries)
-    return today_buy.mark_text("\n".join(lines + ([summary] if summary else []) + body),
+    context = ["", "시장 참고", *regime_lines] if regime_lines else []
+    return today_buy.mark_text("\n".join(lines + ([summary] if summary else []) + body + context),
                                today_entries)
 
 def confirmed_contract_events(companies, market, observed_at):
@@ -2268,25 +2270,22 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     confirmed = [row for row in candidates if row[4] is not None
                  and companies.get(row[0], {}).get("forecast", {}).get("composite_score") is not None]
     timestamp = f"{closes:%m/%d %H:%M} ET" if overseas else f"{closes:%m/%d %H:%M} KST"
-    assessed=sum(c.get('forecast',{}).get('assessment_status')=='complete'
-                 and c.get('forecast',{}).get('composite_score') is not None for c in companies.values())
+    assessed=sum(c.get("forecast", {}).get("composite_score") is not None
+                 for c in companies.values())
     incomplete=len(companies)-assessed
     heading='🟢 매수 신호' if confirmed else '🟡 분석 상태' if incomplete and not assessed else '🟡 분석 결과'
     # 대분류 ETF 한 단어 대신 세부 테마 블록을 붙인다. 테마 자료가 없으면 기존 머리줄 그대로다.
     header = sector_section(sectors, themes, "US" if overseas else "KR")
     from premarket_signals import format_block as format_premarket_block
     premarket_lines = format_premarket_block(premarket)
-    # 국내 핵심 대표주의 NXT 장전 움직임·촉매·간밤 미국 연동. 미국 블록과 같은 자리(매수 신호 위)에 둔다.
+    # 국내 핵심 대표주의 NXT 장전 움직임·촉매·간밤 미국 연동.
     from kr_premarket import format_block as format_kr_premarket_block
     kr_premarket_lines = format_kr_premarket_block(kr_premarket)
-    # 알림 최상단: 지금 상승 흐름 · 시장 분위기 · (바뀌었으면) 흐름 변화.
+    # 시장 흐름은 매수 판정 아래 참고 블록에 모은다.
     # `regime`은 호출부가 한 번 조회해 넘긴다(테스트·발송 경로가 시세를 다시 받지 않는다).
     regime_lines = asset_regime.header_lines(regime)
-    # 장전 사전 시그널은 매수 판정과 별개다. 매수 신호 머리줄보다 위에 둔다.
-    lines = ((regime_lines + [""] if regime_lines else [])
-             + header + (["", *premarket_lines] if premarket_lines else [])
-             + (["", *kr_premarket_lines] if kr_premarket_lines else [])
-             + ["", f"{heading} · {timestamp}"])
+    context_lines = (regime_lines + header + premarket_lines + kr_premarket_lines)
+    lines = [f"{heading} · {timestamp}"]
     if not confirmed:
         if assessed:
             lines.append(f"판정 완료 {assessed}종목 · 매수 조건 충족 없음")
@@ -2338,6 +2337,8 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
                       + ("" if plan_rule else " · 5거래일 보유")])
     if len(confirmed) > 5:
         lines.append(f"   {rest_note(len(confirmed), 5)} (분석자료 참고)")
+    if context_lines:
+        lines.extend(["", "시장·테마 참고", *context_lines])
     if urgent:
         import urgent_issues
         block = urgent_issues.format_urgent_block(urgent)
@@ -2452,6 +2453,7 @@ def filter_us_updates(candidates, today, path):
 
 
 def main():
+    isolate_yfinance_cache()
     import exchange_calendars
 
     parser = argparse.ArgumentParser(description=__doc__)

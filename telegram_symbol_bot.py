@@ -5,8 +5,6 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -14,10 +12,6 @@ from telegram_text import split_telegram_text
 
 HELP = "종목명이나 티커 하나를 보내주세요. 예) 삼성전자, 005930, NVDA"
 ANALYSIS_TIMEOUT = 240
-# 한 종목 확인은 3분 안팎이다. 그동안 아무 말도 없으면 요청이 사라진 것처럼 보여서,
-# 이 시간을 넘길 때만 먼저 한 줄을 보낸다(2026-12-01 "답장이 안 오네").
-ACK_DELAY_SECONDS = 20
-ACK_TEXT = "🔎 {query} 확인 중입니다 · 보통 2~3분 걸립니다. 끝나면 결과를 바로 보내드릴게요."
 # 서버가 기다려 주는 long polling 한 번의 길이와, --serve가 기본으로 버티는 시간.
 LONG_POLL_SECONDS = 25
 SERVE_WINDOW_SECONDS = 600
@@ -106,28 +100,12 @@ def run_analysis(analyse, query):
         return "🟡 분석 자료를 가져오지 못했습니다. 잠시 후 같은 종목명을 다시 보내주세요."
 
 
-def answer(bot, update, query, analyse, ack_delay=None):
-    """Analyse one request, sending a progress line first if it is taking a while."""
-    ack_delay = ACK_DELAY_SECONDS if ack_delay is None else ack_delay
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(run_analysis, analyse, query)
-        try:
-            return future.result(timeout=ack_delay)
-        except FuturesTimeout:
-            try:
-                bot.reply(update, ACK_TEXT.format(query=query))
-            except TelegramError as exc:
-                # 확인 문구를 못 보내도 분석 결과는 보내야 한다.
-                print(f"Telegram progress reply unavailable ({exc})", flush=True)
-            return future.result()
-
-
 def handle_requests(bot, analyse, limit=3):
     processed = 0
     for update in bot.updates():
         query = bot.query(update)
         if query is not None:
-            bot.reply(update, answer(bot, update, query, analyse))
+            bot.reply(update, run_analysis(analyse, query))
             processed += 1
         bot.acknowledge(update)
         if processed >= limit:
@@ -157,7 +135,7 @@ def serve(bot, analyse, window=SERVE_WINDOW_SECONDS):
         for update in updates:
             query = bot.query(update)
             if query is not None:
-                bot.reply(update, answer(bot, update, query, analyse))
+                bot.reply(update, run_analysis(analyse, query))
                 answered += 1
             bot.acknowledge(update)
     print(f"Telegram stock replies (serve): {answered}", flush=True)

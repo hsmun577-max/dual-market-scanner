@@ -21,9 +21,9 @@
 
 표기 규칙:
 
-* 종목 줄 앞에 `🔴 [당일매수]` 배지 — 이 경로들은 텔레그램 `parse_mode`를 쓰지 않으므로
+* 종목 줄 앞에 `📌 [오늘 계획·신호]` 배지 — 이 경로들은 텔레그램 `parse_mode`를 쓰지 않으므로
   이모지와 대괄호가 그대로 보인다(HTML·Markdown 파싱 규칙과 충돌하지 않는다).
-* 블록 머리에 `🔴 당일 매수 2종목 · 삼성전자 · SK하이닉스` 한 줄.
+* 블록 머리에 `📌 오늘 매수 계획·신호 2종목 · 삼성전자 · SK하이닉스` 한 줄.
 * 같은 종목이 메시지의 다른 블록(긴급 이슈·관찰 후보 등)에 또 나오면 그 줄에도 배지를
   붙인다 — 목록 사이를 오갈 때 같은 종목을 두 번 찾지 않게.
 """
@@ -34,8 +34,8 @@ from zoneinfo import ZoneInfo
 
 KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
-BADGE = "🔴 [당일매수]"
-SUMMARY_PREFIX = "🔴 당일 매수"
+BADGE = "📌 [오늘 계획·신호]"
+SUMMARY_PREFIX = "📌 오늘 매수 계획·신호"
 # 블록 머리 요약에 이름을 몇 개까지 적을지. 계획 블록은 다섯 건까지만 싣는다.
 SUMMARY_NAMES = 5
 
@@ -177,7 +177,7 @@ def signals(plans):
 
 
 def summary_line(found):
-    """`🔴 당일 매수 2종목 · 삼성전자 · SK하이닉스` — 없으면 빈 문자열."""
+    """`📌 오늘 매수 계획·신호 2종목 · 삼성전자 · SK하이닉스` — 없으면 빈 문자열."""
     found = [item for item in found or [] if item.get("name")]
     if not found:
         return ""

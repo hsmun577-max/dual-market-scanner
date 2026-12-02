@@ -117,7 +117,7 @@ class RequestedReportTests(unittest.TestCase):
 
     def signal(self, symbol, name, stop):
         return dict(symbol=symbol, name=name, trade_ready=True, score=65.0, track='trend',
-                    entry_limit=10000, base_target=10600, bull_target=11000,
+                    entry_limit=10000, base_target=10600, bull_target=11000, take_profit_price=10600,
                     stop_pct=stop, take_profit_pct=0.06, stop_price=int(10000 * (1 - stop)),
                     valid_until=(self.at + timedelta(seconds=30)).isoformat(),
                     asset_class='stock')
@@ -130,7 +130,7 @@ class RequestedReportTests(unittest.TestCase):
         self.assertEqual(text.count('손절 −3%'), 1)
         self.assertIn('공통 기준: 목표 +6%(5거래일) · 손절 −3%', text)
         # 종목마다의 목표 금액은 이름마다 다르므로 그대로 남는다.
-        self.assertEqual(text.count('목표 11,000원'), 2)
+        self.assertEqual(text.count('익절 기준 10,600원'), 2)
 
     def test_one_signal_still_names_its_own_stop(self):
         text = format_requested_report(['[섹터]'], [self.signal('005930.KS', '삼성전자', .03)],

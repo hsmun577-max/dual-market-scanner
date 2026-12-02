@@ -1798,7 +1798,7 @@ def send_telegram_summary(report):
         result["suppressed_by_gate"]=True
         return result
 
-    # 알림 최상단: 지금 상승 흐름 · 시장 분위기 · (바뀌었으면) 흐름 변화.
+    # 시장 흐름은 매수 판정 아래 참고 블록에 모은다.
     regime_lines = asset_regime.header_lines(report.get('asset_regime'))
     # 세부 테마가 있으면 그것만 보낸다. 대분류 ETF 순위('1위 기계·장비')는 같은 내용을 두 번
     # 말하는 것이고, 세부 테마는 그보다 구체적인 같은 정보다. 테마가 비었을 때만 예전 섹터 폴백.
@@ -1812,15 +1812,15 @@ def send_telegram_summary(report):
                             for line in regime_lines]
     sector_header = [] if theme_block else list(
         report.get('sector_header_override') or format_sector_header(report.get("sectors", [])))
-    lines = ((regime_lines + ['']) if regime_lines else []) + sector_header + theme_block
+    context_lines = ((regime_lines + ['']) if regime_lines else []) + sector_header + theme_block
     market = delivery_regime_market()
-    lines.extend(market_regime_note(report, market))
+    context_lines.extend(market_regime_note(report, market))
     # 미국 장전 요약에는 게이트와 무관한 장전 사전 시그널을 붙인다. 이 블록은 발송 전에
     # preopen_delivery/premarket_signals가 준비해 두고, 발송 시점에는 다시 조회하지 않는다.
     from premarket_signals import format_block as format_premarket_block
     premarket_lines = format_premarket_block((report.get('premarket_watch') or {}).get('items'))
     if premarket_lines:
-        lines.extend(['', *premarket_lines])
+        context_lines.extend(['', *premarket_lines])
     # 국내 핵심 대표주의 NXT 장전 움직임·촉매·간밤 미국 연동도 같은 참고 블록으로 붙인다.
     # 장전 실행에서 모은 감시만 싣는다(정규장 장중 스캔에는 이미 지난 창문이다).
     kr_watch = report.get('kr_premarket_watch') or {}
@@ -1830,27 +1830,27 @@ def send_telegram_summary(report):
         kr_lines = (format_kr_premarket_block(kr_watch.get('items'), kr_watch.get('session'))
                     if include_kr_premarket(kr_watch) else [])
         if kr_lines:
-            lines.extend(['', *kr_lines])
+            context_lines.extend(['', *kr_lines])
     from sector_catalyst_watch import format_block as format_sector_catalysts
     sector_catalyst_lines = format_sector_catalysts(report.get("kr_sector_catalyst_watch"), market)
     if sector_catalyst_lines:
-        lines.extend(["", *sector_catalyst_lines])
+        context_lines.extend(["", *sector_catalyst_lines])
     from theme_priority import format_block as format_theme_priority
     priority_lines = format_theme_priority(report.get("theme_research_priority"), market)
     if priority_lines:
-        lines.extend(["", *priority_lines])
+        context_lines.extend(["", *priority_lines])
     from scheduled_event_watch import format_block as format_scheduled_events
     event_lines = format_scheduled_events(report.get("scheduled_event_watch"), market)
     if event_lines:
-        lines.extend(["", *event_lines])
+        context_lines.extend(["", *event_lines])
     from issuer_catalyst_discovery import format_block as format_issuer_catalysts
     issuer_lines = format_issuer_catalysts(report.get('issuer_catalyst_discovery') or {}, market)
     if issuer_lines:
-        lines.extend(['', *issuer_lines])
+        context_lines.extend(['', *issuer_lines])
     from bearish_watch import format_block as format_bearish_watch
     bearish_lines = format_bearish_watch(report.get('bearish_watch'), market)
     if bearish_lines:
-        lines.extend(['', *bearish_lines])
+        context_lines.extend(['', *bearish_lines])
     # The reversal tracks are delivered in their own section: they are exempt from the
     # regime gate by design (they are the entries a downtrend leaves on the table), so
     # they must never be read as momentum buys that passed it.
@@ -1873,7 +1873,7 @@ def send_telegram_summary(report):
     heading = '🟡 조건부 매수 계획' if conditional_rows else '🟡 사전 관찰' if confirmed else '🟡 분석 결과' if (
         report.get('buy_evaluation', {}).get('completed') is True
         or report.get('buy_evaluation', {}).get('decision_completed', 0) > 0) else '🟡 분석 상태'
-    lines.extend(["", heading])
+    lines = [heading]
     # 당일 매수 종목(오늘 세션에 매수하라고 나간 계획)은 계획 줄 위에서 한 줄로 먼저 말한다
     # (2026-12-01 지시: "당일매수한종목은 메세지에 눈에잘띄게"). 계획 줄·다른 블록의 같은
     # 종목에는 아래 `today_buy.mark_lines`가 배지를 붙인다.
@@ -1915,15 +1915,19 @@ def send_telegram_summary(report):
         from catalyst_track import MIN_ENTRY_VOLUME_RATIO
         lines.append(f"확정 공시 근거 · 장초반 시가 아래·거래량 {MIN_ENTRY_VOLUME_RATIO:.1f}배 미달이면 진입 안 함")
     for item in confirmed[:5]:
-        lines.append(telegram_candidate_line(item, plan_rule))
+        candidate = telegram_candidate_line(item, plan_rule)
+        if candidate:
+            lines.extend(["", candidate])
     if len(confirmed) > 5:
         lines.append(f"   {rest_note(len(confirmed), 5)} (분석자료 참고)")
     if rebound:
         lines.extend(["", "🟡 [반등 눌림 후보]"])
         for item in rebound[:5]:
-            lines.append(telegram_rebound_line(item))
+            lines.extend(['', telegram_rebound_line(item)])
         if len(rebound) > 5:
             lines.append(f"   {rest_note(len(rebound), 5)} (분석자료 참고)")
+    if context_lines:
+        lines.extend(['', '시장·테마 참고', *context_lines])
     # 보유·매도 감시: 직전 세션 계획의 진입가를 기준으로 +6% · 트레일링 · 손절 · 5거래일
     # 만기를 본다(계좌 체결을 읽지 않으므로 가정임을 블록이 밝힌다). 계산은
     # `exit_watch`가 발송 전에 끝내고, 여기서는 그 줄만 싣는다.
@@ -1983,10 +1987,10 @@ def send_telegram_summary(report):
                      else "※ 익절 +6% · 급등 시 트레일링 보유 · 손절은 실제 체결가 기준")
     # 리스크 공시로 배제한 종목은 조용히 사라지지 않는다 — 왜 후보에 없는지를 한 줄로 남긴다.
     from nonchart_evidence import risk_exclusion_line
-    risk_line = risk_exclusion_line(
-        (report.get('buy_evaluation') or {}).get('risk_disclosure_exclusions'))
+    risks = evaluation_view(report, market).get('risk_disclosure_exclusions') or []
+    risk_line = risk_exclusion_line([row for row in risks if not market or row.get('market') == market])
     if risk_line:
-        notes.append(risk_line)
+        lines.insert(1, risk_line)
     thin = caveat_summary(report, [*confirmed, *rebound, *inflow])
     if thin:
         notes.append(f"※ {thin}")
