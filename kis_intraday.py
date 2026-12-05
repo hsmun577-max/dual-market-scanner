@@ -49,6 +49,14 @@ US_SYMBOLS = ("AAPL", "MSFT", "NVDA", "AMD", "AMZN", "META", "GOOGL", "TSLA")
 # 바스켓 밖 종목으로 넘긴다. 조회 실패면 비어 있고, 그때는 클러스터가 나오지 않는다.
 INTRADAY_RANK_QUOTES = {}
 OPEN_TIMES = {"NXT": time(8), "KRX": time(9), "US-early": time(4), "US-late": time(8, 20)}
+# GitHub Actions 크론은 정시에 뜨지 않는다. 국내 장 수집(daily)은 2026-12-02 08:17, 12-03 09:26,
+# 12-04 09:14처럼 개장 뒤 15~26분에 시작해 종전 허용(+14분)을 넘겨 사흘 연속 실패했고, 그날
+# 신호를 통째로 잃었다. 늦게라도 그날 5분봉 수집을 시작하도록 국내 장은 35분까지 받아들이고,
+# 늦은 시작은 다음 5분 경계(+40분)로 미뤄 완전한 봉부터 모은다. 미국 장은 장전 창이 따로 있어
+# 종전 허용을 그대로 둔다.
+LATE_START_GRACE_MINUTES = 35
+MAX_COLLECTION_DELAY_MINUTES = 40
+US_LATE_START_GRACE_MINUTES = 14
 BAR_SECONDS = 300
 DECISION_MINUTES = 25
 OPENING_SLOTS = frozenset(range(DECISION_MINUTES // 5))
@@ -110,13 +118,22 @@ def intraday_delivery_status(market, now, decision_at, key=None):
     return True, "within_intraday_decision_window"
 
 
-def collection_open(scheduled, ready_at):
+def collection_window(market, scheduled, intraday_leaders=False):
+    """(earliest, latest) accepted start around the scheduled collection window."""
+    if market.startswith("US-"):
+        lead, late = 230, US_LATE_START_GRACE_MINUTES
+    else:
+        lead, late = (170 if intraday_leaders else 100), LATE_START_GRACE_MINUTES
+    return scheduled - timedelta(minutes=lead), scheduled + timedelta(minutes=late)
+
+
+def collection_open(scheduled, ready_at, late_minutes=MAX_COLLECTION_DELAY_MINUTES):
     """Keep the scheduled window or use the next complete five-minute boundary."""
-    for minutes in (0, 5, 10, 15):
+    for minutes in range(0, late_minutes + 1, 5):
         start = scheduled + timedelta(minutes=minutes)
         if ready_at + timedelta(minutes=1) <= start:
             return start
-    raise RuntimeError("개장 후 15분 이내에 완전한 5분봉 수집을 시작하지 못했습니다")
+    raise RuntimeError(f"개장 후 {late_minutes}분 이내에 완전한 5분봉 수집을 시작하지 못했습니다")
 
 
 def wait_for_connection_window(opens):
@@ -2481,8 +2498,8 @@ def main():
             parser.error("--intraday-leaders requires KRX")
         opens += timedelta(minutes=65)
     scheduled_open = opens
-    max_lead = 230 if overseas else (170 if args.intraday_leaders else 100)
-    if not opens - timedelta(minutes=max_lead) <= now <= opens + timedelta(minutes=14):
+    earliest, latest = collection_window(market, opens, args.intraday_leaders)
+    if not earliest <= now <= latest:
         raise SystemExit(f"수집 창을 놓쳤거나 너무 이릅니다. 현재 {now.isoformat()}, 목표 {opens.isoformat()}")
 
     keys = [os.getenv(name, "").strip() for name in (
@@ -2611,6 +2628,9 @@ def main():
                 events.extend(confirmed_contract_events(refreshed, market, checked_at))
                 return refreshed, events
 
+            # 준비 단계가 몇 분 걸려도 첫 봉을 놓치지 않도록 기다리기 직전에 경계를 다시 잡는다.
+            # (늦게 뜬 실행은 여기서 다음 5분 경계로 밀리고, 이른 실행은 종전과 같다.)
+            opens = collection_open(scheduled_open, datetime.now(local_zone))
             wait_for_connection_window(opens)
             approval = request_approval(app_key, app_secret)
             opens = collection_open(scheduled_open, datetime.now(local_zone))
