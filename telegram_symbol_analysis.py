@@ -162,6 +162,9 @@ def render(row, at, entry=None, reason=None):
         label = TRACK_LABELS.get(plan.get("strategy"), "조건부 진입")
         session = "오늘 조건부 계획" if title.startswith("🟡") and today_buy.is_today_plan(plan, market, at) else "대상 거래일"
         lines.extend(["", f"{label} · {session} {plan.get('expires_session') or '미확인'}"])
+        if row.get('strategy_context'):
+            from strategy_router import explanation
+            lines.append(explanation(row['strategy_context']))
         if entry and entry.get("trade_ready"):
             lines.append(f"확인 매도호가 {price_text(entry['indicative_entry'], market)}")
             if entry.get("take_profit_price"):
@@ -266,6 +269,8 @@ def analyse(query):
             row["company_forecast"] = build_company_forecast(company, values, values["price"], at,
                 row["risk_evidence"], sectors, supply=supply, consensus=consensus)
         reference = scanner.last_completed_session(market, at).isoformat()
+        import asset_regime
+        report['asset_regime'] = asset_regime.cached_block(at)
         report["preopen_session"] = next_session(reference, market)
         evaluate_preopen(report, reference, at, market=market)
         plan = row.get("preopen_signal")

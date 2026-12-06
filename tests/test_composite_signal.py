@@ -15,7 +15,7 @@ def inputs():
         trailing_pe=25.,forward_pe=20.,sector='Technology',filing_status='checked',news_status='ok',
         event_analysis=dict(generated_at='2026-11-18T08:00:00+09:00',status='no_material_events_identified',
                             feed_coverage=[dict(status='checked')],unread_events=[]))
-    indicators=dict(price=100.,ma20=98.,return_5d=.03,return_20d=.08,
+    indicators=dict(price=100.,ma20=98.,return_5d=.03,return_20d=.08,market_above_ma20=True,
         relative_strength=.06,volume_ratio=2.,volatility_20d=.02,market_return_20d=.02)
     sectors=[dict(name='반도체',data_date='2026-11-17',market_excess_pct=.5,turnover_ratio=1.8)]
     return company,indicators,sectors

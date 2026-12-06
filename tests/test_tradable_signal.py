@@ -5,7 +5,7 @@ from tradable_signal import validate_entry,format_requested_report
 AT=datetime(2026,11,20,11,10,tzinfo=timezone(timedelta(hours=9)))
 
 def fixture():
-    row=dict(symbol='123456.KS',name='가상 검증종목',preopen_signal=dict(status='conditional_buy',
+    row=dict(symbol='123456.KS',name='가상 검증종목', indicators=dict(market_above_ma20=True),preopen_signal=dict(status='conditional_buy',
         expires_session='2026-11-20',entry_limit=10000,reference_price=10000,reference_date='2026-11-19'),
         company_forecast=dict(assessment_status='complete',missing_dimensions=[],composite_score=65,
             generated_at=(AT-timedelta(minutes=1)).isoformat(),base_price=10600,bull_price=11000))

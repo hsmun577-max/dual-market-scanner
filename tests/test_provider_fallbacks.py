@@ -166,10 +166,10 @@ def companyfacts():
     us = "USD"
 
     def duration(start, end, value):
-        return {"start": start, "end": end, "val": value, "fy": 2026, "fp": "Q3", "form": "10-Q"}
+        return {"start": start, "end": end, "val": value, "filed": "2026-11-01", "fy": 2026, "fp": "Q3", "form": "10-Q"}
 
     def instant(end, value):
-        return {"end": end, "val": value, "fy": 2026, "fp": "Q3", "form": "10-Q"}
+        return {"end": end, "val": value, "filed": "2026-11-01", "fy": 2026, "fp": "Q3", "form": "10-Q"}
 
     return {"facts": {"us-gaap": {
         "RevenueFromContractWithCustomerExcludingAssessedTax": {"units": {us: [

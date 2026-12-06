@@ -28,7 +28,7 @@ import subprocess
 import tempfile
 from zoneinfo import ZoneInfo
 
-from exit_policy import FUND_STOP_PCT, ExitTracker, exit_policy_for
+from exit_policy import FUND_STOP_PCT, ExitTracker, exit_policy_for, exit_contract_for
 from theme_sectors import session_progress
 import today_buy
 
@@ -95,14 +95,15 @@ def positions_from_report(report, market=None):
         if session is None:
             continue
         policy = exit_policy_for(row)
+        contract = exit_contract_for(row, plan)
         positions.append(dict(
             symbol=row.get("symbol"), name=row.get("name") or row.get("symbol"),
             market=row.get("market") or market or "KR", strategy=plan.get("strategy"),
             entry=entry, entry_session=session.isoformat(),
             reference_date=plan.get("reference_date"),
             asset_class="fund" if policy.stop_pct == FUND_STOP_PCT else "stock",
-            stop_pct=policy.stop_pct, take_profit_pct=policy.take_profit_pct,
-            hold_sessions=HOLD_SESSIONS,
+            stop_pct=contract['stop_pct'], take_profit_pct=contract['take_profit_pct'],
+            hold_sessions=contract['hold_sessions'], exit_contract=contract,
             entry_assumption="plan_limit_not_confirmed_fill"))
     return positions
 
@@ -133,13 +134,15 @@ def _baseline_volume(frame, entry_session):
 def evaluate_position(position, frame, now=None):
     """계획 세션 이후 일봉으로 지금 상태(보유/청산)를 낸다.
 
-    판정은 종가 기준이다. 저가가 손절선을 찍고 종가가 회복하면 계속 보유로 본다(장중 체결
-    가정을 하지 않는다). 목표·트레일링 바닥은 `ExitTracker`가 정하고, 만기 세션 종가가
-    남으면 5거래일 규칙으로 정리한다.
+    OHLC의 손절·목표 도달을 반영한다. 동시 도달은 손절 우선이며 시가 갭은 시가로
+    평가한다. 일봉만으로 급등 후 트레일링 전환을 소급하지 않는다. 반등은 고정
+    손절·목표 없이 계획의 보유기간을 적용한다. 실제 체결 확인은 아니다.
     """
     now = now or datetime.now(KST)
     entry_session = _day(position.get("entry_session"))
     policy = _policy_for(position)
+    time_only = (position.get('exit_contract') or {}).get('mode') == 'time_only'
+    hold_sessions = (position.get('exit_contract') or {}).get('hold_sessions', HOLD_SESSIONS)
     close_time = SESSION_CLOSE.get("KR" if str(position.get("market")) == "KR" else "US",
                                    time(15, 30))
     zone = KST if str(position.get("market")) == "KR" else NY
@@ -152,18 +155,22 @@ def evaluate_position(position, frame, now=None):
                   status="awaiting_session", sessions_held=0,
                   surge_window_source="one_daily_session",
                   entry_assumption=position.get("entry_assumption"))
+    result.update(hold_sessions=hold_sessions, exit_mode='time_only' if time_only else 'instrument_policy',
+                  price_basis='daily_ohlc_assumption', intrabar_sequence_verified=False)
+    if time_only:
+        result.update(stop_pct=None, take_profit_pct=None, stop_price=None, target_price=None)
     if entry_session is None or frame is None or getattr(frame, "empty", True):
         return result
     bars = []
     for stamp, row in frame.iterrows():
         day = _day(stamp)
-        if day is None or day < entry_session:
+        if day is None or day < entry_session or day > now.astimezone(zone).date():
             continue
         closing = _number(row.get("Close"))
         if closing is None or closing <= 0:
             continue
         bars.append((day, closing, _number(row.get("High")), _number(row.get("Low")),
-                     _number(row.get("Volume"))))
+                     _number(row.get("Volume")), _number(row.get('Open'))))
     bars.sort(key=lambda item: item[0])
     if not bars:
         return result
@@ -173,17 +180,20 @@ def evaluate_position(position, frame, now=None):
                           baseline_volume=_baseline_volume(frame, entry_session))
     decision = None
     held = 0
-    for index, (day, closing, high, low, volume) in enumerate(bars, 1):
+    for index, (day, closing, high, low, volume, opening) in enumerate(bars, 1):
         at = datetime.combine(day, close_time, tzinfo=zone)
-        decision = tracker.observe(at, closing, volume=volume, high=high, low=low)
+        if time_only:
+            decision = dict(action='hold', reason='time_hold', mode='time_only', at=at.isoformat())
+        else:
+            decision = tracker.observe_bar(at, closing, open=opening, volume=volume, high=high, low=low)
         held = index
         if decision["action"] == "exit":
             break
-        if index >= HOLD_SESSIONS:
+        if index >= hold_sessions and at <= now:
             # 만기: 목표에도 손절에도 닿지 않은 채 5거래일이 지나면 그 종가로 정리한다.
             decision = dict(decision, action="exit", reason="hold_period_end",
                             exit_price=closing, price=closing, at=at.isoformat(),
-                            mode=decision.get("mode"), hold_rule_sessions=HOLD_SESSIONS)
+                            mode=decision.get("mode"), hold_rule_sessions=hold_sessions)
             break
     last = bars[-1]
     result.update(sessions_held=held, current_price=last[1],
@@ -191,6 +201,7 @@ def evaluate_position(position, frame, now=None):
     if decision is None:
         return result
     result["mode"] = decision.get("mode")
+    result['bar_path_assumption'] = decision.get('bar_path_assumption')
     if decision["action"] == "exit":
         price = _number(decision.get("exit_price")) or last[1]
         result.update(status="exited", exit_reason=decision.get("reason"),
@@ -198,7 +209,8 @@ def evaluate_position(position, frame, now=None):
                       exit_return_pct=round((price / position["entry"] - 1) * 100, 2),
                       sessions_held=held)
         # 마지막 봉이 아직 끝나지 않은 오늘 봉이면 그 청산은 잠정이다(장중에 다시 오를 수 있다).
-        if last[0] == now.date() and session_progress(now, position.get("market")) is not None:
+        if (str(decision.get('at'))[:10] == now.astimezone(zone).date().isoformat()
+                and session_progress(now, position.get("market")) is not None):
             result.update(provisional=True, exit_at=now.isoformat())
     else:
         result.update(status="open")
@@ -245,7 +257,10 @@ def format_block(rows, at=None, limit=5):
         elif row.get("status") == "open":
             lines.append(f"  현재 {_price_text(row.get('current_price'), market)}"
                          f" ({row.get('current_return_pct'):+.1f}%) · "
-                         f"{row.get('sessions_held')}/{HOLD_SESSIONS}거래일")
+                         f"{row.get('sessions_held')}/{row.get('hold_sessions', HOLD_SESSIONS)}거래일")
+            if row.get('exit_mode') == 'time_only':
+                lines.append('  반등 계획 · 고정 손절·목표 없음 · 보유기간 종료 시 청산')
+                continue
             lines.append(f"  목표 {_price_text(row.get('target_price'), market)} · "
                          f"손절 {_price_text(row.get('stop_price'), market)}"
                          + (" · 트레일링 보유" if row.get("mode") == "trailing" else ""))

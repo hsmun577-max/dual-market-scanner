@@ -5,7 +5,8 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import asset_regime
 from entry_policy import reward_check, score_floor
 from catalyst_track import entry_gate
-from exit_policy import classify_asset, exit_policy_for
+from exit_policy import classify_asset, exit_policy_for, exit_contract_for
+from strategy_router import route_strategies, allows, explanation
 from plan_rule import block_rule, shared_parts
 import today_buy
 from rebound_track import entry_state as rebound_entry_state
@@ -109,6 +110,7 @@ def rebound_entry(plan,quote,at,result,seen,market='KR'):
         indicative_entry=ask,entry_limit=limit,entry_floor=None,bid=bid,
         day_open=number(quote.get('day_open')),gap_pct=state['gap_pct'],
         stop_price=None,take_profit_price=None,quote_at=seen.isoformat(),
+        stop_pct=None,take_profit_pct=None,exit_policy=exit_contract_for({}, plan),
         valid_until=(at+timedelta(seconds=30)).isoformat(),generated_at=at.isoformat(),
         filled=False)
 
@@ -180,13 +182,19 @@ def validate_entry(row,quote,at,session_open):
     if seen is None or not at-timedelta(seconds=10)<=seen<=at:return reject('quote_unverified_or_stale')
     if trade is None or trade.date()!=at.date() or not at-timedelta(minutes=2)<=trade<=at:
         return reject('last_trade_unverified_or_stale')
+    created=stamp(forecast.get('generated_at'))
+    if created is None or not at-timedelta(minutes=30)<=created<=at:return reject('stale_analysis')
+    routing = route_strategies(row, at)
+    result['strategy_context'] = routing
+    strategy = plan.get('strategy') or 'trend'
+    if not allows(routing, strategy):
+        return dict(reject('strategy_market_mismatch'), detail=explanation(routing))
     if plan.get('track')=='rebound':
         return rebound_entry(plan,quote,at,result,seen,row.get('market') or 'KR')
     score=number(forecast.get('composite_score'));created=stamp(forecast.get('generated_at'))
     strategy=plan.get('strategy') or ('early_ma_alignment' if plan.get('track')=='early_entry' else 'trend')
     required=score_floor(row, strategy)
     if score is None or score<required:return reject('score_below_policy')
-    if created is None or not at-timedelta(minutes=30)<=created<=at:return reject('stale_analysis')
     ask=number(quote.get('ask'));bid=number(quote.get('bid'))
     if ask is None or bid is None or not 0<bid<=ask:return reject('invalid_orderbook')
     ask_size=number(quote.get('ask_size'));bid_size=number(quote.get('bid_size'))
@@ -248,6 +256,7 @@ def validate_entry(row,quote,at,session_open):
         generated_at=at.isoformat(),filled=False)
 
 HOLD_REASON_LABELS = {
+    'strategy_market_mismatch': '시장·종목 상황과 전략 불일치 · 조건 변화 대기',
     'market_closed': '장 마감 · 다음 거래일 시가 확인',
     'pullback_support_unverified': '눌림 지지와 회복 확인 대기',
     'pullback_support_lost': '눌림 지지 이탈 · 새 지지 확인 대기',
@@ -300,6 +309,8 @@ def plan_line(plan, rule=None):
     if isinstance(score, (int, float)):
         head += f" · 종합 {score:.1f}"
     lines = [head]
+    if plan.get('strategy_context'):
+        lines.append('  ' + explanation(plan['strategy_context']))
     if plan.get('catalyst_summary'):
         lines.append(f"  호재: {plan['catalyst_summary']}")
     target = plan.get('bull_target') or plan.get('target_price')
@@ -382,6 +393,7 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
             if plan_rule is None or not plan_rule.covers_stop(row['stop_pct']):
                 price_parts.append(f"손절 −{row['stop_pct']:.0%}")
             lines.extend(['',f"• {row['name']} ({code}) · 종합 {row['score']:.1f}",
+                *(['  ' + explanation(row['strategy_context'])] if row.get('strategy_context') else []),
                 *([f"  호재: {evidence['summary']}"] if evidence.get('summary') else []),
                 '  ' + ' · '.join(price_parts) + (f" · {until}까지" if until else ""),
                 *([f"  눌림 지지 {row['pullback_support']:,.0f}원 · 기준 손절가 {row['stop_price']:,.0f}원"]
@@ -391,8 +403,11 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
             from telegram_text import rest_note
             lines.append(f"   {rest_note(len(ready), 5)} (분석자료 참고)")
         lines.append('')
-        lines.append('※ 급등 시 트레일링 보유 · 실제 체결가 기준' if plan_rule
-                     else '※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
+        if any(row.get('track') != 'rebound' for row in ready):
+            lines.append('※ 급등 시 트레일링 보유 · 실제 체결가 기준' if plan_rule
+                         else '※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
+        if any(row.get('track') == 'rebound' for row in ready):
+            lines.append('※ 반등 전략: 고정 손절·목표 없음 · 5거래일 만기 · 실제 체결 미확인')
     elif any(row.get('reason')=='waiting_for_entry_price' for row in signals):
         lines.extend([f'🟡 매수 대기 · {at:%m/%d %H:%M} KST','분석 조건 충족 · 현재 호가가 매수 상한 초과'])
     elif evaluation.get('decision_completed',0)>0 and not signals:

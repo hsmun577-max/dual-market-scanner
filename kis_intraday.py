@@ -1887,6 +1887,17 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     forecast = build_company_forecast(company, company.get("price_indicators", {}),
                                       limit, closes, applicable, sectors)
     company["forecast"] = forecast
+    # Apply the same market/asset permission layer used by swing plans. Intraday
+    # VWAP confirmation remains an execution trigger, not a replacement for context.
+    from strategy_router import route_strategies, allows
+    routing_row = dict(instrument, indicators=company.get('price_indicators') or {},
+                       strategy_market_context=company.get('strategy_market_context') or {},
+                       nonchart_risk=company.get('nonchart_risk'))
+    if inverse:
+        routing_row['asset_type'] = 'inverse_etf'
+    routing = route_strategies(routing_row, closes)
+    company['strategy_context'] = routing
+    selected = 'earnings_catalyst' if (company.get('catalyst_track') or {}).get('eligible') else 'trend'
     if forecast["composite_score"] is None:
         return "composite_assessment_incomplete", None
     required = score_floor(instrument)
@@ -1897,6 +1908,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     forecast["entry_requirements"] = dict(min_score=required, **reward)
     if not reward["allowed"]:
         return "insufficient_expected_reward", None
+    if not allows(routing, selected):
+        return 'strategy_market_mismatch', None
     # The fixed stop is the instrument's own: −2% on a listed fund, −3% on a single stock.
     stop_pct = exit_policy_for(instrument).stop_pct
     stop = limit * (1 - stop_pct)
@@ -2121,6 +2134,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 "daily_eligible": True,
                 "entry_rule": "vwap_first_pullback",
                 "asset_class": intraday_asset_class(symbol, market == "US", (companies or {}).get(symbol)),
+                "strategy_context": (companies or {}).get(symbol, {}).get('strategy_context'),
                 "entry_decision": (flags["published"] or {}).get("decisions", {}).get(symbol),
                 # The same clock-slot volume the live decision used, so a replay applies
                 # the operating rule instead of its opening-share fallback.
@@ -2148,7 +2162,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         except Exception as exc:
             print(f"{samples_path.stem} 기업·뉴스 갱신 종료 ({type(exc).__name__})", flush=True)
     if on_exit is not None and flags["published"] and flags["published"]["candidates"]:
-        decisions = exit_watch(flags["published"]["candidates"], bars, after_bars, closes)
+        decisions = exit_watch(flags["published"]["candidates"], bars, after_bars, closes,
+                               observed_quotes=followup)
         if decisions:
             try:
                 await asyncio.to_thread(on_exit, decisions)
@@ -2156,7 +2171,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 print(f"{samples_path.stem} 매도 규칙 점검 알림 실패 ({type(exc).__name__})", flush=True)
 
 
-def exit_watch(candidates, bars, after_bars, closes):
+def exit_watch(candidates, bars, after_bars, closes, observed_quotes=None):
     """Apply the sell rule to the bars observed after each delivered signal.
 
     The entry is the signal's limit price, not a confirmed fill, and every alert built from
@@ -2173,8 +2188,20 @@ def exit_watch(candidates, bars, after_bars, closes):
         symbol = row[0]
         observations = []
         for slot, bar in sorted((after_bars.get(symbol) or {}).items()):
-            observations.append(dict(at=closes + timedelta(minutes=5 * slot), price=bar["close"],
+            observations.append(dict(at=closes + timedelta(minutes=5 * (slot + 1)), price=bar["close"],
+                                     open=bar.get('open'),
                                      volume=bar["volume"], high=bar["high"], low=bar["low"]))
+        bar_mode = True
+        if observed_quotes is not None:
+            # Volume of a completed bar can inform a later quote; never an earlier one.
+            bar_observations = observations
+            observations = []
+            for quote in observed_quotes.get(symbol) or []:
+                at = datetime.fromisoformat(quote['at'])
+                completed = [bar for bar in bar_observations if bar['at'] <= at]
+                observations.append(dict(at=at, price=quote['bid'],
+                                         volume=completed[-1]['volume'] if completed else None))
+            bar_mode = False
         if not observations:
             continue
         opening = bars.get(symbol) or {}
@@ -2188,7 +2215,8 @@ def exit_watch(candidates, bars, after_bars, closes):
             if 0 < ratio < 1:
                 policy = ExitPolicy(stop_pct=ratio)
         decision = evaluate_series(row[4], observations, policy=policy, entry_at=closes,
-                                   baseline_volume=(sum(baseline) / len(baseline)) if baseline else None)
+                                   baseline_volume=(sum(baseline) / len(baseline)) if baseline else None,
+                                   bar_mode=bar_mode)
         if decision is None:
             continue
         decisions.append(dict(symbol=symbol, entry=row[4], decision=decision, stop_pct=policy.stop_pct,
@@ -2552,6 +2580,9 @@ def main():
             evidence.extend(observed_market)
             evidence.extend(research_evidence(market, symbols, datetime.now(local_zone)))
             companies, company_risks = company_context(market, symbols, datetime.now(local_zone))
+            routing_macro = asset_regime.cached_block(datetime.now(local_zone))
+            for company in companies.values():
+                company['strategy_market_context'] = routing_macro
             evidence.extend(company_risks)
             evidence.extend(confirmed_contract_events(companies, market, datetime.now(local_zone)))
             evidence.extend(scheduled_event_evidence(
@@ -2625,6 +2656,9 @@ def main():
                 sector_snapshot["themes"] = theme_sector_snapshot(market, checked_at,
                                                                  extra_quotes=turnover_quotes(market))
                 refreshed, events = company_context(market, symbols, checked_at)
+                routing_macro = asset_regime.cached_block(checked_at)
+                for company in refreshed.values():
+                    company['strategy_market_context'] = routing_macro
                 events.extend(confirmed_contract_events(refreshed, market, checked_at))
                 return refreshed, events
 

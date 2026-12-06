@@ -39,7 +39,7 @@ class DailyDeliveryTests(unittest.TestCase):
         return dict(market='KR',symbol='005930.KS',name='삼성전자',asset_type='stock_or_etf',
             signal=dict(score=6,stage='장중 조건부 진입 후보',reasons=['거래량 증가']),
             indicators=dict(price=10000.,volume=2000000.,volume_ratio=2.,ma20=9500.,ma60=9000.,
-                return_5d=.05,return_20d=.1,relative_strength=.05,obv_rising=True,breakout=True,
+                return_5d=.05,return_20d=.1,relative_strength=.05,obv_rising=True,breakout=True,market_above_ma20=True,
                 breakdown=False,rebound=False,overheated=False,data_date=scanner.last_completed_session('KR', datetime.now(timezone.utc)).isoformat()),
             fundamentals='미검증',news_and_filings='미검증')
 

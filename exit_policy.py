@@ -166,6 +166,15 @@ def policy_snapshot(policy=DEFAULT_EXIT_POLICY):
     return policy.snapshot()
 
 
+def exit_contract_for(row, plan=None):
+    """One exit contract for a plan, its execution check and later monitoring."""
+    plan = plan if plan is not None else (row or {}).get('preopen_signal') or {}
+    if plan.get('track') == 'rebound' or plan.get('strategy') in ('bottom_rebound', 'oversold_rebound'):
+        return dict(mode='time_only', hold_sessions=5, stop_pct=None,
+                    take_profit_pct=None, take_profit_mode='none')
+    return dict(mode='instrument_policy', hold_sessions=5, **exit_policy_for(row).snapshot())
+
+
 class ExitTracker:
     """One position under the sell rule; feed it quotes or bars in time order.
 
@@ -245,6 +254,35 @@ class ExitTracker:
         return True, "short_term_surge"
 
     # -- main ------------------------------------------------------------
+    def observe_bar(self, at, close, *, open=None, high=None, low=None, volume=None):
+        """OHLC replay: stop first if both barriers hit, gaps at the open.
+
+        A completed bar's volume cannot retrospectively cancel a resting target.
+        Intrabar surge activation requires chronological quotes via observe().
+        """
+        if not isinstance(at, datetime) or at.utcoffset() is None:
+            raise ValueError('observation time must be timezone-aware')
+        for value in (close, open, high, low):
+            if value is not None and (not _finite(value) or value <= 0):
+                raise ValueError('bar prices must be positive and finite')
+        if close is None or (high is not None and low is not None and high < low):
+            raise ValueError('invalid OHLC bar')
+        if self.closed is not None:
+            raise RuntimeError('position already closed')
+        barrier = self.stop_price if self.mode == 'fixed' else self.floor_price
+        reason = 'stop_loss' if self.mode == 'fixed' else 'trailing_floor_breached'
+        if (low is not None and low <= barrier) or close <= barrier:
+            fill = (open if open is not None and open <= barrier else
+                    barrier if open is not None else min(close, barrier))
+            return self._close(at, fill, reason, bar_path_assumption='stop_first',
+                               intrabar_sequence_verified=False)
+        if self.mode == 'fixed' and max(close, high or close) >= self.target_price:
+            return self._close(at, self.target_price, 'take_profit',
+                               bar_path_assumption='resting_target',
+                               surge_check='intrabar_surge_unverified',
+                               intrabar_sequence_verified=False)
+        return self.observe(at, close, volume=volume, high=high, low=low)
+
     def observe(self, at, price, *, volume=None, high=None, low=None):
         if not isinstance(at, datetime) or at.utcoffset() is None:
             raise ValueError("observation time must be timezone-aware")
@@ -297,7 +335,7 @@ class ExitTracker:
 
 
 def evaluate_series(entry, observations, policy=DEFAULT_EXIT_POLICY, *, entry_at=None,
-                    baseline_volume=None):
+                    baseline_volume=None, bar_mode=False):
     """Run a whole observation series and return the last decision.
 
     ``observations`` items are dicts with ``at``, ``price`` and optional
@@ -307,8 +345,13 @@ def evaluate_series(entry, observations, policy=DEFAULT_EXIT_POLICY, *, entry_at
     tracker = ExitTracker(entry, policy, entry_at=entry_at, baseline_volume=baseline_volume)
     decision = None
     for item in observations:
-        decision = tracker.observe(item["at"], item["price"], volume=item.get("volume"),
-                                   high=item.get("high"), low=item.get("low"))
+        if bar_mode:
+            decision = tracker.observe_bar(item['at'], item['price'], open=item.get('open'),
+                                           high=item.get('high'), low=item.get('low'),
+                                           volume=item.get('volume'))
+        else:
+            decision = tracker.observe(item["at"], item["price"], volume=item.get("volume"),
+                                       high=item.get("high"), low=item.get("low"))
         if decision["action"] == "exit":
             break
     return decision

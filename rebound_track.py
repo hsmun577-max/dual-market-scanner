@@ -137,7 +137,8 @@ def rebound_plan(track, values, reference_date, expires_session, at, market="KR"
                  next_open=None, caveats=()):
     """The conditional plan for a qualifying row, or the reason it was cancelled."""
     strategy = track["strategy"]
-    previous = _number(values.get("prev_close"))
+    # values.price is the signal session's close; prev_close belongs to one day earlier.
+    previous = _number(values.get("price"))
     state = entry_state(strategy, previous, next_open, market)
     if state["status"] == "gap_down_cancelled":
         return "rebound_gap_down_cancelled", None
@@ -165,6 +166,8 @@ def rebound_plan(track, values, reference_date, expires_session, at, market="KR"
                               ma5=_number(values.get("ma5")), ma20=_number(values.get("ma20")),
                               ma60=_number(values.get("ma60"))),
                 caveats=list(caveats))
+    from exit_policy import exit_contract_for
+    plan['exit_policy'] = exit_contract_for({}, plan)
     return "conditional_buy", plan
 
 

@@ -180,8 +180,8 @@ class PreopenPlanTests(unittest.TestCase):
         # The plan is a rule until the open prints, with the flat-open level beside it.
         self.assertTrue(plan["awaiting_open"])
         self.assertIsNone(plan["entry_limit"])
-        self.assertEqual(plan["flat_open_entry_limit"], 9_890.0)
-        self.assertEqual(plan["gap_reference_price"], 10_100.0)
+        self.assertEqual(plan["flat_open_entry_limit"], 10_190.0)
+        self.assertEqual(plan["gap_reference_price"], 10_400.0)
         self.assertEqual(plan["hold_sessions"], HOLD_SESSIONS)
         self.assertEqual(plan["stop_policy"], "narrow_stop_not_recommended")
         self.assertIsNone(plan["stop_pct"])
@@ -213,20 +213,20 @@ class PreopenPlanTests(unittest.TestCase):
         self.assertEqual(result["rebound_candidates"], [])
 
     def test_an_observed_open_sets_the_real_limit(self):
-        item = row(r2_values(next_open=10_200.0))
+        item = row(r2_values(next_open=10_500.0))
         evaluate_preopen(report(item), "2026-11-20", AT)
         plan = item["preopen_signal"]
         self.assertFalse(plan["awaiting_open"])
-        self.assertEqual(plan["entry_limit"], 9_990.0)
-        self.assertAlmostEqual(plan["gap_observed_pct"], 10_200 / 10_100 - 1, places=4)
+        self.assertEqual(plan["entry_limit"], 10_290.0)
+        self.assertAlmostEqual(plan["gap_observed_pct"], 10_500 / 10_400 - 1, places=4)
 
     def test_the_r3_plan_uses_the_three_percent_dip(self):
-        item = row(r3_values(next_open=5_060.0))
+        item = row(r3_values(next_open=5_200.0))
         evaluate_preopen(report(item), "2026-11-20", AT)
         plan = item["preopen_signal"]
         self.assertEqual(plan["strategy"], "oversold_rebound")
-        self.assertEqual(plan["entry_limit"], 4_905.0)
-        self.assertEqual(plan["flat_open_entry_limit"], 4_925.0)
+        self.assertEqual(plan["entry_limit"], 5_040.0)
+        self.assertEqual(plan["flat_open_entry_limit"], 5_040.0)
 
     def test_a_rebound_plan_needs_no_composite_score_gate(self):
         item = row(r2_values())
@@ -282,10 +282,10 @@ class ExecutionTests(unittest.TestCase):
         item["company_forecast"]["generated_at"] = (self.at - timedelta(minutes=1)).isoformat()
         evaluate_preopen(dict(results=[item], preopen_session="2026-11-23", sectors=[]),
                          "2026-11-20", self.at)
-        quote = dict(ask=9_790.0, bid=9_780.0, ask_size=100, bid_size=100,
+        quote = dict(ask=10_180.0, bid=10_170.0, ask_size=100, bid_size=100,
                      observed_at=self.at.isoformat(),
                      trade_at=(self.at - timedelta(seconds=30)).isoformat(),
-                     day_open=10_000.0, last_price=9_790.0, volume_ratio=2.4)
+                     day_open=10_400.0, last_price=10_180.0, volume_ratio=2.4)
         quote.update(quote_changes)
         return item, quote
 
@@ -294,15 +294,17 @@ class ExecutionTests(unittest.TestCase):
         signal = validate_entry(item, quote, self.at, True)
         self.assertTrue(signal["trade_ready"])
         self.assertEqual(signal["track"], "rebound")
-        self.assertEqual(signal["entry_limit"], 9_800.0)
+        self.assertEqual(signal["entry_limit"], 10_190.0)
         self.assertIsNone(signal["stop_price"])
         self.assertEqual(signal["hold_sessions"], 5)
         text = format_requested_report([], [signal], dict(completed=True), self.at)
         self.assertIn("R2 바닥반등", text)
-        self.assertIn("눌림 지정가 9,800원", text)
+        self.assertIn("눌림 지정가 10,190원", text)
+        self.assertNotIn('익절 +6%', text)
+        self.assertIn('고정 손절·목표 없음', text)
 
     def test_above_the_dip_it_waits_and_on_a_gap_down_it_is_cancelled(self):
-        item, quote = self.fixture(ask=10_100.0, bid=10_090.0)
+        item, quote = self.fixture(ask=10_300.0, bid=10_290.0)
         self.assertEqual(validate_entry(item, quote, self.at, True)["reason"],
                          "waiting_for_entry_price")
         item, quote = self.fixture(day_open=9_880.0)

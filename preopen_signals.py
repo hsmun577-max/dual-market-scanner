@@ -10,6 +10,7 @@ import rebound_track
 import early_entry_track
 import headwind_watch
 import catalyst_track
+from strategy_router import route_strategies, allows
 from advance_policy import ADVANCE_SCORE_FLOOR, advance_context,eligible_for_advance_research
 from catalyst_track import confirmed_catalyst,liftable_reason,stamp
 from entry_policy import entry_policy_snapshot, reward_check, score_floor
@@ -149,6 +150,10 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         if 'company_analysis' not in row:
             continue
         company=row['company_analysis']; forecast=row.get('company_forecast',{})
+        if report.get('asset_regime'):
+            row['strategy_market_context'] = report['asset_regime']
+        routing = route_strategies(row, at)
+        row['strategy_context'] = routing
         status=None
         try:
             generated=datetime.fromisoformat(forecast.get('generated_at',''))
@@ -221,29 +226,29 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         elif values.get('breakdown'): status='breakdown'
         elif not catalyst and (values.get('overheated') or values.get('return_5d',0)>.12 or price/values['ma20']>1.08):
             status='extended_price'
-        elif lift_reason and ready_evidence and score<score_floor(row, 'earnings_catalyst'):
+        elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst') and score<score_floor(row, 'earnings_catalyst'):
             status='catalyst_score_below_policy'
-        elif lift_reason and ready_evidence:
+        elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst'):
             status,plan=catalyst_plan(row,forecast,catalyst_evidence,at,reference_date,
                 report.get('preopen_session'),score,'earnings_catalyst')
             if plan: strategy='earnings_catalyst'
-        elif rebound:
+        elif rebound and allows(routing, rebound['strategy']):
             status,plan=rebound_track.rebound_plan(rebound,values,reference_date,
                 report.get('preopen_session'),at,row.get('market') or market or 'KR',
                 next_open=rebound_track.observed_open(values),
                 caveats=forecast.get('caveats',[]))
             if plan: strategy=plan['strategy']
-        elif early and early_entry_block_reason(row,row['market']):
+        elif early and allows(routing, 'early_ma_alignment') and early_entry_block_reason(row,row['market']):
             # Not liftable by this track: the momentum gate's safety blocks and the market
             # regime stay exactly as they are for every other entry.
             status=early_entry_block_reason(row,row['market'])
-        elif early and not early_entry_track.qualifier(row):
+        elif early and allows(routing, 'early_ma_alignment') and not early_entry_track.qualifier(row):
             # The chart alone carried no edge in the study; without a measured inflow or a
             # 61+ fundamental score there is no early entry to plan.
             status='early_entry_qualifier_missing'
-        elif early and score<score_floor(row, 'early_ma_alignment'):
+        elif early and allows(routing, 'early_ma_alignment') and score<score_floor(row, 'early_ma_alignment'):
             status='composite_score_below_policy'
-        elif early:
+        elif early and allows(routing, 'early_ma_alignment'):
             status,plan=early_entry_track.entry_plan(row,forecast,reference_date,
                 report.get('preopen_session'),at,row.get('market') or market or 'KR',
                 next_open=early_entry_track.observed_open(values),
@@ -265,7 +270,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
             # 채택되지 않고 점수·손익비만 보게 됐다.
             status=trend_reason
         elif score<score_floor(row): status='composite_score_below_policy'
-        elif catalyst:
+        elif catalyst and allows(routing, 'event_catalyst'):
             status,plan=catalyst_plan(row,forecast,forecast.get('catalyst_context',{}),at,
                 reference_date,report.get('preopen_session'),score,'event_catalyst')
             if plan: strategy='event_catalyst'
@@ -273,6 +278,11 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
             status='insufficient_expected_reward'
         else:
             status='conditional_buy'
+        if status == 'conditional_buy' and not allows(routing, strategy):
+            status, plan = 'strategy_market_mismatch', None
+        if plan:
+            plan['strategy_context'] = routing
+            plan['strategy_selection_basis'] = 'market_and_asset_context'
         if plan:
             row['preopen_signal']=plan
             recommendations.append(row['symbol'])
@@ -292,6 +302,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 take_profit_pct=policy.take_profit_pct,
                 take_profit_mode=policy.take_profit_mode,exit_policy=policy_snapshot(policy),
                 **stop_basis(row))
+            row['preopen_signal']['strategy_context'] = routing
             recommendations.append(row['symbol'])
         counts[status]+=1; row['preopen_decision']=status
         if status=='risk_disclosure_excluded':
@@ -322,7 +333,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         rebound_candidates=rebound_picks,
         headwind_watch=watch,
         policy=dict(**entry_policy_snapshot(),
-                    market_direction_gate="inverse_only",
+                    market_direction_gate="adaptive_context",
                     stop_pct=dict(fund=FUND_STOP_PCT,stock=STOCK_STOP_PCT),take_profit_pct=6,
                     take_profit_mode=DEFAULT_EXIT_POLICY.take_profit_mode,
                     early_entry=dict(entry_offset_pct=early_entry_track.ENTRY_OFFSET_PCT,
@@ -394,7 +405,7 @@ def evaluate_preopen_markets(report, at=None):
             counts={},missing_dimensions={},caveats={},recommendations=[],advance_candidates=[],
             catalyst_candidates=[],early_entry_candidates=[],rebound_candidates=[],
             catalyst_observation=[],headwind_watch=[],risk_disclosure_exclusions=[],policy=dict(**entry_policy_snapshot(),
-                    market_direction_gate="inverse_only",
+                    market_direction_gate="adaptive_context",
                         stop_pct=dict(fund=FUND_STOP_PCT,stock=STOCK_STOP_PCT),take_profit_pct=6,
                         take_profit_mode=DEFAULT_EXIT_POLICY.take_profit_mode,
                         early_entry=dict(entry_offset_pct=early_entry_track.ENTRY_OFFSET_PCT,
