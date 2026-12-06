@@ -1,0 +1,108 @@
+from datetime import datetime, timedelta
+from unittest.mock import Mock, patch
+
+import kis_intraday as k
+import scanner
+from backtest_intraday import replay
+from telegram_symbol_bot import TelegramError, serve
+
+AT = datetime(2026, 11, 24, 9, 25, tzinfo=k.KST)
+
+
+def sample():
+    candles = [(9990, 10000, 9980, 9990, 100),
+               (9990, 10000, 9980, 9995, 100),
+               (9990, 10035, 9990, 10030, 240),
+               (10031, 10040, 10028, 10036, 160),
+               (10036, 10044, 10035, 10042, 135)]
+    bars = {i: dict(open=o, high=h, low=l, close=c, volume=v, trade_value=c*v)
+            for i, (o, h, l, c, v) in enumerate(candles)}
+    quote = dict(bid=10040, ask=10045, spread_pct=.05,
+                 event_time=(AT-timedelta(seconds=2)).isoformat())
+    context = [dict(kind=kind, market="KRX", symbol="*", assessment=status,
+                    available_at=(AT-timedelta(minutes=1)).isoformat())
+               for kind, status in [("market", "supportive"), ("event", "clear")]]
+    company = dict(price_indicators={"market_above_ma20": True, "price": 10000})
+    return bars, quote, context, company
+
+
+def test_a_resistance_hold_can_buy_without_a_pullback_but_still_needs_context():
+    bars, quote, context, company = sample()
+    assert k.evaluate_first_pullback(bars, quote, AT, 100)[1] is None
+    with patch.object(k, "build_company_forecast", return_value=dict(composite_score=75, base_price=10700)):
+        status, row = k.evaluate_candidate(bars, quote, AT, "KRX", "005930", context, False,
+                                           company=company, volume_baseline=100,
+                                           require_pullback=True, allow_resistance_hold=True)
+        assert status == "buy_signal"
+        assert company["intraday_entry_rule"] == "resistance_hold"
+        assert row[4] == 10050
+        assert k.evaluate_candidate(bars, quote, AT, "KRX", "005930", [], False,
+                                    company=company, volume_baseline=100, require_pullback=True,
+                                    allow_resistance_hold=True)[0] == "missing_market"
+
+
+def test_resistance_path_refuses_lost_support_chase_or_missing_tape():
+    bars, q, _, _ = sample()
+    assert k.evaluate_resistance_hold(bars, {**q, "ask": 10060}, AT, 100)[2] is None
+    assert k.evaluate_resistance_hold(bars, {**q, "bid": 9990}, AT, 100)[2] is None
+    bars[4]["trade_value"] = None
+    assert k.evaluate_resistance_hold(bars, q, AT, 100)[2] is None
+
+
+def test_resistance_path_replay_uses_the_same_entry_cap_and_live_decision():
+    bars, q, _, _ = sample()
+    row = dict(market="KRX", symbol="005930", asset_class="stock", signal_at=AT.isoformat(),
+               daily_eligible=True, entry_rule="resistance_hold", volume_baseline=100,
+               bars=[dict(bar, start=(AT-timedelta(minutes=25-5*i)).isoformat())
+                     for i, bar in bars.items()],
+               quotes=[dict(at=q["event_time"], bid=q["bid"], ask=q["ask"]),
+                       dict(at=(AT+timedelta(seconds=1)).isoformat(), bid=10045, ask=10051)],
+               entry_decision="buy_signal")
+    assert replay(row, 10, exit_mode="policy", confirm_resistance_hold=True)["status"] == "missing_entry_quote"
+    row["entry_decision"] = "missing_market"
+    assert replay(row, 10, exit_mode="policy", confirm_resistance_hold=True)["status"] == "missing_market"
+
+
+def test_confirmed_delivery_and_expired_status_are_not_confused():
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.astimezone(tz) if tz else dt
+
+    row = ("005930", 2.4, .05, 10042, 10050, 9748.5, None)
+    company = {"005930": {"forecast": {"composite_score": 75}, "intraday_entry_rule": "resistance_hold"}}
+    dt = AT + timedelta(seconds=8)
+    with patch.object(k, "datetime", Clock), patch.object(k, "SENT_INTRADAY", set()), \
+            patch.object(k.requests, "post", return_value=Mock(status_code=200, json=lambda: {"ok": True})) as post:
+        sent = k.notify("KRX", [row], AT, "example-token", "example-chat", company)
+        assert sent["sent"] and sent["actionable_buys"] == 1
+        msg = post.call_args.kwargs["json"]["text"]
+        assert "진입 상한 10,050원" in msg and "손절 " in msg and "목표 " in msg
+        assert "초반 고점 돌파 후 지지" in msg
+    dt = AT + timedelta(seconds=31)
+    with patch.object(k, "datetime", Clock), patch.object(k, "SENT_INTRADAY", set()), \
+            patch.object(k.requests, "post", return_value=Mock(status_code=200, json=lambda: {"ok": True})) as post:
+        sent = k.notify("KRX", [row], AT, "example-token", "example-chat", company)
+        assert sent["sent"] and sent["actionable_buys"] == 0
+        msg = post.call_args.kwargs["json"]["text"]
+        assert "매수 보류" in msg and "진입 상한" not in msg
+
+
+def test_no_signal_labels_missing_inputs_and_preserves_sell_notifications():
+    missing = k.brief_intraday_message("KRX", [], AT, {}, {"missing_quote": 3})
+    zero = k.brief_intraday_message("KRX", [], AT, {}, {"no_confirmed_breakout": 3})
+    assert "자료 미확인" in missing and "호가 미확인 3" in missing
+    assert "조건 충족 없음" in zero and "no_confirmed_breakout" not in zero
+    summary = scanner.brief_preopen_message(
+        {"exit_watch_lines": ["🔴 매도 신호 · 체결 미확인", "• 예시 (005930) · 손절"], "results": [],
+         "buy_evaluation": {"decision_completed": 7}}, "KR")
+    assert "7종목 판정" in summary and "매도 신호" in summary
+
+
+def test_polling_outage_is_not_reported_as_an_empty_success(capsys):
+    import pytest
+    bot = Mock()
+    bot.updates.side_effect = TelegramError("Telegram getUpdates HTTP 409")
+    with pytest.raises(TelegramError, match="조회 실패"):
+        serve(bot, Mock(), window=30)
+    assert "unavailable" in capsys.readouterr().out

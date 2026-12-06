@@ -101,5 +101,7 @@ jobs:
           name: ${{ matrix.source == 'daily' && 'intraday-replay' || 'intraday-replay-leaders' }}
           path: |
             *-replay.json
+            *-delivery.json
+            *-intraday-entry-watch.json
             intraday-status.log
           if-no-files-found: ignore

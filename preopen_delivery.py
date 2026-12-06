@@ -21,9 +21,12 @@ def attach_exit_watch(report, market, artifact_market=None):
     try:
         import exit_watch
         prior=exit_watch.previous_analysis(artifact_market or market,limit=6)
+        prior=exit_watch.import_intraday_watch(prior,artifact_market or market)
         lines,rows=exit_watch.watch(prior,market) if prior else ([],[])
         if lines:
             report['exit_watch_lines']=lines
+        report['exit_watch_state']=exit_watch.exit_state(prior,market,rows)
+        report['exit_watch_evaluated']=rows
         print('EXIT_WATCH='+json.dumps(dict(lines=len(lines),positions=len(rows)),
                                       ensure_ascii=False),flush=True)
         return lines
@@ -143,7 +146,16 @@ def main():
             print('Asset regime unavailable: '+type(exc).__name__,flush=True)
         evaluate_preopen(report,previous_session,datetime.now(timezone.utc))
         dump('preopen-analysis.json',report,indent=None)
-        delivery=scanner.send_telegram_summary(report)
+        delivery=scanner.send_telegram_summary(report,brief=True)
+        if delivery.get('sent'):
+            import exit_watch
+            state=report.setdefault('exit_watch_state',dict(positions=[],sent_exits={}))
+            state['plan_delivered']=True
+            if 'shown_plan_symbols' in delivery:
+                state['shown_plan_symbols']=delivery['shown_plan_symbols']
+            exit_watch.confirm_exit_notices(state,report.get('exit_watch_evaluated') or [])
+    # Persist state after Telegram acknowledgement, not just before the send attempt.
+    dump('preopen-analysis.json',report,indent=None)
     result=dict(**window,checked_at=datetime.now(timezone.utc).isoformat(),
                 sent=bool(delivery.get('sent')),parts_sent=delivery.get('parts_sent',0),
                 suppressed_by_gate=bool(delivery.get('suppressed_by_gate')),

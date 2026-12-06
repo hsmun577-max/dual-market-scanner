@@ -222,6 +222,7 @@ class ArtifactTests(unittest.TestCase):
         lines = ['[보유·매도 감시] · 체결 미확인 · 계획 진입가 가정 · 11/26 09:05 KST']
         holder = {}
         with patch('exit_watch.previous_analysis', return_value=prior) as finder, \
+                patch('exit_watch.import_intraday_watch', return_value=prior), \
                 patch('exit_watch.watch', return_value=(lines, [dict(symbol='009150.KS')])) as watch:
             result = preopen_delivery.attach_exit_watch(holder, 'KR', 'KRX')
         self.assertEqual(result, lines)
@@ -233,7 +234,8 @@ class ArtifactTests(unittest.TestCase):
         from unittest.mock import patch
         import preopen_delivery
         holder = {}
-        with patch('exit_watch.previous_analysis', return_value=None):
+        with patch('exit_watch.previous_analysis', return_value=None), \
+                patch('exit_watch.import_intraday_watch', return_value=None):
             self.assertEqual(preopen_delivery.attach_exit_watch(holder, 'KR', 'KRX'), [])
         self.assertNotIn('exit_watch_lines', holder)
 
@@ -273,3 +275,102 @@ class ArtifactTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_old_positions_remain_watched_until_sell_notice_is_accepted():
+    first = report([plan_row(entry=10000)])
+    before = pd.bdate_range(end="2026-11-26", periods=21)
+    friday = frame([10000.0] * len(before))
+    _, evaluated = exit_watch.watch(first, "KR", NOW, downloader=lambda *_: {"009150.KS": friday})
+    next_artifact = report([])
+    next_artifact["exit_watch_state"] = exit_watch.exit_state(first, "KR", evaluated, NOW)
+    next_artifact["exit_watch_state"]["plan_delivered"] = True
+    monday = datetime(2026, 11, 30, 16, 15, tzinfo=exit_watch.KST)
+    sold = frame([10000.0] * 20 + [10000.0, 10100.0, 10650.0], end="2026-11-30")
+
+    lines, evaluated = exit_watch.watch(next_artifact, "KR", monday,
+                                      downloader=lambda *_: {"009150.KS": sold})
+    assert any("🔴 매도 신호 1건" in line for line in lines)
+    state = exit_watch.exit_state(next_artifact, "KR", evaluated, monday)
+    assert len(state["positions"]) == 1  # not recorded as delivered before Telegram responds
+    exit_watch.confirm_exit_notices(state, evaluated, monday)
+    assert not state["positions"]
+    assert len(state["sent_exits"]) == 1
+    next_artifact["exit_watch_state"] = state
+    assert exit_watch.watch(next_artifact, "KR", monday, downloader=lambda *_: {"009150.KS": sold}) == ([], [])
+
+
+def test_sell_notice_is_never_hidden_by_holding_limit_and_provisional_is_not_finalized():
+    holds = [dict(position(symbol=f"{index:06d}.KS"), status="open", current_price=10000,
+                  target_price=10600, stop_price=9700) for index in range(7)]
+    rows = [*holds, dict(position(), status="exited", exit_reason="stop_loss", exit_price=9700,
+                         exit_at=NOW.isoformat(), exit_return_pct=-3, provisional=True)]
+    lines = exit_watch.format_block(rows, NOW, limit=1)
+    assert any("매도 신호 1건" in line for line in lines)
+    assert any("장중 잠정" in line for line in lines)
+    assert any("외 6건" in line for line in lines)
+    state = {"positions": [position()], "sent_exits": {}}
+    exit_watch.confirm_exit_notices(state, rows, NOW)
+    assert len(state["positions"]) == 1
+    assert not state["sent_exits"]
+
+
+def test_intraday_artifact_tracks_only_entries_not_confirmed_as_sold(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rows = [("005930", 1, .001, 10100, 10000, 9700, None),
+            ("069500", 1, .001, 10100, 10000, 9800, None),
+            ("000660", 1, .001, 10100, None, None, None)]
+    artifact = exit_watch.save_intraday_watch("KRX", NOW, rows)
+    exit_watch.mark_intraday_exits("KRX", [
+        {"symbol": "005930", "decision": {"action": "exit"}},
+        {"symbol": "069500", "decision": {"action": "unknown"}}])
+    raw = json.loads(artifact.read_text())
+    assert [row["symbol"] for row in raw["positions"]] == ["069500.KS"]
+    assert list(raw["sent_exits"]) == ["KR:005930.KS:2026-11-27"]
+
+    def runner(args, **kwargs):
+        if args[:3] == ["gh", "run", "list"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([dict(databaseId=9, createdAt=NOW.isoformat())]))
+        if args[args.index("-n") + 1] != "intraday-replay":
+            return SimpleNamespace(returncode=1)
+        (Path(args[args.index("-D") + 1]) / artifact.name).write_bytes(artifact.read_bytes())
+        return SimpleNamespace(returncode=0)
+
+    imported = exit_watch.import_intraday_watch(None, "KRX", runner=runner, now=NOW)
+    state = imported["exit_watch_state"]
+    assert state["positions"][0]["entry_assumption"] == "signal_limit_not_confirmed_fill"
+    assert state["positions"][0]["stop_pct"] == 0.02
+    assert list(state["sent_exits"]) == ["KR:005930.KS:2026-11-27"]
+
+
+def test_intraday_position_does_not_use_entry_days_pre_signal_high_or_low():
+    prices = frame([10000.0] * 21, end="2026-11-26")
+    prices.iloc[-1, prices.columns.get_loc("High")] = 12000
+    prices.iloc[-1, prices.columns.get_loc("Low")] = 9000
+    entry_at = "2026-11-26T09:25:00+09:00"
+    row = exit_watch.evaluate_position(position(entry_at=entry_at), prices, NOW)
+    assert row["status"] == "open"
+    assert row["sessions_held"] == 1
+
+
+def test_brief_intraday_sell_alert_uses_actual_signal_price_not_later_price():
+    import kis_intraday
+    text = kis_intraday.format_exit_watch("KRX", [
+        dict(symbol="005930", entry=10000.0, last_price=11000.0, return_pct=10.0,
+             decision={"action": "exit", "reason": "stop_loss", "exit_price": 9700.0}),
+        dict(symbol="000660", entry=10000.0, decision={"action":"unknown"}),
+    ], NOW, brief=True)
+    assert text.startswith("🔴 매도 신호 1건")
+    assert "9,700원 · 가정 수익률 -3.00%" in text
+    assert "체결 미확인" in text
+    assert "후속 호가 미확인" in text
+    assert "+10.00%" not in text
+
+
+
+def test_only_after_success_and_only_shown_conditional_plans_are_carried_forward():
+    first = report([plan_row(entry=10000), plan_row(symbol="005930.KS", entry=50000)])
+    first["exit_watch_state"] = {"plan_delivered": False, "positions": []}
+    assert not exit_watch.tracked_positions(first, "KR")
+    first["exit_watch_state"].update(plan_delivered=True, shown_plan_symbols=["005930.KS"])
+    assert [row["symbol"] for row in exit_watch.tracked_positions(first, "KR").values()] == ["005930.KS"]

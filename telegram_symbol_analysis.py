@@ -25,7 +25,7 @@ from nonchart_evidence import attach_candidate_evidence
 from preopen_signals import evaluate_preopen, next_session
 from research_asset import is_fund
 from supply_flow import evidence_for, share_line
-from tradable_signal import HOLD_REASON_LABELS, TRACK_LABELS, validate_entry
+from tradable_signal import HOLD_REASON_LABELS, TRACK_LABELS, number, stamp, validate_entry
 
 KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
@@ -50,6 +50,17 @@ DECISION_LABELS = {
     "spread_too_wide": "매수·매도 호가 차이 과다",
     "filings_unverified": "최신 공시 확인 대기",
     "us_live_confirmation_unavailable": "미국 장중 돌파·눌림 지지 확인 대기",
+    "no_conditional_buy_plan": "유효한 조건부 매수 계획 없음",
+    "invalid_orderbook": "매수·매도 호가 확인 불가",
+    "empty_or_unverified_orderbook_size": "호가 잔량 미확인",
+    "below_entry_band": "관찰 가격대 하단 이탈",
+    "entry_limit_missing": "진입 상한 미확인",
+    "entry_band_missing": "관찰 가격대 미확인",
+    "invalid_price_targets": "목표가 근거 미확인",
+    "catalyst_not_verified": "최신 호재 근거 미확인",
+    "insufficient_catalyst_upside_room": "호재를 반영해도 목표가까지 여유 부족",
+    "rebound_gap_down_cancelled": "시가 갭하락으로 반등 진입 취소",
+    "rebound_reference_price_missing": "반등 기준가 미확인",
 }
 
 
@@ -141,66 +152,145 @@ def price_text(value, market):
     return f"{value:,.0f}원" if market == "KR" else f"${value:,.2f}"
 
 
+# Replace known technical terms in provider extracts. Free-form English headlines
+# aren't translated by this offline renderer: use their verified, structured category
+# where available instead of showing raw copy or guessing what the headline means.
+_KOREAN_TERMS = {
+    "OBV": "누적 거래량 지표",
+    "VWAP": "거래량 가중 평균가",
+    "SEC": "미국 증권거래위원회",
+    "DART": "전자공시",
+    "OpenDART": "전자공시",
+    "KIS": "한국투자증권",
+    "CB": "전환사채",
+    "ETF": "상장지수펀드",
+    "ETN": "상장지수증권",
+}
+_CATALYST_LABELS = {
+    "earnings": "실적 발표",
+    "confirmed_earnings": "실적 공시",
+    "earnings_surprise": "실적 개선 공시",
+    "contract": "수주·공급계약 공시",
+    "confirmed_contract": "수주·공급계약 공시",
+    "license": "기술이전·제품 승인 공시",
+    "clinical": "임상 관련 공시",
+    "buyback": "자사주 취득 공시",
+    "confirmed_news": "확인된 뉴스",
+}
+_TERM_PATTERN = re.compile(r"(?<![a-z])(" + "|".join(_KOREAN_TERMS) + r")(?![a-z])", re.I)
+_TERMS_BY_CASEFOLD = {key.casefold(): label for key, label in _KOREAN_TERMS.items()}
+_FALLBACK_LABELS = {
+    "bottom_rebound": "바닥 반등",
+    "oversold_rebound": "과매도 반등",
+    "earnings_catalyst": "실적·호재",
+    "event_catalyst": "이벤트 호재",
+}
+
+
+def korean_excerpt(value):
+    text = " ".join(str(value or "").split())
+    if not re.search(r"[가-힣]", text):
+        return ""
+    text = _TERM_PATTERN.sub(lambda hit: _TERMS_BY_CASEFOLD[hit.group().casefold()], text)
+    # Allow proper names or ticker tokens inside Korean headlines, but don't expose
+    # an untranslated sentence merely because a provider attached a Korean tag.
+    if re.search(r"(?:[A-Za-z]+[ -]+){3}[A-Za-z]+", text):
+        return ""
+    return text if len(text) <= 86 else text[:85] + "…"
+
+
 def render(row, at, entry=None, reason=None):
-    market, symbol, name = (row[key] for key in ("market","symbol","name"))
+    """Format the actual Telegram reply; never infer an execution price from a plan."""
+    market, symbol, name = (row[key] for key in ("market", "symbol", "name"))
     values = row.get("indicators") or {}
     plan = row.get("preopen_signal") or {}
-    forecast = row.get("company_forecast") or {}
+    entry = entry or {}
     risk = row.get("nonchart_risk") or {}
     state = live_quote.session_state(market, at)
-    state_label = {"open":"정규장 개장", "preopen":"개장 전", "closed":"정규장 종료·휴장",
-                   "unknown":"개장 여부 미확인"}[state]
+    state_label = {"open": "정규장", "preopen": "개장 전", "closed": "정규장 종료·휴장",
+                   "unknown": "개장 여부 미확인"}.get(state, "개장 여부 미확인")
+
+    def price(value):
+        parsed = number(value)
+        return price_text(parsed, market) if parsed is not None and parsed > 0 else None
+
+    indicative = price(entry.get("indicative_entry"))
+    ready = not risk and state == "open" and entry.get("trade_ready") is True and indicative is not None
     if risk:
         title = "🔴 위험 공시로 제외"
-    elif entry and entry.get("trade_ready"):
+    elif ready:
         title = "🟢 매수 조건 충족"
+    elif plan:
+        title = "🟡 조건부 관찰 (매수 확정 아님)"
     else:
-        title = "🟡 조건부 관찰" if plan else "🟡 매수 대기"
-    lines = [f"{title} | {name} ({symbol})",
-             f"{at.astimezone(KST):%m/%d %H:%M:%S} KST · {state_label}"]
-    if plan:
-        label = TRACK_LABELS.get(plan.get("strategy"), "조건부 진입")
-        session = "오늘 조건부 계획" if title.startswith("🟡") and today_buy.is_today_plan(plan, market, at) else "대상 거래일"
-        lines.extend(["", f"{label} · {session} {plan.get('expires_session') or '미확인'}"])
-        if row.get('strategy_context'):
-            from strategy_router import explanation
-            lines.append(explanation(row['strategy_context']))
-        if entry and entry.get("trade_ready"):
-            lines.append(f"확인 매도호가 {price_text(entry['indicative_entry'], market)}")
-            if entry.get("take_profit_price"):
-                lines.append(f"익절 기준 {price_text(entry['take_profit_price'], market)}")
-            if entry.get("stop_price"):
-                lines.append(f"손절 {price_text(entry['stop_price'], market)}")
-            valid = entry.get("valid_until")
-            if valid:
-                expires = datetime.fromisoformat(valid).astimezone(KST)
-                lines.append(f"호가 유효 시각 {expires:%H:%M:%S} KST")
-        elif plan.get("entry_floor") and plan.get("entry_limit"):
-            lines.append(f"관찰 가격 {price_text(plan['entry_floor'], market)}~{price_text(plan['entry_limit'], market)}")
-        elif plan.get("entry_limit"):
-            lines.append(f"진입 상한 {price_text(plan['entry_limit'], market)}")
-        elif plan.get("entry_offset_pct") is not None:
-            lines.append(f"시가 대비 {plan['entry_offset_pct']:+.0%} 눌림 관찰")
-    if reason and not risk:
-        label = DECISION_LABELS.get(reason) or HOLD_REASON_LABELS.get(reason)
-        lines.append(label or "기존 스캐너 매수 조건 확인 대기")
-    if values or risk or row.get("signal") or forecast or row.get("supply_line") or plan:
-        lines.extend(["", "판정 근거"])
-    if values.get("price"):
-        lines.append(f"최근 종가 {price_text(values['price'], market)} ({values.get('data_date') or '일자 미확인'})")
+        title = "🟡 매수 대기"
+
+    code = symbol.split(".")[0] if market == "KR" else symbol
+    lines = [f"{title} | {name} ({code})"]
+    if ready:
+        levels = [f"진입 확인가 {indicative}"]
+        for key, label in (("take_profit_price", "목표가"), ("stop_price", "손절가")):
+            value = price(entry.get(key))
+            if value:
+                levels.append(f"{label} {value}")
+        lines.append(" · ".join(levels))
+        contract = entry.get("exit_policy") or {}
+        sessions = contract.get("hold_sessions")
+        if contract.get("mode") == "time_only" and isinstance(sessions, int) and sessions > 0:
+            lines.append(f"고정 목표·손절 없음 · {sessions}거래일 보유 규칙")
+    elif plan and not risk:
+        floor, cap = price(plan.get("entry_floor")), price(plan.get("entry_limit"))
+        if floor and cap and number(plan["entry_floor"]) < number(plan["entry_limit"]):
+            lines.append(f"관찰 가격 {floor}~{cap}")
+        elif cap:
+            lines.append(f"진입 상한 {cap}")
+        else:
+            offset = number(plan.get("entry_offset_pct"))
+            if offset is not None:
+                lines.append(f"시가 대비 {offset:+.0%} 눌림 관찰")
+
+    korean_at = at.astimezone(KST)
+    time_line = f"{korean_at:%m/%d %H:%M:%S} 한국시간 · {state_label}"
+    valid = stamp(entry.get("valid_until")) if ready else None
+    if valid:
+        time_line += f" · {valid.astimezone(KST):%H:%M:%S}까지 유효"
+    lines.append(time_line)
+
     if risk:
-        lines.append(str(risk.get("title") or risk.get("label") or "위험 공시 확인")[:220])
-    score = forecast.get("composite_score")
+        lines.append("제외 이유: " + (korean_excerpt(risk.get("title"))
+                     or korean_excerpt(risk.get("label")) or "위험 공시 확인"))
+        return "\n".join(lines)
+
+    reason = reason or (None if ready else entry.get("reason"))
+    if reason and not ready:
+        label = DECISION_LABELS.get(reason) or HOLD_REASON_LABELS.get(reason) or "매수 조건 재확인 필요"
+        lines.append(f"대기 이유: {label}")
+    if plan:
+        strategy = plan.get("strategy")
+        label = _FALLBACK_LABELS.get(strategy) or TRACK_LABELS.get(strategy) or "조건부 진입"
+        session = plan.get("expires_session")
+        if not ready and session:
+            day_label = "오늘 조건부 계획" if today_buy.is_today_plan(plan, market, at) else "대상 거래일"
+            label += f" · {day_label} {session}"
+        lines.append(f"전략: {label}")
+
+    catalyst = plan.get("catalyst") or {}
+    nonchart = row.get("nonchart_catalyst") or {}
+    catalyst_text = (korean_excerpt(catalyst.get("summary")) or korean_excerpt(nonchart.get("title"))
+                     or korean_excerpt(nonchart.get("label"))
+                     or _CATALYST_LABELS.get(catalyst.get("kind") or nonchart.get("kind")))
+    supply = korean_excerpt(row.get("supply_line"))
     reasons = (row.get("signal") or {}).get("reasons") or []
-    if score is not None:
-        lines.append(f"종합 {score:.1f}점 · 차트 {(row.get('signal') or {}).get('score',0)}점")
-    if reasons:
-        lines.append("차트 " + " · ".join(reasons[:7]))
-    catalyst = (plan.get("catalyst") or {}).get("summary") or (row.get("nonchart_catalyst") or {}).get("title")
-    if catalyst:
-        lines.append(f"확인된 재료 {str(catalyst)[:180]}")
-    if row.get("supply_line"):
-        lines.append(row["supply_line"])
+    chart = [detail for item in reasons if (detail := korean_excerpt(item))]
+    evidence = [detail for detail in (
+        f"재료: {catalyst_text}" if catalyst_text else "",
+        supply if supply and supply != "수급 미확인" else "",
+        " · ".join(chart[:2]),
+    ) if detail]
+    if evidence:
+        lines.append("근거: " + " / ".join(evidence[:2]))
+    if not ready and (close := price(values.get("price"))):
+        lines.append(f"최근 종가 {close} ({values.get('data_date') or '일자 미확인'})")
     return "\n".join(lines)
 
 
