@@ -1775,7 +1775,50 @@ def delivery_regime_market(market=None):
     return None
 
 
-def send_telegram_summary(report):
+def brief_preopen_plans(report, market=None):
+    plans = [r for r in report.get("results", []) if (not market or r.get("market") == market)
+             and (r.get("preopen_signal") or {}).get("status") == "conditional_buy"]
+    return sorted(plans, key=lambda r: (-(r.get("company_forecast", {}).get("composite_score") or 0), r["symbol"]))
+
+
+def brief_preopen_message(report, market=None):
+    """Telegram summary; the full market, research and watch data stays in the report."""
+    plans = brief_preopen_plans(report, market)
+    evaluation = evaluation_view(report, market)
+    done = evaluation.get("decision_completed", 0)
+    market_label = {"KR": "국내", "US": "미국"}.get(market, "국내·미국")
+    lines = [f"🟡 {market_label} 장전 · 조건부 계획" if plans else f"🟡 {market_label} 장전 · 매수 대기"]
+    lines.append("장중 확인 전에는 매수 신호가 아닙니다." if plans else (
+        f"{done}종목 판정 · 조건 충족 없음" if done else
+        "조건 충족 종목 없음" if evaluation.get("completed") is True else "판정에 필요한 자료 미확인"))
+    if evaluation.get("data_excluded"):
+        lines.append(f"자료 부족 {evaluation['data_excluded']}종목")
+    entries = today_buy.entries({"results": plans, "preopen_session": report.get("preopen_session")}, market)
+    for row in plans[:5]:
+        plan = row["preopen_signal"]
+        ticker = today_buy.code_for(row["symbol"], row.get("market"))
+        title = US_SYMBOL_NAMES.get(ticker) if row.get("market") == "US" else None
+        price = lambda v: f"${v:,.2f}" if row.get("market") == "US" else f"{v:,.0f}원"
+        bottom, top = plan.get("entry_floor"), plan.get("entry_limit")
+        offset = plan.get("entry_offset_pct")
+        entry = (f"진입 {price(bottom)}~{price(top)}" if bottom and top and bottom != top
+                 else f"진입 상한 {price(top)}" if top
+                 else f"시가 대비 {offset:+.0%} 지정가" if offset is not None else "진입가 장중 확인")
+        policy = exit_policy_for(row)
+        if plan.get("track") == "rebound":
+            rules = f"최대 {plan.get('hold_sessions') or 5}거래일 · 고정 목표·손절 없음"
+        else:
+            rules = f"목표 +{policy.take_profit_pct:.0%} · 손절 −{policy.stop_pct:.0%}"
+        lines.extend(["", f"• {title or row.get('name') or ticker} ({ticker})", f"  {entry} · {rules}"])
+    if len(plans) > 5:
+        lines.append(rest_note(len(plans), 5, "종목"))
+    exit_lines = list(report.get("exit_watch_lines") or [])
+    if exit_lines:
+        lines.extend(["", *exit_lines])
+    return "\n".join(today_buy.mark_lines(lines, entries))
+
+
+def send_telegram_summary(report, *, brief=False):
     """Send the daily/preopen summary and report what actually happened.
 
     Returns a dict so a caller can tell "sent" from "skipped by the delivery window"
@@ -1798,6 +1841,38 @@ def send_telegram_summary(report):
         result["suppressed_by_gate"]=True
         return result
 
+    message = brief_preopen_message(report, delivery_regime_market()) if brief else detailed_telegram_message(report)
+    messages = split_telegram_text(message)
+    for message in messages:
+        allowed,reason=delivery_status(os.getenv('DELIVERY_MARKET'),datetime.now(timezone.utc))
+        if not allowed:
+            print('Telegram suppressed_by_gate before send: '+reason)
+            result.update(suppressed_by_gate=True, reason=reason)
+            return result
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": message},
+                timeout=10,
+                allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"Telegram returned HTTP {response.status_code}")
+            body = response.json()
+            if not isinstance(body, dict) or body.get("ok") is not True:
+                raise RuntimeError("Telegram did not confirm delivery")
+        except (requests.RequestException, ValueError):
+            raise RuntimeError("Telegram request failed or returned invalid JSON") from None
+
+    result.update(sent=bool(messages), parts_sent=len(messages))
+    if brief and result["sent"]:
+        result["shown_plan_symbols"] = [row["symbol"] for row in
+                                        brief_preopen_plans(report, delivery_regime_market())[:5]]
+    print(f"Telegram confirmed: {len(messages)} daily report parts")
+    return result
+
+
+def detailed_telegram_message(report):
     # 시장 흐름은 매수 판정 아래 참고 블록에 모은다.
     regime_lines = asset_regime.header_lines(report.get('asset_regime'))
     # 세부 테마가 있으면 그것만 보낸다. 대분류 ETF 순위('1위 기계·장비')는 같은 내용을 두 번
@@ -2008,31 +2083,7 @@ def send_telegram_summary(report):
     # 오늘 매수 종목은 목록 줄에서 배지로도 표시한다 — 계획 블록 아래 관찰·참고 블록에 같은
     # 이름이 다시 나와도 한눈에 알아보게.
     lines = today_buy.mark_lines(lines, today_entries)
-    messages = split_telegram_text("\n".join(lines))
-    for message in messages:
-        allowed,reason=delivery_status(os.getenv('DELIVERY_MARKET'),datetime.now(timezone.utc))
-        if not allowed:
-            print('Telegram suppressed_by_gate before send: '+reason)
-            result.update(suppressed_by_gate=True, reason=reason)
-            return result
-        try:
-            response = requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": message},
-                timeout=10,
-                allow_redirects=False,
-            )
-            if response.status_code != 200:
-                raise RuntimeError(f"Telegram returned HTTP {response.status_code}")
-            body = response.json()
-            if not isinstance(body, dict) or body.get("ok") is not True:
-                raise RuntimeError("Telegram did not confirm delivery")
-        except (requests.RequestException, ValueError):
-            raise RuntimeError("Telegram request failed or returned invalid JSON") from None
-    
-    result.update(sent=bool(messages), parts_sent=len(messages))
-    print(f"Telegram confirmed: {len(messages)} daily report parts")
-    return result
+    return "\n".join(lines)
 
 
 def main():
@@ -2254,7 +2305,7 @@ def main():
         )
 
     try:
-        send_telegram_summary(report)
+        send_telegram_summary(report, brief=True)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
 

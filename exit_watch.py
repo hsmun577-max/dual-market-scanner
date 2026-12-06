@@ -19,6 +19,7 @@
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 import json
 import math
@@ -46,7 +47,7 @@ EXIT_REASON_LABELS = {
     "surge_trailing_exit": "급등 후 거래량 급감·고점 이탈",
     "trailing_floor_breached": "트레일링 바닥(+6%) 아래로",
     "stop_loss": "손절 도달",
-    "hold_period_end": "5거래일 만기",
+    "hold_period_end": "보유기간 만기",
 }
 
 
@@ -169,14 +170,21 @@ def evaluate_position(position, frame, now=None):
         closing = _number(row.get("Close"))
         if closing is None or closing <= 0:
             continue
-        bars.append((day, closing, _number(row.get("High")), _number(row.get("Low")),
-                     _number(row.get("Volume")), _number(row.get('Open'))))
+        if day == entry_session and position.get("entry_at"):
+            # Entry was after (or near) the opening bell. Today's daily extremes/volume
+            # can predate it; retain only the session's closing observation, once closed.
+            if datetime.combine(day, close_time, tzinfo=zone) <= now:
+                bars.append((day, closing, None, None, None, None))
+        else:
+            bars.append((day, closing, _number(row.get("High")), _number(row.get("Low")),
+                         _number(row.get("Volume")), _number(row.get('Open'))))
     bars.sort(key=lambda item: item[0])
     if not bars:
         return result
+    entry_at = datetime.fromisoformat(position["entry_at"]) if position.get("entry_at") else None
     tracker = ExitTracker(position["entry"], policy,
-                          entry_at=datetime.combine(bars[0][0], time(9, 30) if zone is NY
-                                                    else time(9, 0), tzinfo=zone),
+                          entry_at=entry_at or datetime.combine(bars[0][0], time(9, 30) if zone is NY
+                                                               else time(9, 0), tzinfo=zone),
                           baseline_volume=_baseline_volume(frame, entry_session))
     decision = None
     held = 0
@@ -185,7 +193,10 @@ def evaluate_position(position, frame, now=None):
         if time_only:
             decision = dict(action='hold', reason='time_hold', mode='time_only', at=at.isoformat())
         else:
-            decision = tracker.observe_bar(at, closing, open=opening, volume=volume, high=high, low=low)
+            if day == entry_session and entry_at:
+                decision = tracker.observe(at, closing)
+            else:
+                decision = tracker.observe_bar(at, closing, open=opening, volume=volume, high=high, low=low)
         held = index
         if decision["action"] == "exit":
             break
@@ -221,53 +232,111 @@ def _price_text(value, market):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return ""
     suffix = "$" if str(market) == "US" else "원"
-    return f"{value:,.2f}{suffix}" if str(market) == "US" else f"{value:,.0f}원"
+    return f"{suffix}{value:,.2f}" if str(market) == "US" else f"{value:,.0f}원"
+
+
+def position_key(row):
+    """A particular assumed entry, not just a symbol that can be entered again."""
+    day = _day(row.get("entry_session"))
+    if not (day and row.get("symbol")):
+        return ""
+    return ":".join((str(row.get("market") or ""), str(row["symbol"]), day.isoformat()))
+
+
+def tracked_positions(report, market=None):
+    """Carry open assumptions forward and add plans from the latest delivered analysis."""
+    report = report or {}
+    previous = report.get("exit_watch_state") or {}
+    older = [row for row in previous.get("positions", []) if isinstance(row, dict)
+             and (not market or row.get("market") == market)]
+    current = positions_from_report(report, market) if previous.get("plan_delivered", True) else []
+    if "shown_plan_symbols" in previous:
+        shown = set(previous["shown_plan_symbols"] or [])
+        current = [row for row in current if row.get("symbol") in shown]
+    combined = {position_key(row): row for row in [*older, *current] if position_key(row)}
+    # A confirmed intraday signal takes precedence over a conditional plan.
+    for row in older:
+        if row.get("entry_at") and position_key(row):
+            combined[position_key(row)] = row
+    return combined
+
+
+def exit_state(prior, market, rows, now=None):
+    """Only discard an exited assumption after its explicit notice is accepted."""
+    now = now or datetime.now(KST)
+    old = (prior or {}).get("exit_watch_state") or {}
+    sent = {}
+    for key, value in (old.get("sent_exits") or {}).items():
+        day = _day(value)
+        if day is not None and (now.date() - day).days <= 15:
+            sent[key] = value
+    by_key = tracked_positions(prior, market)
+    kept = [by_key[key] for row in rows if (key := position_key(row)) in by_key and key not in sent]
+    seen = {}
+    for key, value in (old.get("intraday_seen") or {}).items():
+        day = _day(value)
+        if day is not None and (now.date() - day).days <= 15:
+            seen[key] = value
+    return {"positions": kept, "sent_exits": sent, "plan_delivered": False, "intraday_seen": seen}
+
+
+def confirm_exit_notices(state, rows, at=None):
+    """Called only after Telegram acknowledges the message containing the exit block."""
+    at = at or datetime.now(KST)
+    confirmed = {position_key(row) for row in rows
+                 if row.get("status") == "exited" and not row.get("provisional")}
+    confirmed.discard("")
+    state["sent_exits"].update(dict.fromkeys(confirmed, at.date().isoformat()))
+    state["positions"] = [row for row in state["positions"] if position_key(row) not in confirmed]
 
 
 def format_block(rows, at=None, limit=5):
-    """매도 감시 블록. 계획 줄과 같은 3줄 형식(종목 · 현재 상태 · 다음 기준)을 쓴다."""
+    """Never use the optional holding-list limit to hide a sell signal."""
     rows = [row for row in (rows or []) if row]
     if not rows:
         return []
     at = at or datetime.now(KST)
-    # 오늘 계획으로 산 종목은 목록 맨 위에 두고 배지를 붙인다(2026-12-01 지시). 진입가를
-    # 가정한 계산이라는 머리줄은 그대로다.
-    today_entries = today_buy.position_entries(rows, at)
-    ordered = sorted(rows, key=lambda row: (not today_buy.is_today_position(row, at),
-                                            row.get("status") != "open",
-                                            -(row.get("current_return_pct") or 0)))
-    lines = [f"{HEADING} · {at:%m/%d %H:%M} KST"]
-    today_summary = today_buy.summary_line(today_entries)
-    if today_summary:
-        lines.append(today_summary)
-    for row in ordered[:limit]:
-        market = row.get("market")
-        code = str(row.get("symbol") or "").split(".")[0]
-        entry_day = str(row.get("entry_session") or "")[5:].replace("-", "/")
-        lines.append(f"• {row.get('name')} ({code}) · {entry_day} 계획 "
-                     f"{_price_text(row.get('entry'), market)}")
-        if row.get("status") == "exited":
-            reason = EXIT_REASON_LABELS.get(row.get("exit_reason"), row.get("exit_reason") or "")
+    exits = sorted((row for row in rows if row.get("status") == "exited"),
+                   key=lambda row: (bool(row.get("provisional")), str(row.get("exit_at") or ""),
+                                    str(row.get("symbol") or "")))
+    positions = [row for row in rows if row.get("status") != "exited"]
+    shown = sorted(positions, key=lambda row: (not today_buy.is_today_position(row, at),
+                   row.get("status") != "open", -(row.get("current_return_pct") or 0)))[:limit]
+    today_entries = today_buy.position_entries([*exits, *shown], at)
+    lines = [f"{HEADING} · {at.astimezone(KST):%m/%d %H:%M} 한국시간"]
+    if exits:
+        lines.append(f"🔴 매도 신호 {len(exits)}건 · 체결 미확인")
+        for row in exits:
+            market = row.get("market")
+            code = today_buy.code_for(row.get("symbol"), market)
+            reason = EXIT_REASON_LABELS.get(row.get("exit_reason"), "매도 조건 충족")
             when = str(row.get("exit_at") or "")[:10][5:].replace("-", "/")
             price = _price_text(row.get("exit_price"), market)
             gain = row.get("exit_return_pct")
-            gain_text = f" ({gain:+.1f}%)" if isinstance(gain, (int, float)) else ""
+            gain_text = f" · 가정 수익률 {gain:+.1f}%" if isinstance(gain, (int, float)) else ""
             state = " · 장중 잠정" if row.get("provisional") else ""
-            lines.append(f"  {reason} · {when} {price} 청산{gain_text}{state}")
-        elif row.get("status") == "open":
-            lines.append(f"  현재 {_price_text(row.get('current_price'), market)}"
-                         f" ({row.get('current_return_pct'):+.1f}%) · "
-                         f"{row.get('sessions_held')}/{row.get('hold_sessions', HOLD_SESSIONS)}거래일")
-            if row.get('exit_mode') == 'time_only':
-                lines.append('  반등 계획 · 고정 손절·목표 없음 · 보유기간 종료 시 청산')
-                continue
-            lines.append(f"  목표 {_price_text(row.get('target_price'), market)} · "
-                         f"손절 {_price_text(row.get('stop_price'), market)}"
-                         + (" · 트레일링 보유" if row.get("mode") == "trailing" else ""))
-        else:
-            lines.append("  아직 진입 세션 봉이 없습니다 · 다음 거래일 확인")
-    if len(rows) > limit:
-        lines.append(f"   외 {len(rows) - limit}건")
+            lines.extend([f"• {row.get('name') or code} ({code}) · {reason}{state}",
+                          f"  청산 기준 {price or '미확인'} ({when or '시각 미확인'}){gain_text}"])
+    if shown:
+        summary = today_buy.summary_line(today_entries)
+        if summary:
+            lines.append(summary)
+        for row in shown:
+            market = row.get("market")
+            code = today_buy.code_for(row.get("symbol"), market)
+            name = row.get("name") or code
+            if row.get("status") == "open":
+                current = _price_text(row.get("current_price"), market)
+                if row.get('exit_mode') == 'time_only':
+                    detail = f"{row.get('sessions_held')}/{row.get('hold_sessions', HOLD_SESSIONS)}거래일"
+                else:
+                    detail = (f"목표 {_price_text(row.get('target_price'), market)} · "
+                              f"손절 {_price_text(row.get('stop_price'), market)}")
+                lines.extend([f"• {name} ({code}) · 보유 감시 {current}", f"  {detail}"])
+            else:
+                lines.append(f"• {name} ({code}) · 시세 미확인 · 매도 판정 보류")
+    if len(positions) > limit:
+        lines.append(f"   외 {len(positions) - limit}건")
     lines.append(FOOTNOTE)
     return today_buy.mark_lines(lines, today_entries)
 
@@ -277,7 +346,8 @@ def watch(report, market=None, now=None, downloader=None, limit=5, max_age_days=
 
     오래된 계획은 싣지 않는다: 진입 세션은 15일, 청산 기록은 `max_age_days`일까지.
     """
-    positions = positions_from_report(report, market)
+    sent = ((report or {}).get("exit_watch_state") or {}).get("sent_exits") or {}
+    positions = [row for key, row in tracked_positions(report, market).items() if key not in sent]
     if not positions:
         return [], []
     now = now or datetime.now(KST)
@@ -309,10 +379,11 @@ def watch(report, market=None, now=None, downloader=None, limit=5, max_age_days=
     rows = [evaluate_position(position, frame_by_symbol.get(position["symbol"]), now)
             for position in positions]
     recent = []
+    managed = "exit_watch_state" in (report or {})
     for row in rows:
         if row.get("status") == "exited":
             exited = _day(row.get("exit_at"))
-            if exited is not None and (today - exited).days > max_age_days:
+            if not managed and exited is not None and (today - exited).days > max_age_days:
                 continue
         recent.append(row)
     return format_block(recent, now, limit), recent
@@ -352,6 +423,140 @@ def previous_analysis(market, workflow="preopen-delivery.yml", runner=None, limi
             except (OSError, ValueError):
                 continue
     return None
+
+
+INTRADAY_SOURCES = {
+    "NXT": ("kis-intraday.yml", ("intraday-replay",), ("NXT",)),
+    "KRX": ("kis-intraday.yml", ("intraday-replay", "intraday-replay-leaders"), ("KRX",)),
+    "US_PRE": ("kis-us-intraday.yml", ("intraday-replay",), ("US-early",)),
+    "US": ("kis-us-intraday.yml", ("intraday-replay",), ("US-late", "US-open")),
+}
+
+
+def save_intraday_watch(market, decision_at, candidates, companies=None, *, completed_exits=()):
+    """Record only signals already accepted by Telegram; no brokerage fills assumed."""
+    import kis_intraday
+    from json_utils import dump
+    overseas = market.startswith("US-")
+    local = decision_at.astimezone(NY if overseas else KST)
+    positions = []
+    for candidate in candidates:
+        feed_symbol = candidate[0]
+        entry = _number(candidate[4])
+        if entry is None or entry <= 0:
+            continue
+        company = (companies or {}).get(feed_symbol)
+        instrument = kis_intraday.intraday_instrument(feed_symbol, overseas, company)
+        contract = exit_contract_for(instrument)
+        ticker = feed_symbol[4:] if overseas else feed_symbol + (
+            ".KQ" if feed_symbol + ".KQ" in kis_intraday.KR_SYMBOL_NAMES else ".KS")
+        positions.append(dict(
+            symbol=ticker, feed_symbol=feed_symbol, name=instrument["name"],
+            market="US" if overseas else "KR", entry=entry,
+            entry_session=local.date().isoformat(), entry_at=local.isoformat(),
+            strategy=(company or {}).get("entry_strategy"),
+            asset_class="fund" if contract["stop_pct"] == FUND_STOP_PCT else "stock",
+            stop_pct=contract["stop_pct"], take_profit_pct=contract["take_profit_pct"],
+            hold_sessions=contract["hold_sessions"], exit_contract=contract,
+            entry_assumption="signal_limit_not_confirmed_fill"))
+    path = Path(f"{market}-intraday-entry-watch.json")
+    dump(path, {"positions": positions, "sent_exits": {}})
+    if completed_exits:
+        mark_intraday_exits(market, completed_exits)
+    return path
+
+
+def mark_intraday_exits(market, decisions):
+    """Persist the intraday exits only after their Telegram send succeeds."""
+    from json_utils import dump
+    path = Path(f"{market}-intraday-entry-watch.json")
+    if not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    symbols = {row.get("symbol") for row in decisions
+               if (row.get("decision") or {}).get("action") == "exit"}
+    closed = [row for row in data["positions"] if row.get("feed_symbol") in symbols]
+    data["sent_exits"].update({position_key(row): row["entry_session"] for row in closed})
+    data["positions"] = [row for row in data["positions"] if row.get("feed_symbol") not in symbols]
+    dump(path, data)
+
+
+def import_intraday_watch(report, artifact_market, *, runner=None, now=None):
+    """Merge unseen workflow artifacts linked to this preopen stream without mutating input."""
+    source = INTRADAY_SOURCES.get(artifact_market)
+    if source is None:
+        return report
+    now = now or datetime.now(KST)
+    workflow, artifact_names, origins = source
+    runner = runner or subprocess.run
+    base = dict(report or {})
+    stored = base.get("exit_watch_state") or {}
+    if "plan_delivered" not in stored and report is not None:
+        stored = dict(stored, plan_delivered=True)  # compatibility with earlier reports
+    state = dict(stored, positions=list(stored.get("positions") or []),
+                 sent_exits=dict(stored.get("sent_exits") or {}),
+                 intraday_seen=dict(stored.get("intraday_seen") or {}))
+    try:
+        listed = runner(["gh", "run", "list", "--workflow", workflow, "--branch", "main",
+                         "--status", "completed", "--limit", "8", "--json",
+                         "databaseId,createdAt"],
+                        capture_output=True, text=True, timeout=8)
+        runs = json.loads(getattr(listed, "stdout", "") or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return report
+
+    def load(job):
+        run_id, name = job
+        with tempfile.TemporaryDirectory(prefix="intraday-watch-") as folder:
+            try:
+                got = runner(["gh", "run", "download", str(run_id), "-n", name, "-D", folder],
+                             capture_output=True, text=True, timeout=10)
+                if getattr(got, "returncode", 1) != 0:
+                    return None
+                found = []
+                for origin in origins:
+                    target = next(Path(folder).rglob(f"{origin}-intraday-entry-watch.json"), None)
+                    if target:
+                        data = json.loads(target.read_text(encoding="utf-8-sig"))
+                        if isinstance(data, dict):
+                            found.append(data)
+                return f"{run_id}/{name}", found
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return None
+
+    pending = [(run["databaseId"], name) for run in (runs or [])
+               if isinstance(run, dict) and run.get("databaseId")
+               and (created := _day(run.get("createdAt"))) is not None
+               and (now.date() - created).days <= 15
+               for name in artifact_names if f"{run['databaseId']}/{name}" not in state["intraday_seen"]][:10]
+    imported = {}
+    if pending:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for result in pool.map(load, pending):
+                if result is None:
+                    continue
+                key, datasets = result
+                state["intraday_seen"][key] = now.date().isoformat()
+                for data in datasets:
+                    for row in data.get("positions", []):
+                        if isinstance(row, dict) and row.get("entry_at") and position_key(row):
+                            symbol_key = position_key(row)
+                            existing = imported.get(symbol_key)
+                            if existing is None or row["entry_at"] < existing["entry_at"]:
+                                imported[symbol_key] = row
+                    state["sent_exits"].update(data.get("sent_exits") or {})
+    if not state["intraday_seen"] and not stored:
+        return report
+    # Merge against persisted positions. The first intraday alert that session is the
+    # reference when two collection streams independently alert on the same security.
+    for row in state["positions"]:
+        key = position_key(row)
+        new = imported.get(key)
+        if new is None or (row.get("entry_at") and row["entry_at"] < new["entry_at"]):
+            imported[key] = row
+    state["positions"] = [row for key, row in imported.items() if key not in state["sent_exits"]]
+    base["exit_watch_state"] = state
+    return base
 
 
 def _send(lines, parts_limit=3800):

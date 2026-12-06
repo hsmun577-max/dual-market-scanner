@@ -38,7 +38,7 @@ class Telegram:
             raise TelegramError(f"Telegram {method} HTTP {exc.code}") from None
         except (OSError, ValueError):
             raise TelegramError(f"Telegram {method} response unavailable") from None
-        if payload.get("ok") is not True:
+        if not isinstance(payload, dict) or payload.get("ok") is not True or "result" not in payload:
             raise TelegramError(f"Telegram {method} rejected")
         return payload["result"]
 
@@ -47,7 +47,10 @@ class Telegram:
         if offset is not None:
             parameters["offset"] = offset
         # Long polling keeps the request open server-side, so the read must outlast it.
-        return self.call("getUpdates", http_timeout=max(12, int(timeout) + 10), **parameters)
+        updates = self.call("getUpdates", http_timeout=max(12, int(timeout) + 10), **parameters)
+        if not isinstance(updates, list):
+            raise TelegramError("Telegram getUpdates invalid result")
+        return updates
 
     def query(self, update):
         message = update.get("message") or {}
@@ -121,7 +124,7 @@ def serve(bot, analyse, window=SERVE_WINDOW_SECONDS):
     크론이 아니라 도착한 즉시 답을 받는다.
     """
     deadline = time.monotonic() + max(0.0, window)
-    answered = 0
+    answered = successful = failures = consecutive = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 1:
@@ -129,16 +132,29 @@ def serve(bot, analyse, window=SERVE_WINDOW_SECONDS):
         try:
             updates = bot.updates(timeout=int(min(LONG_POLL_SECONDS, remaining)))
         except TelegramError as exc:
+            failures += 1
+            consecutive += 1
             print(f"Telegram poll unavailable ({exc})", flush=True)
+            # Invalid bot credentials or an already-active poller cannot recover via
+            # rapid retries. No token or URL is included in these errors.
+            if str(exc).endswith(("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409")):
+                break
             time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
             continue
+        successful += 1
+        consecutive = 0
         for update in updates:
             query = bot.query(update)
             if query is not None:
                 bot.reply(update, run_analysis(analyse, query))
                 answered += 1
             bot.acknowledge(update)
-    print(f"Telegram stock replies (serve): {answered}", flush=True)
+    state = "unavailable" if not successful or consecutive else "recovered" if failures else "healthy"
+    print(f"Telegram polling: {state} · 성공 {successful} · 실패 {failures} · 답변 {answered}", flush=True)
+    if state == "unavailable":
+        raise TelegramError("Telegram 요청 조회 실패: 정상 조회 없이 종료되었거나 종료 시점까지 조회가 복구되지 않았습니다")
+    if state == "recovered" and os.getenv("GITHUB_ACTIONS") == "true":
+        print(f"::warning::텔레그램 요청 조회 {failures}회 실패 후 복구", flush=True)
     return answered
 
 

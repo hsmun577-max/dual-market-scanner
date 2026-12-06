@@ -1,9 +1,6 @@
 name: Verify and send live buy signals
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/verified-live-signal.yml'
 permissions:
   contents: read
   actions: read
@@ -77,14 +74,15 @@ jobs:
           evidence.extend(k.confirmed_contract_events(companies,"US-late",datetime.now(zone)))
           ready=datetime.now(zone)+timedelta(minutes=2)
           opens=ready.replace(minute=ready.minute//5*5,second=0,microsecond=0)+timedelta(minutes=5)
-          decision=opens+timedelta(minutes=15)
+          decision=opens+timedelta(minutes=k.DECISION_MINUTES)
           evidence.extend(k.scheduled_event_evidence("US-late",datetime.now(zone),decision))
           Path("live-context.json").write_text(json.dumps(evidence),encoding="utf-8")
           print("LIVE_WINDOW="+json.dumps({"symbols":symbols,"opens":opens.isoformat(),"decision":decision.isoformat()}),flush=True)
           sent=[]
-          def publish(candidates):
-              k.notify("US-late",candidates,decision,os.environ["TELEGRAM_BOT_TOKEN"],os.environ["TELEGRAM_CHAT_ID"],companies,sectors["rows"])
-              record={"decision_at":decision.isoformat(),"confirmed_buys":len([r for r in candidates if r[4] is not None]),"telegram_sent":True}
+          def publish(candidates, diagnostics):
+              record=k.notify("US-late",candidates,diagnostics["decision_at"],
+                              os.environ["TELEGRAM_BOT_TOKEN"],os.environ["TELEGRAM_CHAT_ID"],
+                              companies,sectors["rows"],counts=diagnostics["counts"])
               sent.append(record)
               Path("live-delivery.json").write_text(json.dumps(record),encoding="utf-8")
               print("LIVE_DELIVERY="+json.dumps(record),flush=True)
@@ -95,9 +93,9 @@ jobs:
               risks.extend(k.confirmed_contract_events(updated,"US-late",at))
               return updated,risks
           approval=k.request_approval(key,secret)
-          asyncio.run(k.collect(approval,"US",symbols,opens,publish,Path("US-late.jsonl"),evidence,companies=companies,sector_snapshot=sectors,refresh_context=refresh,followup_minutes=0))
+          asyncio.run(k.collect(approval,"US",symbols,opens,publish,Path("US-late.jsonl"),evidence,companies=companies,sector_snapshot=sectors,refresh_context=refresh,followup_minutes=0,decision_diagnostics=True))
           Path("live-companies.json").write_text(json.dumps(companies,ensure_ascii=False),encoding="utf-8")
-          if not sent: raise RuntimeError("No delivery confirmation")
+          if not sent or not sent[0].get("sent"): raise RuntimeError("Telegram 발송 확인 없음")
           
           PY
       - uses: actions/upload-artifact@v4

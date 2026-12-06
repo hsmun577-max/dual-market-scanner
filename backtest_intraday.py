@@ -28,7 +28,7 @@ from pathlib import Path
 
 from exit_policy import ExitTracker, exit_policy_for
 from kis_intraday import (BAR_SECONDS, DECISION_MINUTES, breakout_v2, candidate_metrics,
-                          evaluate_first_pullback, intraday_asset_class, protective_stop, price_projection,
+                          evaluate_first_pullback, evaluate_resistance_hold, intraday_asset_class, protective_stop, price_projection,
                           volume_reference)
 from signal_context import context_status
 
@@ -41,6 +41,7 @@ STRATEGIES = (
     ("breakout_with_context", dict(strict=True, use_support_stop=True, exit_mode="fixed"), True),
     ("breakout_with_context_policy", dict(strict=True, use_support_stop=True, exit_mode="policy"), True),
     ("vwap_first_pullback_policy", dict(exit_mode="policy", confirm_pullback=True), False),
+    ("resistance_hold_policy", dict(exit_mode="policy", confirm_resistance_hold=True), False),
 )
 
 
@@ -101,7 +102,7 @@ def _policy_exit(row, entry, entry_at, quotes, horizon, fee_bps, policy):
 
 
 def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fixed",
-           policy=None, confirm_pullback=False):
+           policy=None, confirm_pullback=False, confirm_resistance_hold=False):
     if exit_mode not in ("fixed", "policy"):
         raise ValueError("exit_mode must be 'fixed' or 'policy'")
     if policy is None:
@@ -114,8 +115,9 @@ def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fix
     bars = row["bars"]
     quotes = row["quotes"]
     times = [datetime.fromisoformat(quote["at"]) for quote in quotes]
-    window = DECISION_MINUTES if confirm_pullback else 15
-    expected = [signal_at - timedelta(minutes=minutes) for minutes in range(window, 0, -5)]
+    window = DECISION_MINUTES if confirm_pullback or confirm_resistance_hold else 15
+    bar_window_end = datetime.fromisoformat(row.get("bar_window_end") or row["signal_at"])
+    expected = [bar_window_end - timedelta(minutes=minutes) for minutes in range(window, 0, -5)]
     if [datetime.fromisoformat(bar["start"]) for bar in bars] != expected:
         raise ValueError("Expected consecutive five-minute bars before signal")
     if times != sorted(times):
@@ -136,7 +138,7 @@ def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fix
         if not (math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask):
             raise ValueError("Invalid quote")
 
-    before = [(at, quote) for at, quote in zip(times, quotes, strict=False) if at < signal_at]
+    before = [(at, quote) for at, quote in zip(times, quotes, strict=False) if at <= signal_at]
     if not before:
         return {"status": "missing_signal_quote"}
     at, quote = before[-1]
@@ -147,11 +149,12 @@ def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fix
     volume_baseline = row.get("volume_baseline")
     basis = volume_reference(dict(enumerate(bars)), volume_baseline)[1]
     indexed_bars = dict(enumerate(bars))
-    if confirm_pullback:
+    if confirm_pullback or confirm_resistance_hold:
         overseas = row['market'].startswith('US')
         asset_class = row.get('asset_class') or intraday_asset_class(row.get('symbol', ''), overseas)
-        status, _, limit = evaluate_first_pullback(indexed_bars, signal_quote, signal_at, volume_baseline,
-                                                   overseas=overseas, fund=asset_class == 'fund')
+        evaluator = evaluate_resistance_hold if confirm_resistance_hold else evaluate_first_pullback
+        status, _, limit = evaluator(indexed_bars, signal_quote, signal_at, volume_baseline,
+                                     overseas=overseas, fund=asset_class == 'fund')
         if limit is None:
             return {"status": status, "volume_basis": basis}
         decision = row.get("entry_decision")
@@ -240,7 +243,9 @@ def main():
             row = json.loads(line)
             market = groups.setdefault(row["market"], {})
             for strategy, options, with_context in strategies:
-                if bool(options.get("confirm_pullback")) != (row.get("entry_rule") == "vwap_first_pullback"):
+                recorded = row.get("entry_rule")
+                if (bool(options.get("confirm_pullback")) != (recorded == "vwap_first_pullback")
+                        or bool(options.get("confirm_resistance_hold")) != (recorded == "resistance_hold")):
                     continue
                 group = market.setdefault(strategy, {"counts": {}, "returns": [],
                                                      "unrealized": [], "exit_reasons": {},
