@@ -1,0 +1,23 @@
+[Unit]
+Description=Dual market scanner Telegram analysis replies
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=scanner
+WorkingDirectory=/opt/dual-market-scanner
+EnvironmentFile=/etc/dual-market-scanner.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/dual-market-scanner/.venv/bin/python telegram_symbol_bot.py --serve --window 86400
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/dual-market-scanner
+
+[Install]
+WantedBy=multi-user.target

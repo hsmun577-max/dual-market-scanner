@@ -24,7 +24,7 @@ def row(market="KR", symbol="005930.KS", data_date="2026-11-19", score=70):
                 indicators=dict(price=10000.0, volume=2000000.0, volume_ratio=2.0,
                                 average_turnover_20d=20000000000.0, ma20=9900.0, ma60=9800.0,
                                 return_5d=0.03, return_20d=0.1, relative_strength=0.05,
-                                obv_rising=True, breakout=True, data_date=data_date),
+                                obv_rising=True, breakout=True, market_above_ma20=True, data_date=data_date),
                 company_analysis=dict(event_analysis=dict(economic_graph={})),
                 company_forecast=forecast(score))
 
@@ -99,8 +99,10 @@ class ExitWatchTests(unittest.TestCase):
 
     def test_a_surge_on_volume_holds_past_six_percent_and_exits_on_the_collapse(self):
         after = self.bars([10700, 11000, 10700], volumes=[400, 400, 60])
+        quotes = [dict(at=(AT + timedelta(minutes=minutes)).isoformat(), bid=price, ask=price+10)
+                  for minutes, price in [(5, 10700), (10, 11000), (15, 10700)]]
         decisions = scanner.exit_watch([self.candidate()], {"005930": self.bars([10000, 10000])},
-                                       {"005930": after}, AT)
+                                       {"005930": after}, AT, observed_quotes={'005930': quotes})
         decision = decisions[0]["decision"]
         self.assertEqual(decision["action"], "exit")
         self.assertEqual(decision["reason"], "surge_trailing_exit")

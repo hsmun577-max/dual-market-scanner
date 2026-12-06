@@ -187,7 +187,8 @@ class OneCompositeThreshold(unittest.TestCase):
                          available_at=(DECISION - timedelta(minutes=5)).isoformat())]
         with patch.object(k, "build_company_forecast", return_value=self.forecast(score)):
             return k.evaluate_candidate(bars, quote, DECISION, "KRX", "005930", evidence, False,
-                                        company={}, sectors=[], volume_baseline=140.0)[0]
+                                        company={'price_indicators': {'market_above_ma20': True}},
+                                        sectors=[], volume_baseline=140.0)[0]
 
     def test_a_candidate_below_the_stock_floor_is_refused_intraday(self):
         self.assertEqual(self.evaluate(MIN_COMPOSITE_SCORE - 5), "composite_outlook_not_positive")

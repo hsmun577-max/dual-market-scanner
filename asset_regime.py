@@ -220,8 +220,16 @@ def _yield(entry):
 
 def _risk_mix(risky, safe):
     """HYG/IEF 비율이 자기 20일선 위에서 오르면 위험선호, 반대면 안전자산 선호."""
-    risky_values, _ = _series(risky)
-    safe_values, _ = _series(safe)
+    risky_values, risky_days = _series(risky)
+    safe_values, safe_days = _series(safe)
+    data_date = None
+    if risky_days and all(risky_days) and safe_days and all(safe_days):
+        risky_by_day = dict(zip(risky_days, risky_values))
+        safe_by_day = dict(zip(safe_days, safe_values))
+        common = sorted(set(risky_by_day) & set(safe_by_day))
+        risky_values = [risky_by_day[day] for day in common]
+        safe_values = [safe_by_day[day] for day in common]
+        data_date = common[-1] if common else None
     length = min(len(risky_values), len(safe_values))
     if length <= MA_FAST:
         return dict(trend='unavailable', reason='insufficient_history')
@@ -238,7 +246,7 @@ def _risk_mix(risky, safe):
     else:
         trend = 'flat'
     return dict(trend=trend, change_20d_pct=change, above_ma20=last > average,
-                ratio=round(last, 4))
+                ratio=round(last, 4), data_date=data_date)
 
 
 def vix_state(level):

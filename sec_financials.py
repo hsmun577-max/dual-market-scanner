@@ -68,40 +68,37 @@ def _duration_days(row):
     return (end - start).days
 
 
-def quarterly_rows(rows, today):
-    """Facts covering about one quarter and already filed, latest period first."""
-    picked = []
+def _available_facts(rows, today):
+    """Latest revision per period available by the as-of date (end-of-day basis).
+
+    A missing/invalid filed date cannot establish historical availability. Distinct
+    filings of one quarter never count as multiple quarters in trailing EPS.
+    """
+    picked = {}
     for row in rows:
-        days = _duration_days(row)
-        value = _number(row.get("val"))
-        if days is None or not QUARTER_MIN_DAYS <= days <= QUARTER_MAX_DAYS or value is None:
-            continue
+        value = _number(row.get('val'))
         try:
-            end = date.fromisoformat(row["end"])
-        except (KeyError, ValueError):
+            end = date.fromisoformat(row['end'])
+            filed = date.fromisoformat(row['filed'])
+        except (KeyError, TypeError, ValueError):
             continue
-        if end > today:
+        if value is None or end > today or filed > today or filed < end:
             continue
-        picked.append((end, value, row))
-    picked.sort(key=lambda item: item[0])
-    return picked
+        rank = (filed, str(row.get('accn') or ''), str(row.get('start') or ''))
+        if end not in picked or rank > picked[end][0]:
+            picked[end] = (rank, value, row)
+    return [(end, item[1], item[2]) for end, item in sorted(picked.items())]
+
+
+def quarterly_rows(rows, today):
+    """Distinct, already-filed quarter facts, in ascending period order."""
+    return _available_facts([row for row in rows
+                             if _duration_days(row) is not None
+                             and QUARTER_MIN_DAYS <= _duration_days(row) <= QUARTER_MAX_DAYS], today)
 
 
 def instant_rows(rows, today):
-    picked = []
-    for row in rows:
-        if row.get("start"):
-            continue
-        value = _number(row.get("val"))
-        try:
-            end = date.fromisoformat(row["end"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if value is None or end > today:
-            continue
-        picked.append((end, value, row))
-    picked.sort(key=lambda item: item[0])
-    return picked
+    return _available_facts([row for row in rows if not row.get('start')], today)
 
 
 def _prior_year(rows, end):
@@ -140,7 +137,9 @@ def financials(document, today=None, price=None):
         return {}
     revenue_end, revenue, _ = revenue_rows[-1]
     matching = [item for item in income_rows if item[0] == revenue_end]
-    income_end, income, _ = matching[-1] if matching else income_rows[-1]
+    if not matching:
+        return {}  # Never divide this quarter's income by a different quarter's sales.
+    income_end, income, _ = matching[-1]
     if revenue <= 0 or income is None:
         return {}
     period_end = revenue_end
@@ -151,6 +150,8 @@ def financials(document, today=None, price=None):
         "operating_margin_pct": 100 * income / revenue,
         "financial_source": "SEC XBRL companyfacts",
         "financial_period_end": period_end.isoformat(),
+        "financial_as_of_date": today.isoformat(),
+        "financial_availability_basis": "filed_date_end_of_day",
         "financial_tags": {"revenue": revenue_tag, "operating_income": income_tag},
     }
     prior_revenue = _prior_year(revenue_rows, revenue_end)
@@ -191,7 +192,10 @@ def financials(document, today=None, price=None):
     eps_tag, eps_raw = _unit_facts(document, EPS_TAGS, unit="USD/shares")
     eps_rows = quarterly_rows(eps_raw, today)
     trailing = [item for item in eps_rows if item[0] <= period_end][-4:]
-    if len(trailing) == 4:
+    consecutive = (len(trailing) == 4 and trailing[-1][0] == period_end
+                   and all(QUARTER_MIN_DAYS <= (right[0] - left[0]).days <= QUARTER_MAX_DAYS
+                           for left, right in zip(trailing, trailing[1:])))
+    if consecutive:
         trailing_eps = sum(item[1] for item in trailing)
         if trailing_eps > 0:
             result["trailing_eps"] = trailing_eps

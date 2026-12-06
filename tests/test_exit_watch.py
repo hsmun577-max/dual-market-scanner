@@ -99,28 +99,29 @@ class EvaluationTests(unittest.TestCase):
         closes = [10000.0] * 20 + [10100.0, 10200.0, 10300.0, 10400.0, 10500.0]
         highs = [value * 1.001 for value in closes]
         result = exit_watch.evaluate_position(
-            position(), frame(closes, highs=highs, end='2026-12-02'), NOW)
+            position(), frame(closes, highs=highs, end='2026-12-02'), datetime(2026, 12, 3, tzinfo=exit_watch.KST))
         self.assertEqual(result['status'], 'exited')
         self.assertEqual(result['exit_reason'], 'hold_period_end')
         self.assertEqual(result['sessions_held'], 5)
         self.assertEqual(result['exit_price'], 10500.0)
 
-    def test_a_surge_on_expanded_volume_holds_instead_of_selling_at_six(self):
+    def test_daily_volume_cannot_retroactively_cancel_the_resting_target(self):
         closes = [10000.0] * 20 + [10700.0]
         volumes = [1000.0] * 20 + [2000.0]
         result = exit_watch.evaluate_position(position(), frame(closes, volumes), NOW)
-        self.assertEqual(result['status'], 'open')
-        self.assertEqual(result['mode'], 'trailing')
+        self.assertEqual(result['status'], 'exited')
+        self.assertEqual(result['exit_reason'], 'take_profit')
+        self.assertFalse(result['intrabar_sequence_verified'])
         self.assertEqual(result['sessions_held'], 1)
         self.assertAlmostEqual(result['current_return_pct'], 7.0)
 
-    def test_a_trailing_hold_closes_when_the_floor_is_breached(self):
+    def test_daily_target_exit_is_not_replaced_by_a_later_trailing_story(self):
         closes = [10000.0] * 20 + [10700.0, 10300.0]
         volumes = [1000.0] * 20 + [2000.0, 1500.0]
         result = exit_watch.evaluate_position(
             position(), frame(closes, volumes, end='2026-11-27'), NOW)
         self.assertEqual(result['status'], 'exited')
-        self.assertEqual(result['exit_reason'], 'trailing_floor_breached')
+        self.assertEqual(result['exit_reason'], 'take_profit')
 
     def test_an_exit_on_todays_unfinished_bar_is_marked_provisional(self):
         # 장중에 돌린 감시는 오늘 봉이 아직 끝나지 않았다. '청산'을 확정처럼 쓰지 않는다.

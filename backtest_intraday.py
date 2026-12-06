@@ -14,8 +14,8 @@ Two exit modes are measured side by side:
 * ``policy`` — the actual sell rule (``exit_policy.ExitPolicy``): the instrument's stop
   (−2% on a fund, −3% on a single stock), +6% default take profit that is held through a
   short-term surge, then closed at the price seen when volume collapses and price rolls
-  over from the peak. A sample row carries no instrument class, so the comparison runs on
-  the fund policy unless a caller passes ``policy=exit_policy_for(row)``.
+  over from the peak. Instrument class is read from the recorded asset_class/asset_type;
+  an unclassified instrument follows the same stock fallback as live execution.
   A position still open at the quote horizon is reported as
   ``held_past_horizon`` with its mark-to-market, not forced closed.
 """
@@ -26,7 +26,7 @@ import math
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from exit_policy import DEFAULT_EXIT_POLICY, ExitTracker
+from exit_policy import ExitTracker, exit_policy_for
 from kis_intraday import (BAR_SECONDS, DECISION_MINUTES, breakout_v2, candidate_metrics,
                           evaluate_first_pullback, intraday_asset_class, protective_stop, price_projection,
                           volume_reference)
@@ -101,9 +101,15 @@ def _policy_exit(row, entry, entry_at, quotes, horizon, fee_bps, policy):
 
 
 def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fixed",
-           policy=DEFAULT_EXIT_POLICY, confirm_pullback=False):
+           policy=None, confirm_pullback=False):
     if exit_mode not in ("fixed", "policy"):
         raise ValueError("exit_mode must be 'fixed' or 'policy'")
+    if policy is None:
+        instrument = dict(row)
+        # Intraday recordings carry asset_class rather than the scan's asset_type.
+        if row.get('asset_class') == 'fund':
+            instrument['asset_type'] = 'etf'
+        policy = exit_policy_for(instrument)
     signal_at = datetime.fromisoformat(row["signal_at"])
     bars = row["bars"]
     quotes = row["quotes"]
@@ -116,6 +122,11 @@ def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fix
         raise ValueError("Quotes must be sorted by timestamp")
     if not row["daily_eligible"]:
         return {"status": "ineligible"}
+    if exit_mode == 'policy' and row.get('strategy_context'):
+        context = row['strategy_context']
+        permitted = context.get('allowed_strategies') or []
+        if not any(name in permitted for name in ('trend', 'earnings_catalyst')):
+            return {'status': 'strategy_market_mismatch'}
 
     for bar in bars:
         if not all(math.isfinite(bar[key]) and bar[key] > 0 for key in ("high", "close", "volume")):
@@ -264,6 +275,11 @@ def main():
             group["winning_trades"] = sum(value > 0 for value in returns)
             group["win_rate_pct"] = 100 * group["winning_trades"] / len(returns) if returns else None
             group["mean_net_return_pct"] = 100 * sum(returns) / len(returns) if returns else None
+            wins = [value for value in returns if value > 0]
+            losses = [value for value in returns if value < 0]
+            group["realized_payoff_ratio"] = ((sum(wins) / len(wins)) / abs(sum(losses) / len(losses))
+                                                if wins and losses else None)
+            group["performance_scope"] = "closed_trades_only; open positions reported separately"
             group["unrealized_trades"] = len(unrealized)
             group["mean_unrealized_return_pct"] = (
                 100 * sum(unrealized) / len(unrealized) if unrealized else None)

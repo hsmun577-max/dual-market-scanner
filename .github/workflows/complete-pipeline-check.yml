@@ -1,6 +1,12 @@
 name: Complete pipeline verification
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '**/*.py'
+      - 'tests/**'
+      - 'requirements.txt'
+      - '.github/workflows/**'
   push:
     branches: [main]
     paths:
@@ -29,7 +35,7 @@ jobs:
       - name: Run every offline regression test
         run: python -m pytest -q
       - name: Verify live provider coverage without sending
-        if: github.event_name != 'push'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

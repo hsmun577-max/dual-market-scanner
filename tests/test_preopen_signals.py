@@ -59,7 +59,7 @@ class PreopenTests(unittest.TestCase):
             signal=dict(confirmed=False,score=0),
             indicators=dict(price=10000,volume=2000000,volume_ratio=2,average_turnover_20d=20000000000,
                 ma20=9900,ma60=9800,return_5d=.03,return_20d=.1,relative_strength=.05,
-                obv_rising=True,breakout=True,data_date='2026-11-18'),
+                obv_rising=True,breakout=True,market_above_ma20=True,data_date='2026-11-18'),
             company_analysis=dict(event_analysis=dict(economic_graph={})),
             company_forecast=dict(assessment_status='complete',generated_at=AT.isoformat(),
                 composite_score=70,base_price=10600,bull_price=11000,missing_dimensions=[]))
@@ -209,9 +209,9 @@ class MarketHeadwindGateTests(unittest.TestCase):
             if chart=='weak_relative_trend':ind['return_20d']=-.05
             if chart=='insufficient_demand_expansion':ind['volume_ratio']=1.5
             result=evaluate_preopen(self.report([self.event_support(row)]),'2026-11-18',AT)
-            permitted = chart == 'insufficient_demand_expansion'
+            permitted = False  # Soft event support cannot override weak demand in a falling market.
             self.assertEqual(result['recommendations'], ['352820.KS'] if permitted else [], chart)
-            self.assertEqual(row['preopen_decision'], 'conditional_buy' if permitted else chart, chart)
+            self.assertEqual(row['preopen_decision'], 'strategy_market_mismatch' if chart == 'insufficient_demand_expansion' else chart, chart)
     def test_an_event_eligible_catalyst_can_plan_in_a_headwind(self):
         row=self.row();row['indicators']['market_above_ma20']=False
         row['company_analysis']['price_tick']=100

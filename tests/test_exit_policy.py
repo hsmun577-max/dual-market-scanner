@@ -46,7 +46,7 @@ class ExitPolicyNumbers(unittest.TestCase):
         self.assertEqual(plan["exit_policy"], DEFAULT_EXIT_POLICY.snapshot())
 
     def test_alert_texts_announce_the_surge_hold(self):
-        row = dict(symbol="123456.KS", name="가상 검증종목",
+        row = dict(symbol="123456.KS", name="가상 검증종목", indicators=dict(market_above_ma20=True),
                    preopen_signal=dict(status="conditional_buy", expires_session="2026-11-20",
                                        entry_limit=10000, reference_price=10000,
                                        reference_date="2026-11-19"),

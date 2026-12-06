@@ -50,6 +50,7 @@ def main():
     decided=datetime.now(timezone.utc)
     reference_session = scanner.last_completed_session('KR', decided).isoformat()
     report['preopen_session'] = cal.next_session(reference_session).date().isoformat()
+    report['asset_regime'] = asset_regime.cached_block()
     evaluation=evaluate_preopen(report,reference_session,decided)
     session_open=cal.session_open(args.session).to_pydatetime()<=decided<cal.session_close(args.session).to_pydatetime()
     recommendations=sorted([r for r in report['results'] if r.get('preopen_signal',{}).get('status')=='conditional_buy'],
@@ -117,8 +118,9 @@ def main():
             catalyst_summary=(plan.get('catalyst') or {}).get('summary'),
             take_profit_pct=plan.get('take_profit_pct'),
             # 손절은 %만 공통 기준 줄이 말하므로 계획에도 실어 보낸다(2026-11-30).
-            stop_pct=exit_policy_for(row).stop_pct,
-            bull_target=(row.get('company_forecast') or {}).get('bull_price'),
+            stop_pct=plan.get('stop_pct'),strategy_context=row.get('strategy_context'),
+            bull_target=(None if plan.get('track') == 'rebound' else
+                         (row.get('company_forecast') or {}).get('bull_price')),
             hold_reason=reason_by_symbol.get(row['symbol']),
             live_quote=row.get('live_quote')))
     message=format_requested_report(sector_lines,entries,evaluation,sent_at,
