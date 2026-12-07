@@ -33,6 +33,7 @@
 대표주·상승 비율이 전부 오염된다. 뺀 행은 `excluded`에 사유와 함께 남긴다.
 """
 
+import math
 import re
 import unicodedata
 from datetime import datetime, time, timedelta, timezone
@@ -515,6 +516,12 @@ def theme_rows(market, themes, metrics, benchmark_return_pct=None, session_progr
         # 하락만 하는 과매도·투매는 매수 유입이 아니라 매도 소화다(등락률 -3% 이하 +
         # 하락 종목 과반). 점수를 지우지 않고 뒤로 보낸 뒤 이유를 남긴다.
         dumping = bool(move <= DUMPING_RETURN_PCT and up * 2 < len(present))
+        # Confirm flow breadth without calling a partial day's raw volume full-day
+        # demand. This uses the same linear pace as the existing theme ranking.
+        clock_scale = session_progress if pace is not None else (1 if session_progress is None else None)
+        demand_members = (sum(1 for _, _, m in present if m["return_pct"] > 0
+                              and (m.get("turnover_ratio") or 0) / clock_scale >= 1.2)
+                          if clock_scale else None)
         rows.append({
             "market": market, "name": name,
             "return_pct": round(move, 2),
@@ -523,6 +530,7 @@ def theme_rows(market, themes, metrics, benchmark_return_pct=None, session_progr
             "up": up, "total": len(present), "declared": len(members),
             "excluded": excluded,
             "breadth_pct": round(100 * up / len(present), 1),
+            "rising_demand_members": demand_members,
             "turnover": turnover or None,
             "turnover_ratio": None if ratio is None else round(ratio, 2),
             "turnover_pace_ratio": pace,
@@ -585,6 +593,48 @@ def rank_theme_sectors(rows, limit=DEFAULT_LIMIT, minimum_members=MINIMUM_MEMBER
                                  -(row["market_excess_pct"] if row["market_excess_pct"] is not None else -999),
                                  row["name"]))
     return ranked[:limit]
+
+
+def early_theme_candidates(rows, session, *, intraday=False):
+    """Opportunity watch: broad participation and rising turnover before a large move."""
+    def numeric(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    found = []
+    for row in rows:
+        total, declared, up, demand, move, excess, turnover = (row.get(key) for key in (
+            "total", "declared", "up", "rising_demand_members", "return_pct",
+            "market_excess_pct", "turnover_pace_ratio" if intraday else "turnover_ratio"))
+        if (not session or row.get("data_date") != session or row.get("dumping")
+                or not all(numeric(x) for x in (total, declared, up, demand, move, excess, turnover))
+                or total < 3 or not total <= declared or total < declared * .75
+                or not 2 <= demand <= up <= total
+                or up / total < .60 or turnover < 1.3 or excess < .3
+                or not -.5 <= move < 2):
+            continue
+        found.append(dict(name=row["name"], data_date=session, return_pct=move,
+                          total=total, up=up, rising_demand_members=demand,
+                          market_excess_pct=excess, turnover_multiple=turnover))
+    return sorted(found, key=lambda row: (-row["rising_demand_members"] / row["total"],
+                                          -row["turnover_multiple"], -row["market_excess_pct"],
+                                          row["name"]))
+
+
+def format_early_theme_lines(snapshot, shown=(), limit=2):
+    """Compact observation note; never promote it into the existing ranked block."""
+    watch = snapshot.get("early_theme_watch")
+    if not snapshot.get("benchmark_aligned") or snapshot.get("error") or not isinstance(watch, list):
+        return ["상승 조짐 · 확인 자료 부족"]
+    if not watch:
+        return ["상승 조짐 · 기준 충족 테마 없음"]
+    displayed = {row.get("name") for row in shown}
+    ordered = sorted(watch, key=lambda row: row["name"] in displayed)[:limit]
+    measure = "시간보정 거래대금" if snapshot.get("intraday") else "거래대금"
+    return ["상승 조짐 · 관찰용", *[
+        f"• {r['name']} {r['return_pct']:+.1f}% · {measure} {r['turnover_multiple']:.1f}배"
+        f" · 상승 {r['up']}/{r['total']} · 거래대금 동반 {r['rising_demand_members']}종목"
+        + (" (위 목록에도 표시)" if r["name"] in displayed else "")
+        for r in ordered]]
 
 
 def _clean_headline(text, limit=64):
@@ -821,7 +871,7 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
                     mode=mode or ("intraday" if live else "latest"),
                     members=len(set(symbols)), source="theme_member_daily_aggregate",
                     excluded=[], missing_price_data=[], unaligned=[], error=None, checked_at=now.isoformat(),
-                    dynamic_clusters=[], outside_quotes=0,
+                    dynamic_clusters=[], outside_quotes=0, early_theme_watch=None,
                     # 한 종목이 여러 테마에 속하는 공유 종목 수(중복 허용의 가시화).
                     shared_members=sum(1 for names in theme_membership(market).values()
                                        if len(names) > 1))
@@ -895,10 +945,14 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
     intraday_now = bool(live and reference == today.isoformat() and progress is not None)
     excess_return = (snapshot["benchmark_return_pct"]
                      if snapshot.get("benchmark_aligned") else None)
+    aggregate = theme_rows(market, themes, metrics, excess_return,
+                           session_progress=progress if intraday_now else None)
     ranked = rank_theme_sectors(
-        theme_rows(market, themes, metrics, excess_return,
-                   session_progress=progress if intraday_now else None), limit,
-        weights=INTRADAY_LEADERSHIP_WEIGHTS if intraday_now else LEADERSHIP_WEIGHTS)
+        aggregate, limit, weights=INTRADAY_LEADERSHIP_WEIGHTS if intraday_now else LEADERSHIP_WEIGHTS)
+    # Screen the whole aligned theme universe, not just the reported leaders.
+    if (snapshot["benchmark_aligned"] and ranked
+            and (not intraday_now or any(row.get("turnover_pace_ratio") is not None for row in aggregate))):
+        snapshot["early_theme_watch"] = early_theme_candidates(aggregate, reference, intraday=intraday_now)
     if with_news and ranked:
         budget = [NEWS_LOOKUPS_PER_RUN]
         for row in ranked:

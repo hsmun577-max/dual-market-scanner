@@ -66,7 +66,7 @@ def split_telegram_text(text, limit=3800):
 def market_reference_lines(regime, snapshots, market=None):
     """Restore market context without making it an input to the delivery decision."""
     import asset_regime
-    from theme_sectors import format_theme_block
+    from theme_sectors import format_theme_block, format_early_theme_lines
 
     try:
         asset_lines = [line.split(' · 이슈:', 1)[0] for line in asset_regime.header_lines(regime)]
@@ -83,8 +83,9 @@ def market_reference_lines(regime, snapshots, market=None):
                        "rows": [{k: v for k, v in row.items() if k != "issue"}
                                 for row in (snap.get("rows") or [])[:3]]}
             block = format_theme_block(compact, market or snap.get("market"), limit=3)
+            early = format_early_theme_lines(snap, compact["rows"])
         except (AttributeError, KeyError, TypeError, ValueError):
-            lines.extend(["", "강세테마 · 시세 미확인"])
+            lines.extend(["", "강세테마 · 시세 미확인", "상승 조짐 · 확인 자료 부족"])
             continue
         if block:
             if compact["rows"]:
@@ -92,9 +93,9 @@ def market_reference_lines(regime, snapshots, market=None):
                 block[0] = block[0].replace("세부 테마", "강세테마", 1)
             else:
                 block[0] = "강세테마 · 시세 미확인"
-            lines.extend(["", *block])
+            lines.extend(["", *block, "", *early])
             continue
-        lines.extend(["", "강세테마 · 집계할 테마 없음"])
+        lines.extend(["", "강세테마 · 집계할 테마 없음", *early])
     if not themes:
-        lines.extend(["", "강세테마 · 시세 미확인"])
+        lines.extend(["", "강세테마 · 시세 미확인", "상승 조짐 · 확인 자료 부족"])
     return lines

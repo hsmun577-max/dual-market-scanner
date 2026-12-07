@@ -10,7 +10,8 @@ from urllib.request import Request, urlopen
 
 from telegram_text import split_telegram_text
 
-HELP = "종목명이나 티커 하나를 보내주세요. 예) 삼성전자, 005930, NVDA"
+HELP = "종목명이나 티커 하나를 보내주세요. 예) 삼성전자, 005930, NVDA\n보유 종목은 1:1 채팅에서 ‘보유’를 보내세요."
+HOLDINGS_REQUEST = object()
 ANALYSIS_TIMEOUT = 240
 # 서버가 기다려 주는 long polling 한 번의 길이와, --serve가 기본으로 버티는 시간.
 LONG_POLL_SECONDS = 25
@@ -62,6 +63,8 @@ class Telegram:
             return None
         text = text.strip()
         command, _, argument = text.partition(" ")
+        if text == "보유" or command.split("@")[0].lower() == "/holdings":
+            return HOLDINGS_REQUEST if chat.get("type") == "private" else None
         if command.split("@")[0].lower() == "/analyze":
             return argument.strip()
         if chat.get("type") == "private":
@@ -91,6 +94,12 @@ def has_requests(bot):
 
 
 def run_analysis(analyse, query):
+    if query is HOLDINGS_REQUEST:
+        try:
+            return holdings_with_deadline()
+        except (subprocess.SubprocessError, OSError, ValueError):
+            print("Holdings status unavailable", flush=True)
+            return "보유 목록 또는 시세를 확인하지 못했어요. 잠시 후 ‘보유’를 다시 보내주세요."
     if not query or query in {"/start", "/help"} or len(query) > 80:
         return HELP
     try:
@@ -162,10 +171,20 @@ def analyse_with_deadline(query):
     # Isolate network calls so a stalled data provider cannot keep the Telegram queue busy.
     # The worker reads the request over stdin and emits only the finished report.
     env = {key: value for key, value in os.environ.items()
-           if key not in {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}}
+           if key not in {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "GH_TOKEN"}}
     result = subprocess.run([sys.executable, "-m", "telegram_symbol_analysis"],
                             input=query, encoding="utf-8", env=env,
                             stdout=subprocess.PIPE, timeout=ANALYSIS_TIMEOUT, check=True)
+    return json.loads(result.stdout)
+
+
+def holdings_with_deadline():
+    # Never give the read-only worker Telegram credentials.
+    env = {k: v for k, v in os.environ.items()
+           if k not in {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}}
+    result = subprocess.run([sys.executable, "-m", "telegram_holdings"], env=env,
+                            encoding="utf-8", stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=110, check=True)
     return json.loads(result.stdout)
 
 
