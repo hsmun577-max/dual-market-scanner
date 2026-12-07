@@ -20,7 +20,7 @@ from candidate_selection import (INDEX_LABELS, INVERSE_BENCHMARKS, MARKET_INDEX_
                                  rank_market_candidates)
 from sector_flow import fetch_intraday_sectors, format_sector_header
 from theme_sectors import outside_basket_quotes, theme_lines, theme_sector_snapshot
-from telegram_text import rest_note, split_telegram_text
+from telegram_text import market_reference_lines, rest_note, split_telegram_text
 from research_asset import is_fund
 from company_forecast import build_company_forecast
 from delivery_policy import delivery_status
@@ -1815,6 +1815,7 @@ def brief_preopen_message(report, market=None):
     exit_lines = list(report.get("exit_watch_lines") or [])
     if exit_lines:
         lines.extend(["", *exit_lines])
+    lines.extend(["", *market_reference_lines(report.get("asset_regime"), report.get("theme_sectors"), market)])
     return "\n".join(today_buy.mark_lines(lines, entries))
 
 

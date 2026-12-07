@@ -8,6 +8,7 @@ import os
 import re
 from html import unescape
 from time import sleep
+from threading import Thread
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -29,8 +30,8 @@ from delivery_policy import delivery_status
 from event_impact_analysis import article_text, world_events, analyze_events, company_news_events
 from candidate_selection import (INVERSE_BENCHMARKS, instrument_rejection_reason, is_inverse,
                                  market_headwind_reason, meets_price_floor, rank_market_candidates)
-from theme_sectors import sector_section, theme_membership
-from telegram_text import rest_note, split_telegram_text
+from theme_sectors import sector_section, theme_membership, theme_sector_snapshot
+from telegram_text import market_reference_lines, rest_note, split_telegram_text
 from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
@@ -2579,8 +2580,13 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
     result["actionable_buys"] = 0 if expired else result["confirmed_buys"]
     if expired:
         result["reason"] = "entry_quote_expired"
-    message = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
-    for part in split_telegram_text(message):
+    reference = market_reference_lines(regime, [themes] if themes else [], "US" if market.startswith("US") else "KR")
+
+    def rendered(expired=False):
+        decision = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
+        return decision + "\n\n" + "\n".join(reference)
+
+    for part in split_telegram_text(rendered(expired)):
         allowed, reason = (delivery_status(market, datetime.now(KST)) if mode == "preopen"
                            else intraday_delivery_status(market, datetime.now(KST), closes))
         if not allowed:
@@ -2589,7 +2595,7 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
             return result
         if result["actionable_buys"] and datetime.now(KST) - closes > timedelta(seconds=30):
             result.update(actionable_buys=0, reason="entry_quote_expired")
-            part = brief_intraday_message(market, candidates, closes, companies, counts, expired=True)
+            part = rendered(expired=True)
         try:
             response = requests.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
@@ -2659,6 +2665,29 @@ def filter_us_updates(candidates, today, path):
         or (row[4] is not None and (len(earlier[row[0]]) < 5 or earlier[row[0]][4] is None))
         or (row[3] > earlier[row[0]][3] and row[1] >= earlier[row[0]][1])
     ]
+
+
+def start_intraday_theme_request(market, opens, destination):
+    """Precompute the optional market block off the live signal's critical path."""
+    regular = market in {"KRX", "US-open"}
+
+    def sample():
+        if regular:
+            # Use an elapsed regular session, not yesterday's data relabeled as live.
+            delay = (opens + timedelta(minutes=5) - datetime.now(opens.tzinfo)).total_seconds()
+            if delay > 0:
+                sleep(delay)
+        try:
+            snapshot = theme_sector_snapshot(market, datetime.now(opens.tzinfo),
+                                             mode="intraday" if regular else "previous",
+                                             with_news=False, extra_quotes=turnover_quotes(market))
+            destination["themes"] = snapshot
+        except Exception as exc:
+            print(f"{market} 테마 참고자료 조회 실패 ({type(exc).__name__})", flush=True)
+
+    worker = Thread(target=sample, name="market-theme-reference", daemon=True)
+    worker.start()
+    return worker
 
 
 def main():
@@ -2740,6 +2769,7 @@ def main():
             evidence.extend(research_evidence(market, symbols, datetime.now(local_zone)))
             companies, company_risks = company_context(market, symbols, datetime.now(local_zone))
             routing_macro = asset_regime.cached_block(datetime.now(local_zone))
+            sector_snapshot["regime"] = routing_macro
             for company in companies.values():
                 company['strategy_market_context'] = routing_macro
             evidence.extend(company_risks)
@@ -2765,7 +2795,8 @@ def main():
             # context remain in decision artifacts; this message is deliberately kept short.
             if diagnostics and (candidates or not args.intraday_leaders):
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
-                                  counts=diagnostics.get("counts"))
+                                  counts=diagnostics.get("counts"), themes=sector_snapshot.get("themes"),
+                                  regime=sector_snapshot.get("regime"))
             else:
                 delivery = {"market": market, "decision_at": decision_at.isoformat(), "sent": False,
                             "reason": "no_watch_symbols" if not symbols else "no_new_candidate"}
@@ -2785,6 +2816,7 @@ def main():
                 sector_snapshot["rows"] = sector_flow_snapshot("US" if overseas else "KR", checked_at)
                 refreshed, events = company_context(market, symbols, checked_at)
                 routing_macro = asset_regime.cached_block(checked_at)
+                sector_snapshot["regime"] = routing_macro
                 for company in refreshed.values():
                     company['strategy_market_context'] = routing_macro
                 events.extend(confirmed_contract_events(refreshed, market, checked_at))
@@ -2811,6 +2843,7 @@ def main():
                 else:
                     print("EXIT_WATCH=" + json.dumps(delivery, ensure_ascii=False), flush=True)
 
+            start_intraday_theme_request(market, opens, sector_snapshot)
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=volume_baselines(history, symbols, overseas, opens), on_exit=publish_exit, decision_diagnostics=True))
         else:
             print(f"{market} 감시 후보 없음")
