@@ -48,25 +48,30 @@ def parse_issuer_news(document,name,now):
             url=f'https://n.news.naver.com/article/{office}/{article}'))
     return sorted({row['url']:row for row in rows}.values(),key=lambda row:row['available_at'],reverse=True)
 
-def issuer_news_result(symbol,name,now):
+def issuer_news_result(symbol,name,now,*,accept=None):
     attempts=[];checked=False
-    for url,params in [
-        ('https://m.stock.naver.com/front-api/news/list/integration',dict(itemCode=symbol,page=1,pageSize=30)),
-        (f'https://m.stock.naver.com/api/news/stock/{symbol}',dict(page=1,pageSize=30))]:
-        try:
-            response=requests.get(url,params=params,headers=HEADERS,timeout=6,allow_redirects=False)
-            if response.status_code!=200:
-                attempts.append(dict(status='unavailable',http_status=response.status_code));continue
-            document=response.json()
-            known=(isinstance(document,list) or (isinstance(document,dict)
-                and document.get('isSuccess') is True and isinstance(document.get('result'),dict)
-                and isinstance(document['result'].get('stockNewsList'),list)))
-            if not known:
-                attempts.append(dict(status='unknown_schema'));continue
-            checked=True;rows=parse_issuer_news(document,name,now)
-            attempts.append(dict(status='checked',count=len(rows)))
-            if rows:return dict(status='checked',articles=rows,attempts=attempts)
-        except (requests.RequestException,ValueError,TypeError):attempts.append(dict(status='unavailable'))
+    routes = [('https://m.stock.naver.com/front-api/news/list/integration', {'itemCode':symbol}),
+              (f'https://m.stock.naver.com/api/news/stock/{symbol}', {})]
+    # Keep the normal company-news path unchanged. An observation looking for a dated
+    # issuer event can try one more page instead of stopping at unrelated recent news.
+    for page in ([1, 2] if accept is not None else [1]):
+        for url,params in routes:
+            params=dict(params,page=page,pageSize=30)
+            try:
+                response=requests.get(url,params=params,headers=HEADERS,timeout=4 if accept is not None else 6,allow_redirects=False)
+                if response.status_code!=200:
+                    attempts.append(dict(status='unavailable',http_status=response.status_code));continue
+                document=response.json()
+                known=(isinstance(document,list) or (isinstance(document,dict)
+                    and document.get('isSuccess') is True and isinstance(document.get('result'),dict)
+                    and isinstance(document['result'].get('stockNewsList'),list)))
+                if not known:
+                    attempts.append(dict(status='unknown_schema'));continue
+                checked=True;rows=parse_issuer_news(document,name,now)
+                attempts.append(dict(status='checked',count=len(rows)))
+                if rows and (accept is None or accept(rows)):
+                    return dict(status='checked',articles=rows,attempts=attempts)
+            except (requests.RequestException,ValueError,TypeError):attempts.append(dict(status='unavailable'))
     return dict(status='checked' if checked else 'unavailable',articles=[],attempts=attempts)
 
 
