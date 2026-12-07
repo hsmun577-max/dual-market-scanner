@@ -35,6 +35,7 @@ from telegram_text import market_reference_lines, rest_note, split_telegram_text
 from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
+import theme_watch
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -1626,7 +1627,7 @@ def turnover_quotes(market):
     return list(INTRADAY_RANK_QUOTES.get(market, []))
 
 
-def korean_intraday_leaders(market, app_key, app_secret):
+def korean_intraday_leaders(market, app_key, app_secret, watch=None):
     base = "https://openapi.koreainvestment.com:9443"
     auth = requests.post(base + "/oauth2/tokenP", timeout=8, json={
         "grant_type": "client_credentials", "appkey": app_key, "appsecret": app_secret,
@@ -1650,6 +1651,8 @@ def korean_intraday_leaders(market, app_key, app_secret):
         raise RuntimeError("KIS 장중 거래대금 순위 응답 오류")
     ranked = select_intraday_leaders(body["output"], limit=30)
     INTRADAY_RANK_QUOTES[market] = turnover_quote_rows(body["output"], market)
+    if watch is not None:
+        watch.update(theme_watch.rank_watch(body["output"], fund_name=FUND_NAME))
     dart_key = os.getenv("DART_API_KEY", "").strip()
     catalysts = []
     if dart_key:
@@ -1673,7 +1676,7 @@ def select_intraday_leaders(rows, limit=None):
         except (ValueError, TypeError):
             continue
         name = str(row.get("hts_kor_isnm") or symbol)
-        if (re.fullmatch(r"[0-9A-Z]{6}", symbol) and turnover >= 1_000_000_000 and 0 < gain <= 8
+        if (re.fullmatch(r"[0-9A-Z]{6}", symbol) and turnover >= 1_000_000_000 and 0 < gain <= theme_watch.LEADER_GAIN_CAP
                 and instrument_rejection_reason(symbol, name) is None):
             leaders.setdefault(symbol, name)
         if len(leaders) >= limit:
@@ -1681,11 +1684,14 @@ def select_intraday_leaders(rows, limit=None):
     return leaders
 
 
-def daily_candidates(previous_session, overseas=False):
+def daily_candidates(previous_session, overseas=False, watch=None):
     report = Path("opening-scan/latest.json")
     if not overseas and report.is_file():
         try:
-            results = json.loads(report.read_text(encoding="utf-8"))["results"]
+            source = json.loads(report.read_text(encoding="utf-8"))
+            results = source["results"]
+            if watch is not None:
+                watch.update(theme_watch.opening_watch(source, previous_session.isoformat()))
             # 리스크 공시(최근 5세션 유증·CB·횡령·소송·최대주주변경 등)로 매수 후보에서
             # 배제된 종목은 장중 감시에도 올리지 않는다(2026-11-27 비차트 근거 안전장치).
             # 스캔이 남긴 `nonchart_risk`를 그대로 읽는다.
@@ -1892,7 +1898,7 @@ def intraday_asset_class(symbol, overseas, company=None):
 
 
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
-                       require_pullback=False, allow_resistance_hold=False):
+                       require_pullback=False, allow_resistance_hold=False, theme_observation=False):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -1948,6 +1954,24 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         limit = breakout_v2(bars, quote, closes, volume_baseline)
     if limit is None:
         return "strict_breakout_failed", None
+    indicators = company.get('price_indicators') or {}
+    if theme_observation:
+        # This lane is observation by default. Require a fresh, independently confirmed
+        # setup around a prior high, not just strength relative to the last close.
+        if (not require_pullback or indicators.get('data_date') != last_completed_session(market_code, closes).isoformat()
+                or company.get('filing_status') != 'checked'):
+            return "theme_entry_evidence_unverified", None
+        clean_highs = [value for value in prior_highs if valid_volume_baseline(value)]
+        if not clean_highs:
+            return "theme_prior_high_unverified", None
+        prior_high = max(clean_highs)
+        cap = floor_order_price(Decimal(str(prior_high)) *
+                                (1 + Decimal(str(MAX_BREAKOUT_EXTENSION))), overseas=overseas)
+        if (bars[2]['close'] <= prior_high
+                or min(bars[3]['low'], bars[4]['low'], quote['bid']) < prior_high
+                or quote['ask'] > cap):
+            return "theme_prior_high_not_held", None
+        limit = min(limit, cap)
     inverse = is_inverse(ticker if overseas else ticker + '.KS', name)
     if inverse:
         indicators = company.get("price_indicators", {})
@@ -1967,7 +1991,10 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     # Apply the same market/asset permission layer used by swing plans. Intraday
     # VWAP confirmation remains an execution trigger, not a replacement for context.
     from strategy_router import route_strategies, allows
-    routing_row = dict(instrument, indicators=company.get('price_indicators') or {},
+    # Only the verified retest removes the prior-day overheat flag for this setup.
+    # Keep the original observations and all market, breakdown and event protections.
+    routing_indicators = dict(indicators, overheated=False) if theme_observation else indicators
+    routing_row = dict(instrument, indicators=routing_indicators,
                        strategy_market_context=company.get('strategy_market_context') or {},
                        nonchart_risk=company.get('nonchart_risk'))
     if inverse:
@@ -2017,7 +2044,7 @@ def late_subscription(rt_cd, received, opens, bars):
 async def collect(approval, market, symbols, opens, on_signal, samples_path, evidence=None,
                   observation_only=False, resistance=None, refresh_context=None, companies=None,
                   sector_snapshot=None, followup_minutes=30, volume_baseline=None,
-                  reconnect_attempts=4, on_exit=None, decision_diagnostics=False):
+                  reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2025,6 +2052,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     provides the trade values needed for VWAP. Exit checks use bars after the signal.
     """
     resistance = resistance or {}
+    theme_observations = theme_observations or {}
     closes = opens + timedelta(minutes=DECISION_MINUTES)
     feeds = FEEDS[market]
     pending = {(tr_id, symbol) for tr_id in feeds for symbol in symbols}
@@ -2057,7 +2085,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 company=(companies or {}).get(symbol),
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
-                allow_resistance_hold=True,
+                allow_resistance_hold=True, theme_observation=symbol in theme_observations,
             )
             decisions[symbol] = status
             composite_scores[symbol] = (companies or {}).get(symbol, {}).get("forecast", {}).get("composite_score")
@@ -2070,7 +2098,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
         dump(samples_path.with_name(f"{samples_path.stem}-decisions-replay.json"),
              {"signal_at": decision_at.isoformat(), "counts": counts, "symbols": decisions,
-              "composite_scores": composite_scores, "source": source}, indent=2)
+              "composite_scores": composite_scores, "source": source,
+              "theme_observations": theme_observations}, indent=2)
         return dict(candidates=candidates, decisions=decisions, counts=counts,
                     composite_scores=composite_scores, source=source, decision_at=decision_at)
 
@@ -2520,6 +2549,9 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     return today_buy.mark_text("\n".join(lines), today_entries)
 
 NO_SIGNAL_REASONS = {
+    "theme_entry_evidence_unverified": "테마 관찰 · 종목 자료 미확인",
+    "theme_prior_high_unverified": "테마 관찰 · 전고점 미확인",
+    "theme_prior_high_not_held": "테마 관찰 · 전고점 지지/진입가 미충족",
     "historical_volume_unverified": "동시간 과거 거래량 자료 미확인",
     "no_confirmed_breakout": "고점 돌파·거래량 미충족",
     "no_price_breakout": "고점 돌파 미확인",
@@ -2562,7 +2594,8 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         details = sorted((counts or {}).items(), key=lambda row: (-row[1], row[0]))
         no_data = {"subscription_failed", "missing_pullback_bars", "missing_quote", "stale_quote",
                    "vwap_unverified", "missing_market", "missing_event",
-                   "composite_assessment_incomplete", "historical_volume_unverified", "observation_only"}
+                   "composite_assessment_incomplete", "historical_volume_unverified", "observation_only",
+                   "theme_entry_evidence_unverified", "theme_prior_high_unverified"}
         only_data_gaps = bool(details) and all(status in no_data for status, _ in details)
         line = ("자료 미확인으로 판정 보류" if only_data_gaps else
                 "새로 발송할 매수 신호 없음" if (counts or {}).get("buy_signal") else
@@ -2783,11 +2816,12 @@ def main():
                 print(f"{market} 프리장 자료 수집 대기: {context_at.isoformat()}", flush=True)
                 sleep(delay)
         previous_session = calendar.previous_session(today).date()
+        theme_observations = {}
         if args.intraday_leaders:
             lookup_at = scheduled_open - timedelta(minutes=15)
             sleep(max(0, (lookup_at - datetime.now(local_zone)).total_seconds()))
             try:
-                leaders = korean_intraday_leaders(market, app_key, app_secret)
+                leaders = korean_intraday_leaders(market, app_key, app_secret, watch=theme_observations)
             except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
                 raise RuntimeError(f"KIS 장중 순위 조회 실패 ({type(exc).__name__})") from None
             symbols = list(leaders)
@@ -2801,9 +2835,13 @@ def main():
                 symbols.extend(us_premarket_leaders(app_key, app_secret, datetime.now(local_zone)))
             print(f"{market} 체결·호가 감시 후보 {len(symbols)}종목 (일봉 통과 조건 없음)")
         else:
-            symbols = daily_candidates(previous_session)
+            symbols = daily_candidates(previous_session, watch=theme_observations)
         economic_symbols = event_watch_symbols(market,datetime.now(local_zone))
-        symbols = list(dict.fromkeys([*economic_symbols,*symbols]))[:18]
+        for item in theme_observations.values():
+            KR_SYMBOL_NAMES[item['symbol']] = item['name']
+        symbols = theme_watch.add_watch_symbols([*economic_symbols, *symbols], theme_observations)
+        if theme_observations:
+            print(f"{market} 주도테마 관찰(매수 아님): {', '.join(theme_observations)}", flush=True)
         if symbols:
             opens = collection_open(opens, datetime.now(local_zone))
         companies = {}
@@ -2894,7 +2932,7 @@ def main():
                 start_nxt_volume_history(symbols, opens, baseline)
             else:
                 baseline = volume_baselines(history, symbols, overseas, opens)
-            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True))
+            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations))
         else:
             print(f"{market} 감시 후보 없음")
             publish([])
