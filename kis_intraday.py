@@ -36,6 +36,7 @@ from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
 import theme_watch
+import issuer_surge_watch
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -1684,7 +1685,7 @@ def select_intraday_leaders(rows, limit=None):
     return leaders
 
 
-def daily_candidates(previous_session, overseas=False, watch=None):
+def daily_candidates(previous_session, overseas=False, watch=None, issuer_at=None):
     report = Path("opening-scan/latest.json")
     if not overseas and report.is_file():
         try:
@@ -1716,6 +1717,12 @@ def daily_candidates(previous_session, overseas=False, watch=None):
                 candidates = select_analysis_candidates(fresh,"KR",event_symbols,limit=len(SYMBOLS))
                 issuer_watch = [item for item in fresh if item.get("issuer_catalyst_watch")][:2]
                 candidates = list({item["symbol"]: item for item in [*issuer_watch, *candidates]}.values())
+                if watch is not None and issuer_at is not None:
+                    regular_codes = {item['symbol'].split('.')[0] for item in candidates}
+                    for code, item in issuer_surge_watch.opening_symbols(
+                            source, previous_session.isoformat(), issuer_at).items():
+                        if code not in regular_codes:
+                            watch.setdefault(code, item)
                 for item in candidates:
                     KR_SYMBOL_NAMES[item["symbol"]] = item.get("name") or item["symbol"]
                     KR_SYMBOL_NAMES[f"{item['symbol'].split('.')[0]}.KS"] = KR_SYMBOL_NAMES[item["symbol"]]
@@ -2074,6 +2081,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         for symbol in symbols:
             if symbol in rejected_set:
                 decisions[symbol] = "subscription_failed"
+                continue
+            if theme_observations.get(symbol, {}).get('source') == issuer_surge_watch.SOURCE:
+                decisions[symbol] = "issuer_surge_observation_only"
                 continue
             observed_bars = bars[symbol]
             if symbol in incomplete_tape:
@@ -2555,6 +2565,7 @@ NO_SIGNAL_REASONS = {
     "historical_volume_unverified": "동시간 과거 거래량 자료 미확인",
     "no_confirmed_breakout": "고점 돌파·거래량 미충족",
     "no_price_breakout": "고점 돌파 미확인",
+    "issuer_surge_observation_only": "새 호재·거래량 급증 관찰",
     "vwap_not_recovered": "거래량 가중평균가 회복 미확인",
     "first_pullback_not_supported": "첫 눌림 지지 미확인",
     "pullback_entry_not_confirmed": "눌림 뒤 재상승 미확인",
@@ -2835,22 +2846,32 @@ def main():
                 symbols.extend(us_premarket_leaders(app_key, app_secret, datetime.now(local_zone)))
             print(f"{market} 체결·호가 감시 후보 {len(symbols)}종목 (일봉 통과 조건 없음)")
         else:
-            symbols = daily_candidates(previous_session, watch=theme_observations)
+            symbols = daily_candidates(previous_session, watch=theme_observations,
+                                       issuer_at=datetime.now(local_zone) if market == 'KRX' else None)
         economic_symbols = event_watch_symbols(market,datetime.now(local_zone))
         for item in theme_observations.values():
             KR_SYMBOL_NAMES[item['symbol']] = item['name']
         symbols = theme_watch.add_watch_symbols([*economic_symbols, *symbols], theme_observations)
         if theme_observations:
-            print(f"{market} 주도테마 관찰(매수 아님): {', '.join(theme_observations)}", flush=True)
+            issuer_codes = [code for code, item in theme_observations.items()
+                            if item.get('source') == issuer_surge_watch.SOURCE]
+            theme_codes = [code for code in theme_observations if code not in issuer_codes]
+            if theme_codes:
+                print(f"{market} 주도테마 관찰(매수 아님): {', '.join(theme_codes)}", flush=True)
+            if issuer_codes:
+                print(f"{market} 새 호재·거래량 급증 관찰(매수 아님): {', '.join(issuer_codes)}", flush=True)
         if symbols:
             opens = collection_open(opens, datetime.now(local_zone))
+        # Observe the extra symbols on the same tape without adding costly entry research.
+        entry_symbols = [code for code in symbols if
+                         theme_observations.get(code, {}).get('source') != issuer_surge_watch.SOURCE]
         companies = {}
         sector_snapshot = {"rows": sector_flow_snapshot("US" if overseas else "KR", datetime.now(local_zone))}
-        if symbols:
+        if entry_symbols:
             observed_market = market_evidence(market, previous_session, datetime.now(local_zone))
             evidence.extend(observed_market)
-            evidence.extend(research_evidence(market, symbols, datetime.now(local_zone)))
-            companies, company_risks = company_context(market, symbols, datetime.now(local_zone))
+            evidence.extend(research_evidence(market, entry_symbols, datetime.now(local_zone)))
+            companies, company_risks = company_context(market, entry_symbols, datetime.now(local_zone))
             routing_macro = asset_regime.cached_block(datetime.now(local_zone))
             sector_snapshot["regime"] = routing_macro
             for company in companies.values():
@@ -2892,12 +2913,12 @@ def main():
                 watched_entries.update(row[0] for row in confirmed)
 
         if symbols:
-            resistance = prior_resistance(symbols, previous_session, overseas)
-            history = volume_history(symbols, overseas) if market != "NXT" else None
+            resistance = prior_resistance(entry_symbols, previous_session, overseas)
+            history = volume_history(entry_symbols, overseas) if entry_symbols and market != "NXT" else None
             def refresh_companies():
                 checked_at = datetime.now(local_zone)
                 sector_snapshot["rows"] = sector_flow_snapshot("US" if overseas else "KR", checked_at)
-                refreshed, events = company_context(market, symbols, checked_at)
+                refreshed, events = company_context(market, entry_symbols, checked_at) if entry_symbols else ({}, [])
                 routing_macro = asset_regime.cached_block(checked_at)
                 sector_snapshot["regime"] = routing_macro
                 for company in refreshed.values():
@@ -2931,7 +2952,7 @@ def main():
             if market == "NXT":
                 start_nxt_volume_history(symbols, opens, baseline)
             else:
-                baseline = volume_baselines(history, symbols, overseas, opens)
+                baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations))
         else:
             print(f"{market} 감시 후보 없음")

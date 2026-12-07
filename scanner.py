@@ -1055,6 +1055,14 @@ def prepare_selected_analysis(report):
             nonchart_evidence.attach_supply_lead_watch(report, datetime.now(timezone.utc))
         except Exception as exc:
             print('Supply lead watch unavailable (' + type(exc).__name__ + ')')
+    # Separate observation only. This never feeds the recommendation or exit lists.
+    if any(row.get("market") == "KR" for row in report.get("results", ())):
+        try:
+            import issuer_surge_watch
+            issuer_surge_watch.attach(report, kr_reference, datetime.now(timezone.utc))
+        except Exception as exc:
+            report['issuer_surge_watch'] = {'items': [], 'error': type(exc).__name__}
+            print('Issuer surge watch unavailable (' + type(exc).__name__ + ')')
     # The message names conditions plans and watch names, so read their live quote once
     # here (bounded per market). A closed session or a missing credential is recorded, not
     # raised: the scan and the alert go out either way.
@@ -1818,6 +1826,10 @@ def brief_preopen_message(report, market=None):
     exit_lines = list(report.get("exit_watch_lines") or [])
     if exit_lines:
         lines.extend(["", *exit_lines])
+    from issuer_surge_watch import lines as issuer_surge_lines
+    issuer_watch = issuer_surge_lines(report.get('issuer_surge_watch')) if market != 'US' else []
+    if issuer_watch:
+        lines.extend(["", *issuer_watch])
     lines.extend(["", *market_reference_lines(report.get("asset_regime"), report.get("theme_sectors"), market)])
     return "\n".join(today_buy.mark_lines(lines, entries))
 
@@ -1923,6 +1935,10 @@ def detailed_telegram_message(report):
     if event_lines:
         context_lines.extend(["", *event_lines])
     from issuer_catalyst_discovery import format_block as format_issuer_catalysts
+    from issuer_surge_watch import lines as issuer_surge_lines
+    new_issuer_watch = issuer_surge_lines(report.get('issuer_surge_watch')) if market != 'US' else []
+    if new_issuer_watch:
+        context_lines.extend(["", *new_issuer_watch])
     issuer_lines = format_issuer_catalysts(report.get('issuer_catalyst_discovery') or {}, market)
     if issuer_lines:
         context_lines.extend(['', *issuer_lines])
