@@ -473,3 +473,38 @@ class SessionModeTests(unittest.TestCase):
         self.assertEqual(board['323280.KQ'], '태성')
         self.assertEqual(board['090460.KS'], '비에이치')
         self.assertEqual(board['009150.KS'], '삼성전기')
+
+
+def test_early_themes_need_broad_demand_and_are_not_already_big_runners():
+    from theme_sectors import early_theme_candidates
+    day = "2026-12-07"
+    clean = dict(name="기판", data_date=day, total=5, declared=6, up=3,
+                 rising_demand_members=2, return_pct=.8, market_excess_pct=.5,
+                 turnover_pace_ratio=1.6, turnover_ratio=.2)
+    for update in (dict(data_date="2026-12-04"), dict(return_pct=2.0), dict(dumping=True),
+                   dict(rising_demand_members=1), dict(total=2),
+                   dict(up=2), dict(declared=8), dict(market_excess_pct=None),
+                   dict(turnover_pace_ratio=None)):
+        assert not early_theme_candidates([dict(clean, **update)], day, intraday=True)
+    selected = early_theme_candidates([clean], day, intraday=True)
+    assert len(selected) == 1 and selected[0]["name"] == "기판"
+    assert not early_theme_candidates([clean], day, intraday=False)
+    assert early_theme_candidates([dict(clean, turnover_ratio=1.5)], day)
+
+
+def test_early_theme_demand_counts_members_not_one_large_trade():
+    from theme_sectors import theme_rows, early_theme_candidates
+    day = "2026-12-07"
+    themes = [("기판", [("AAA", "A"), ("BBB", "B"), ("CCC", "C")])]
+    def member(ratio, turnover):
+        return dict(return_pct=.6, price=100, turnover_ratio=ratio, turnover=turnover, data_date=day)
+    metrics = {"AAA": member(2, 1_000_000), "BBB": member(.1, 100), "CCC": member(.1, 100)}
+    rows = theme_rows("US", themes, metrics, benchmark_return_pct=0)
+    assert rows[0]["turnover_ratio"] > 1.3 and rows[0]["rising_demand_members"] == 1
+    assert not early_theme_candidates(rows, day)
+    for symbol in ("BBB", "CCC"):
+        metrics[symbol] = member(.16, 100_000)
+    metrics["AAA"] = member(.18, 100_000)
+    early_live = theme_rows("US", themes, metrics, benchmark_return_pct=0, session_progress=.1)
+    assert early_live[0]["rising_demand_members"] == 3
+    assert early_theme_candidates(early_live, day, intraday=True)

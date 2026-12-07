@@ -62,3 +62,17 @@ def test_market_theme_collector_uses_previous_close_before_regular_open():
     assert destination["themes"] == KR_THEME
     assert provider.call_args.kwargs["mode"] == "previous"
     assert provider.call_args.kwargs["with_news"] is False
+
+
+def test_brief_pastes_early_candidates_after_strong_themes_with_evidence():
+    early = dict(name="배터리 재활용", data_date="2026-12-07", return_pct=.8,
+                 turnover_multiple=1.6, up=4, total=6, rising_demand_members=3)
+    snapshot = dict(KR_THEME, benchmark_aligned=True, early_theme_watch=[early])
+    lines = market_reference_lines(REGIME, [snapshot], "KR")
+    text = "\n".join(lines)
+    assert text.index("강세테마") < text.index("상승 조짐 · 관찰용")
+    assert "배터리 재활용 +0.8% · 시간보정 거래대금 1.6배 · 상승 4/6 · 거래대금 동반 3종목" in text
+    assert "상승 조짐 · 기준 충족 테마 없음" in market_reference_lines(
+        REGIME, [dict(snapshot, early_theme_watch=[])], "KR")
+    assert "상승 조짐 · 확인 자료 부족" in market_reference_lines(
+        REGIME, [dict(snapshot, benchmark_aligned=False)], "KR")
