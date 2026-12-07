@@ -120,3 +120,27 @@ def test_polling_outage_is_not_reported_as_an_empty_success(capsys):
     with pytest.raises(TelegramError, match="조회 실패"):
         serve(bot, Mock(), window=30)
     assert "unavailable" in capsys.readouterr().out
+
+
+def test_theme_watch_requires_a_fresh_prior_high_retest_and_preserves_risk_controls():
+    bars, quote, context, company = sample()
+    company['filing_status'] = 'checked'
+    company['price_indicators'].update(overheated=True, data_date='2026-11-23')
+    options = dict(company=company, volume_baseline=100, require_pullback=True,
+                   allow_resistance_hold=True, theme_observation=True)
+    args = (bars, quote, AT, 'KRX', '005930', context, False)
+    with patch.object(k, 'build_company_forecast',
+                      return_value=dict(composite_score=75, base_price=10700)):
+        assert k.evaluate_candidate(*args, **options) == ('theme_prior_high_unverified', None)
+        assert k.evaluate_candidate(*args, prior_highs=(10030,), **options) == (
+            'theme_prior_high_not_held', None)
+        assert k.evaluate_candidate(*args, prior_highs=(9950,), **options) == (
+            'theme_prior_high_not_held', None)
+        assert k.evaluate_candidate(*args, prior_highs=(10000,), **options)[0] == 'buy_signal'
+        assert company['price_indicators']['overheated'] is True
+        company['price_indicators']['volatility_20d'] = .08
+        assert k.evaluate_candidate(*args, prior_highs=(10000,), **options) == (
+            'strategy_market_mismatch', None)
+        company['filing_status'] = 'unavailable'
+        assert k.evaluate_candidate(*args, prior_highs=(10000,), **options) == (
+            'theme_entry_evidence_unverified', None)
