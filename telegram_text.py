@@ -61,3 +61,40 @@ def split_telegram_text(text, limit=3800):
     if current.strip():
         chunks.append(current.rstrip())
     return chunks
+
+
+def market_reference_lines(regime, snapshots, market=None):
+    """Restore market context without making it an input to the delivery decision."""
+    import asset_regime
+    from theme_sectors import format_theme_block
+
+    try:
+        asset_lines = [line.split(' · 이슈:', 1)[0] for line in asset_regime.header_lines(regime)]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        asset_lines = []
+    lines = ["자산분석", *(asset_lines or ["자산 시세 미확인"])]
+    themes = [snap for snap in (snapshots or []) if isinstance(snap, dict)
+              and (market is None or snap.get("market") in (None, market))]
+    for snap in themes:
+        # Keep the original turnover-weighted ranking and timestamp. The full news
+        # text and dynamic clusters remain in the analysis, not in the brief alert.
+        try:
+            compact = {**snap, "dynamic_clusters": [],
+                       "rows": [{k: v for k, v in row.items() if k != "issue"}
+                                for row in (snap.get("rows") or [])[:3]]}
+            block = format_theme_block(compact, market or snap.get("market"), limit=3)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            lines.extend(["", "강세테마 · 시세 미확인"])
+            continue
+        if block:
+            if compact["rows"]:
+                # The heading is descriptive, not a claim that all leaders rose.
+                block[0] = block[0].replace("세부 테마", "강세테마", 1)
+            else:
+                block[0] = "강세테마 · 시세 미확인"
+            lines.extend(["", *block])
+            continue
+        lines.extend(["", "강세테마 · 집계할 테마 없음"])
+    if not themes:
+        lines.extend(["", "강세테마 · 시세 미확인"])
+    return lines
