@@ -14,7 +14,7 @@ from preopen_signals import evaluate_preopen
 from industry_flow import snapshot,format_report,Client
 from telegram_text import split_telegram_text
 from execution_quotes import execution_quote
-from tradable_signal import analysis_ready,validate_entry,format_requested_report
+from tradable_signal import analysis_ready,validate_entry,format_requested_report, requires_live_volume
 from exit_policy import exit_policy_for
 import asset_regime
 
@@ -66,7 +66,7 @@ def main():
         def read_candidate_quote(row):
             try:
                 return execution_quote(row['symbol'], datetime.now(KST), client,
-                    compare_volume=row['preopen_signal'].get('strategy') == 'earnings_catalyst')
+                    compare_volume=requires_live_volume(row['preopen_signal']))
             except (TypeError, ValueError, KeyError, RuntimeError, requests.RequestException):
                 return None
 

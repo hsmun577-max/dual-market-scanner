@@ -41,6 +41,20 @@ def test_a_resistance_hold_can_buy_without_a_pullback_but_still_needs_context():
                                     allow_resistance_hold=True)[0] == "missing_market"
 
 
+def test_actionable_opening_breakout_needs_real_same_slot_history():
+    bars, quote, context, company = sample()
+    options = dict(company=company, require_pullback=True, allow_resistance_hold=True)
+    # No matched sample: the breakout can look strong only compared to today's quiet open.
+    assert k.evaluate_resistance_hold(bars, quote, AT)[1] is not None
+    status, row = k.evaluate_candidate(bars, quote, AT, "KRX", "005930", context, False,
+                                       **options)
+    assert (status, row) == ("historical_volume_unverified", None)
+    # Against the actual matched slot, the apparent breakout is only half normal.
+    status, row = k.evaluate_candidate(bars, quote, AT, "KRX", "005930", context, False,
+                                       volume_baseline=2 * bars[2]["volume"], **options)
+    assert (status, row) == ("no_confirmed_breakout", None)
+
+
 def test_resistance_path_refuses_lost_support_chase_or_missing_tape():
     bars, q, _, _ = sample()
     assert k.evaluate_resistance_hold(bars, {**q, "ask": 10060}, AT, 100)[2] is None

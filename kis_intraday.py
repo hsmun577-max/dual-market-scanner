@@ -252,7 +252,7 @@ def volume_baselines(prices, symbols, overseas, opens, sessions=VOLUME_BASELINE_
     Opening bars cannot be compared with each other at a Korean open, so the third bar
     is compared with its own history at the same time of day. A symbol (or a session
     timing, such as the NXT premarket) without enough history is left out, and the
-    caller then uses the measured opening-share reference instead.
+    caller can use an opening-share reference for diagnostics, not a buy.
     """
     if prices is None or not symbols or opens.tzinfo is None:
         return {}
@@ -283,6 +283,44 @@ def volume_baselines(prices, symbols, overseas, opens, sessions=VOLUME_BASELINE_
             baselines[symbol] = sum(samples) / len(samples)
     print(f"Same-slot volume baseline: {len(baselines)}/{len(symbols)} symbols")
     return baselines
+
+
+def start_nxt_volume_history(symbols, opens, destination):
+    """Load matched NXT bars without delaying the live subscription window."""
+    def load():
+        from exchange_calendars import get_calendar
+        from execution_quotes import historical_nxt_slot_volume
+        from industry_flow import Client
+        try:
+            client = Client()
+            calendar = get_calendar('XKRX')
+            dates = []
+            session = opens.date().isoformat()
+            for _ in range(MIN_VOLUME_BASELINE_SESSIONS):
+                session = calendar.previous_session(session)
+                dates.append(session.date())
+        except (ValueError, RuntimeError, requests.RequestException) as exc:
+            print(f"NXT 동시간 거래량 자료 미확인 ({type(exc).__name__})", flush=True)
+            return
+        slot = (opens + timedelta(minutes=10)).time()
+        for symbol in symbols:
+            volumes = []
+            for day in dates:
+                try:
+                    volume = historical_nxt_slot_volume(
+                        client, symbol, datetime.combine(day, slot, tzinfo=opens.tzinfo))
+                except (ValueError, RuntimeError, requests.RequestException):
+                    break
+                if volume is None:
+                    break
+                volumes.append(volume)
+            if len(volumes) == MIN_VOLUME_BASELINE_SESSIONS:
+                destination[symbol] = sum(volumes) / len(volumes)
+        print(f"NXT 동시간 거래량 기준 확인: {len(destination)}/{len(symbols)}", flush=True)
+
+    worker = Thread(target=load, name="nxt-same-slot-volume", daemon=True)
+    worker.start()
+    return worker
 
 
 def market_evidence(market, previous_session, available_at):
@@ -1739,11 +1777,15 @@ def update_bar(bars, slot, event_time, price, size):
         bar["close"], bar["last"] = price, event_time
 
 
+def valid_volume_baseline(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0)
+
+
 def volume_reference(bars, volume_baseline=None):
     """Reference volume for the third bar and the basis it came from."""
     average = (bars[0]["volume"] + bars[1]["volume"]) / 2
-    if isinstance(volume_baseline, (int, float)) and not isinstance(volume_baseline, bool) \
-            and math.isfinite(volume_baseline) and volume_baseline > 0:
+    if valid_volume_baseline(volume_baseline):
         return float(volume_baseline), "same_slot_prior_sessions"
     return average * OPENING_VOLUME_REFERENCE_SHARE, "opening_share_fallback"
 
@@ -1879,6 +1921,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
             return status, None
     else:
         status, metrics = evaluate_breakout(bars, quote, closes, volume_baseline)
+    if not observation_only and metrics is not None and not valid_volume_baseline(volume_baseline):
+        return "historical_volume_unverified", None
     if not observation_only:
         from catalyst_track import confirmed_catalyst, entry_gate
         catalyst = confirmed_catalyst(company, closes, "US" if overseas else "KR") if company else {}
@@ -2476,6 +2520,7 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     return today_buy.mark_text("\n".join(lines), today_entries)
 
 NO_SIGNAL_REASONS = {
+    "historical_volume_unverified": "동시간 과거 거래량 자료 미확인",
     "no_confirmed_breakout": "고점 돌파·거래량 미충족",
     "no_price_breakout": "고점 돌파 미확인",
     "vwap_not_recovered": "거래량 가중평균가 회복 미확인",
@@ -2517,7 +2562,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         details = sorted((counts or {}).items(), key=lambda row: (-row[1], row[0]))
         no_data = {"subscription_failed", "missing_pullback_bars", "missing_quote", "stale_quote",
                    "vwap_unverified", "missing_market", "missing_event",
-                   "composite_assessment_incomplete", "observation_only"}
+                   "composite_assessment_incomplete", "historical_volume_unverified", "observation_only"}
         only_data_gaps = bool(details) and all(status in no_data for status, _ in details)
         line = ("자료 미확인으로 판정 보류" if only_data_gaps else
                 "새로 발송할 매수 신호 없음" if (counts or {}).get("buy_signal") else
@@ -2810,7 +2855,7 @@ def main():
 
         if symbols:
             resistance = prior_resistance(symbols, previous_session, overseas)
-            history = volume_history(symbols, overseas)
+            history = volume_history(symbols, overseas) if market != "NXT" else None
             def refresh_companies():
                 checked_at = datetime.now(local_zone)
                 sector_snapshot["rows"] = sector_flow_snapshot("US" if overseas else "KR", checked_at)
@@ -2844,7 +2889,12 @@ def main():
                     print("EXIT_WATCH=" + json.dumps(delivery, ensure_ascii=False), flush=True)
 
             start_intraday_theme_request(market, opens, sector_snapshot)
-            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=volume_baselines(history, symbols, overseas, opens), on_exit=publish_exit, decision_diagnostics=True))
+            baseline = {}
+            if market == "NXT":
+                start_nxt_volume_history(symbols, opens, baseline)
+            else:
+                baseline = volume_baselines(history, symbols, overseas, opens)
+            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True))
         else:
             print(f"{market} 감시 후보 없음")
             publish([])

@@ -76,3 +76,18 @@ def test_support_uses_completed_contiguous_minutes_and_needs_a_recovery():
     assert parse_execution_quote(case.book(), minutes, AT)['pullback_support'] == 9840
     minutes['output2'].pop(7)
     assert parse_execution_quote(case.book(), minutes, AT)['pullback_support'] is None
+
+
+def test_nxt_history_uses_the_venue_and_requires_all_five_minutes():
+    from unittest.mock import patch
+    from execution_quotes import historical_nxt_slot_volume
+    start = AT.replace(hour=8, minute=10, second=0, microsecond=0)
+    def record(minute, volume):
+        return dict(stck_bsop_date=start.strftime('%Y%m%d'),
+                    stck_cntg_hour=f'08{minute:02}00', cntg_vol=str(volume))
+    rows = [record(minute, 100) for minute in range(10, 15)]
+    with patch('execution_quotes.raw_get', return_value={'output2': rows + [record(15, 50000)]}) as fetch:
+        assert historical_nxt_slot_volume(object(), '005930', start) == 500
+        assert fetch.call_args.args[-1]['FID_COND_MRKT_DIV_CODE'] == 'NX'
+    with patch('execution_quotes.raw_get', return_value={'output2': rows[:-1]}):
+        assert historical_nxt_slot_volume(object(), '005930', start) is None

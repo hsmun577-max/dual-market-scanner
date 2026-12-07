@@ -136,6 +136,24 @@ class PreopenTests(unittest.TestCase):
             dict(watch_bias='positive_policy_sympathy',source_url='https://www.korea.kr/test')]
         self.assertEqual(evaluate_preopen(self.report(weak),'2026-11-18',AT)['recommendations'],[])
         self.assertEqual(weak['preopen_decision'],'weak_relative_trend')
+    def test_low_volume_cannot_be_overridden_by_policy_or_confirmed_results(self):
+        for ratio in (0.5146, 1.199):
+            for chart in ({'rebound': True, 'ma20': 10500, 'ma60': 11000},
+                          {'obv_rising': False},
+                          {'ma20': 10500, 'ma60': 11000}):
+                with self.subTest(ratio=ratio, chart=chart):
+                    row = self.row()
+                    row['indicators'].update(chart, volume_ratio=ratio)
+                    row['company_analysis']['event_analysis']['economic_graph']['expectation_links'] = [
+                        dict(watch_bias='positive_policy_sympathy', source_url='https://www.korea.kr/test')]
+                    with patch('preopen_signals.confirmed_catalyst', return_value={'eligible': True}), \
+                         patch('preopen_signals.liftable_reason', return_value='unconfirmed_uptrend'):
+                        result = evaluate_preopen(self.report(row), '2026-11-18', AT)
+                    self.assertEqual(result['recommendations'], [])
+                    self.assertEqual(row['preopen_decision'], 'below_daily_volume_floor')
+                    self.assertNotIn('preopen_signal', row)
+                    self.assertEqual(len(result['catalyst_observation']), 1)
+
     def test_stock_score_floor_and_net_reward_are_separate(self):
         row = self.row()
         row['company_forecast']['composite_score'] = 56
@@ -200,7 +218,7 @@ class MarketHeadwindGateTests(unittest.TestCase):
         result=evaluate_preopen(self.report(rows),'2026-11-18',AT)
         self.assertEqual(result['recommendations'],[])
         self.assertEqual([r['preopen_decision'] for r in rows],
-                         ['weak_relative_trend','unconfirmed_uptrend','unconfirmed_uptrend'])
+                         ['below_daily_volume_floor'] * 3)
         self.assertTrue(all('preopen_signal' not in row for row in rows))
     def test_event_support_can_only_lift_the_permitted_demand_chart_reason(self):
         for chart in ['unconfirmed_uptrend','weak_relative_trend','insufficient_demand_expansion']:
