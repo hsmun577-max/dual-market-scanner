@@ -9,7 +9,7 @@ from kis_intraday import dart_company_codes,dart_financial_reports,dart_quarterl
 from company_forecast import build_company_forecast
 from preopen_signals import evaluate_preopen
 from execution_quotes import execution_quote
-from tradable_signal import validate_entry,format_requested_report
+from tradable_signal import validate_entry,format_requested_report, requires_live_volume
 from telegram_text import split_telegram_text
 import asset_regime
 import exchange_calendars
@@ -58,7 +58,7 @@ def main():
     quotes={}
     for row in candidates:
         try:quotes[row['symbol']]=execution_quote(row['symbol'],datetime.now(now.tzinfo),
-            compare_volume=row['preopen_signal'].get('strategy') == 'earnings_catalyst')
+            compare_volume=requires_live_volume(row['preopen_signal']))
         except (requests.RequestException,ValueError,RuntimeError,KeyError,TypeError):pass
     at=datetime.now(now.tzinfo)
     opened=cal.session_open(session).to_pydatetime()<=at<cal.session_close(session).to_pydatetime()

@@ -107,6 +107,7 @@ class TradableSignalTests(unittest.TestCase):
     def test_execution_check_preserves_verified_catalyst_policy(self):
         r,q=fixture();r['preopen_signal'].update(strategy='event_catalyst',entry_floor=9900)
         r['company_forecast'].update(base_price=10600,bull_price=10700,catalyst_context=dict(eligible=True))
+        q['volume_ratio']=1.2
         self.assertTrue(validate_entry(r,q,AT,True)['trade_ready'])
         r['company_forecast']['catalyst_context']['eligible']=False
         self.assertFalse(validate_entry(r,q,AT,True)['trade_ready'])
@@ -207,3 +208,11 @@ def test_traffic_light_distinguishes_executable_waiting_and_risk_exclusion():
     assert '🟡 매수 대기' in message
     assert '🔴 리스크 공시' in message
     assert '🟢 매수 신호' not in message
+
+
+def test_theme_override_requires_live_volume_before_buy():
+    row, quote = fixture()
+    row['preopen_signal']['require_live_volume'] = True
+    assert validate_entry(row, quote, AT, True)['reason'] == 'entry_volume_unverified'
+    assert validate_entry(row, dict(quote, volume_ratio=0.5), AT, True)['reason'] == 'entry_volume_below_floor'
+    assert validate_entry(row, dict(quote, volume_ratio=1.2), AT, True)['trade_ready']

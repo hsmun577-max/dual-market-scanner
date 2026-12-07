@@ -226,6 +226,10 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         elif values.get('breakdown'): status='breakdown'
         elif not catalyst and (values.get('overheated') or values.get('return_5d',0)>.12 or price/values['ma20']>1.08):
             status='extended_price'
+        # Prior-session volume is measured against the preceding 20 completed
+        # sessions. A catalyst can soften chart criteria, never this demand floor.
+        elif values['volume_ratio'] < MIN_DEMAND_VOLUME_RATIO:
+            status='below_daily_volume_floor'
         elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst') and score<score_floor(row, 'earnings_catalyst'):
             status='catalyst_score_below_policy'
         elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst'):
@@ -303,6 +307,8 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 take_profit_mode=policy.take_profit_mode,exit_policy=policy_snapshot(policy),
                 **stop_basis(row))
             row['preopen_signal']['strategy_context'] = routing
+            if trend_reason and event_support:
+                row['preopen_signal']['require_live_volume'] = True
             recommendations.append(row['symbol'])
         counts[status]+=1; row['preopen_decision']=status
         if status=='risk_disclosure_excluded':
@@ -334,6 +340,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         headwind_watch=watch,
         policy=dict(**entry_policy_snapshot(),
                     market_direction_gate="adaptive_context",
+                    minimum_daily_volume_ratio=MIN_DEMAND_VOLUME_RATIO,
                     stop_pct=dict(fund=FUND_STOP_PCT,stock=STOCK_STOP_PCT),take_profit_pct=6,
                     take_profit_mode=DEFAULT_EXIT_POLICY.take_profit_mode,
                     early_entry=dict(entry_offset_pct=early_entry_track.ENTRY_OFFSET_PCT,
@@ -406,6 +413,7 @@ def evaluate_preopen_markets(report, at=None):
             catalyst_candidates=[],early_entry_candidates=[],rebound_candidates=[],
             catalyst_observation=[],headwind_watch=[],risk_disclosure_exclusions=[],policy=dict(**entry_policy_snapshot(),
                     market_direction_gate="adaptive_context",
+                        minimum_daily_volume_ratio=MIN_DEMAND_VOLUME_RATIO,
                         stop_pct=dict(fund=FUND_STOP_PCT,stock=STOCK_STOP_PCT),take_profit_pct=6,
                         take_profit_mode=DEFAULT_EXIT_POLICY.take_profit_mode,
                         early_entry=dict(entry_offset_pct=early_entry_track.ENTRY_OFFSET_PCT,

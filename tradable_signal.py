@@ -4,7 +4,7 @@ import math
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import asset_regime
 from entry_policy import reward_check, score_floor
-from catalyst_track import entry_gate
+from catalyst_track import entry_gate, MIN_ENTRY_VOLUME_RATIO
 from exit_policy import classify_asset, exit_policy_for, exit_contract_for
 from strategy_router import route_strategies, allows, explanation
 from plan_rule import block_rule, shared_parts
@@ -167,6 +167,11 @@ def analysis_ready(forecast):
     return not forecast.get('score_withheld_reasons')
 
 
+def requires_live_volume(plan):
+    return (plan.get('strategy') in ('event_catalyst', 'earnings_catalyst')
+            or plan.get('require_live_volume') is True)
+
+
 def validate_entry(row,quote,at,session_open):
     """Validate a conditional plan at a fresh executable ask; never assume a fill."""
     result=dict(symbol=row.get('symbol'),name=row.get('name'),trade_ready=False)
@@ -226,14 +231,21 @@ def validate_entry(row,quote,at,session_open):
         if floor is None:return reject('entry_band_missing')
         # 촉매 계획도 매도 규칙의 +6%를 남겨야 한다(1.06 하드코딩을 정책 상수로).
         if bull/ask-1 < policy.take_profit_pct:return reject('insufficient_catalyst_upside_room')
-        if plan.get('strategy')=='earnings_catalyst':
-            # A disclosed catalyst is not an entry. If the stock trades under its open or
-            # same-time volume has not expanded, the market is selling the news.
-            tone=entry_gate(quote.get('last_price',ask),quote.get('day_open'),quote.get('volume_ratio'))
+    if requires_live_volume(plan):
+        # A news exception needs fresh, matched-time volume, not the prior day's
+        # total or a price pattern on its own.
+        if strategy == 'earnings_catalyst':
+            tone = entry_gate(quote.get('last_price', ask), quote.get('day_open'), quote.get('volume_ratio'))
             if not tone['allowed']:
-                return dict(reject(tone['reason']),detail=tone['detail'],
-                    session_price=quote.get('last_price'),day_open=quote.get('day_open'),
-                    volume_ratio=quote.get('volume_ratio'),catalyst=plan.get('catalyst'))
+                return dict(reject(tone['reason']), detail=tone['detail'],
+                    session_price=quote.get('last_price'), day_open=quote.get('day_open'),
+                    volume_ratio=quote.get('volume_ratio'), catalyst=plan.get('catalyst'))
+        else:
+            volume_ratio = number(quote.get('volume_ratio'))
+            if volume_ratio is None:
+                return reject('entry_volume_unverified')
+            if volume_ratio < MIN_ENTRY_VOLUME_RATIO:
+                return reject('entry_volume_below_floor')
     reward = reward_check(row, ask, base, bid)
     if not reward['allowed']:return reject('insufficient_expected_reward')
     blocked = live_support_rejection(quote, row, limit, bid)
@@ -256,6 +268,9 @@ def validate_entry(row,quote,at,session_open):
         generated_at=at.isoformat(),filled=False)
 
 HOLD_REASON_LABELS = {
+    'below_daily_volume_floor': '직전 거래일 거래량 부족 · 관찰만',
+    'entry_volume_unverified': '동시간 거래량 자료 미확인 · 매수 대기',
+    'entry_volume_below_floor': '동시간 거래량 기준 미달 · 매수 대기',
     'strategy_market_mismatch': '시장·종목 상황과 전략 불일치 · 조건 변화 대기',
     'market_closed': '장 마감 · 다음 거래일 시가 확인',
     'pullback_support_unverified': '눌림 지지와 회복 확인 대기',

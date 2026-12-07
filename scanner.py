@@ -1793,6 +1793,9 @@ def brief_preopen_message(report, market=None):
         "조건 충족 종목 없음" if evaluation.get("completed") is True else "판정에 필요한 자료 미확인"))
     if evaluation.get("data_excluded"):
         lines.append(f"자료 부족 {evaluation['data_excluded']}종목")
+    low_volume = (evaluation.get("counts") or {}).get("below_daily_volume_floor", 0)
+    if low_volume:
+        lines.append(f"거래량 부족으로 매수 보류 {low_volume}종목")
     entries = today_buy.entries({"results": plans, "preopen_session": report.get("preopen_session")}, market)
     for row in plans[:5]:
         plan = row["preopen_signal"]

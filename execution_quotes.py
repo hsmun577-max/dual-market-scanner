@@ -51,6 +51,22 @@ def _minute_rows(payload, zone):
     return rows
 
 
+def historical_nxt_slot_volume(client, symbol, start):
+    """Return volume for all five minutes of one completed, venue-specific NXT bar."""
+    end = start + 5 * MINUTE
+    payload = raw_get(
+        client, '/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice', 'FHKST03010230',
+        dict(FID_COND_MRKT_DIV_CODE='NX', FID_INPUT_ISCD=symbol,
+             FID_INPUT_HOUR_1=end.strftime('%H%M%S'), FID_INPUT_DATE_1=start.strftime('%Y%m%d'),
+             FID_PW_DATA_INCU_YN='N', FID_FAKE_TICK_INCU_YN=''))
+    rows = _minute_rows(payload, start.tzinfo)
+    clocks = [start + offset * MINUTE for offset in range(5)]
+    if any(clock not in rows for clock in clocks):
+        return None
+    volume = sum(rows[clock][0] for clock in clocks)
+    return volume if volume > 0 else None
+
+
 def _same_time_volume(today, prior, observed, anchor):
     """Compare the exact same completed KRX clock minutes on consecutive sessions."""
     calendar = get_calendar('XKRX')

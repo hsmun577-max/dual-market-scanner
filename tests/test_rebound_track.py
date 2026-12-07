@@ -188,6 +188,16 @@ class PreopenPlanTests(unittest.TestCase):
         self.assertFalse(plan["score_applied"])
         self.assertEqual(result["policy"]["rebound"]["hold_sessions"], 5)
 
+    def test_below_ma20_rebound_requires_its_own_volume_confirmation(self):
+        weak = row(r3_values(volume_ratio=0.5))
+        strong = row(r3_values())
+        for item, expected in ((weak, 'below_daily_volume_floor'), (strong, 'conditional_buy')):
+            self.assertLess(item['indicators']['price'], item['indicators']['ma20'])
+            evaluate_preopen(report(item), "2026-11-20", AT)
+            self.assertEqual(item['preopen_decision'], expected)
+        self.assertNotIn("preopen_signal", weak)
+        self.assertEqual(strong["preopen_signal"]["strategy"], "oversold_rebound")
+
     def test_the_same_chart_without_the_rebound_setup_is_still_held_back(self):
         item = row(r2_values(upper_wick_ratio=0.4))
         result = evaluate_preopen(report(item), "2026-11-20", AT)

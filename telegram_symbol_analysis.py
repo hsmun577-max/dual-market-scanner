@@ -25,7 +25,7 @@ from nonchart_evidence import attach_candidate_evidence
 from preopen_signals import evaluate_preopen, next_session
 from research_asset import is_fund
 from supply_flow import evidence_for, share_line
-from tradable_signal import HOLD_REASON_LABELS, TRACK_LABELS, number, stamp, validate_entry
+from tradable_signal import HOLD_REASON_LABELS, TRACK_LABELS, number, stamp, validate_entry, requires_live_volume
 
 KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
@@ -373,7 +373,7 @@ def analyse(query):
         if not is_fund(row) and company.get("filing_status") != "checked":
             return render(row, at, reason="filings_unverified")
         try:
-            quote = execution_quote(symbol, at, compare_volume=plan.get("strategy")=="earnings_catalyst")
+            quote = execution_quote(symbol, at, compare_volume=requires_live_volume(plan))
         except (RuntimeError, requests.RequestException, KeyError, TypeError, ValueError):
             quote = None
         at = now_for(market)

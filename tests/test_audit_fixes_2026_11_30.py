@@ -136,6 +136,14 @@ class CatalystExecutionBandTests(unittest.TestCase):
         signal = validate_entry(self.row("event_catalyst", CONTRACT, 10200), self.quote(), AT, True)
         self.assertTrue(signal["trade_ready"], signal)
 
+    def test_event_contract_without_live_demand_is_not_trade_ready(self):
+        row = self.row("event_catalyst", CONTRACT, 10200)
+        for ratio, reason in ((0.5, "entry_volume_below_floor"), (None, "entry_volume_unverified")):
+            quote = dict(self.quote(), volume_ratio=ratio)
+            signal = validate_entry(row, quote, AT, True)
+            self.assertFalse(signal["trade_ready"])
+            self.assertEqual(signal["reason"], reason)
+
     def test_an_earnings_plan_is_still_waiting_at_the_same_gap(self):
         signal = validate_entry(self.row("earnings_catalyst", EARNINGS, 10000), self.quote(), AT, True)
         self.assertEqual(signal["reason"], "waiting_for_entry_price")

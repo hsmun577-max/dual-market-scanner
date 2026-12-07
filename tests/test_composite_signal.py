@@ -122,7 +122,7 @@ class CompositeSignalTests(unittest.TestCase):
         indicators['volatility_20d'] = .04
         # The real scenario formula, not a patched base price, must carry the candidate.
         status,candidate=evaluate_candidate(bars,quote,AT,'KRX','005930',evidence,False,
-                                            company=company,sectors=sectors)
+                                            company=company,sectors=sectors,volume_baseline=100)
         self.assertEqual(status,'buy_signal')
         forecast=company['forecast']
         self.assertGreaterEqual(forecast['composite_score'],MIN_COMPOSITE_SCORE)
@@ -134,7 +134,7 @@ class CompositeSignalTests(unittest.TestCase):
         for noise in ['영업이익률','증권사','공시','최근 기사','관찰 후보','30분','차트 점수']:
             self.assertNotIn(noise,text)
         status,candidate=evaluate_candidate(bars,quote,AT,'KRX','005930',evidence,False,
-                                            company={},sectors=sectors)
+                                            company={},sectors=sectors,volume_baseline=100)
         self.assertEqual(status,'composite_assessment_incomplete')
         self.assertIsNone(candidate)
 
@@ -150,7 +150,7 @@ class CompositeSignalTests(unittest.TestCase):
                        available_at=(AT-timedelta(minutes=1)).isoformat())
                   for kind,grade in [('market','supportive'),('event','clear')]]
         status,candidate=evaluate_candidate(bars,quote,AT,'KRX','005930',evidence,False,
-                                            company=company,sectors=sectors)
+                                            company=company,sectors=sectors,volume_baseline=100)
         self.assertGreaterEqual(company['forecast']['composite_score'],MIN_COMPOSITE_SCORE)
         # 2.84% — well under the 4.986% a −3% stop needs at the 1.42 floor (2026-11-27).
         self.assertLess(company['forecast']['base_return_pct'],4.986)
