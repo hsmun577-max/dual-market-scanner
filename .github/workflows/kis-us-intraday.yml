@@ -109,6 +109,7 @@ jobs:
           path: |
             *-replay.json
             *-delivery.json
+            *-discovery.json
             *-intraday-entry-watch.json
             intraday-status.log
           if-no-files-found: ignore

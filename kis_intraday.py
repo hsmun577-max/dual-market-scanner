@@ -36,6 +36,7 @@ from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
 import theme_watch
+import us_market_watch
 import surge_continuation
 import issuer_surge_watch
 import impulse_watch
@@ -1540,58 +1541,6 @@ def has_premarket_liquidity(rows, end):
     return len(buckets) == 3 and traded_value >= 100_000
 
 
-def us_premarket_leaders(app_key, app_secret, now):
-    base = "https://openapi.koreainvestment.com:9443"
-    try:
-        auth = requests.post(base + "/oauth2/tokenP", timeout=5, json={
-            "grant_type": "client_credentials", "appkey": app_key, "appsecret": app_secret,
-        })
-        auth.raise_for_status()
-        headers = {"authorization": "Bearer " + auth.json()["access_token"],
-                   "appkey": app_key, "appsecret": app_secret, "custtype": "P"}
-        rank = requests.get(base + "/uapi/overseas-stock/v1/ranking/volume-surge",
-                            headers=dict(headers, tr_id="HHDFS76270000"),
-                            params={"EXCD": "NAS", "MINX": "3", "VOL_RANG": "2", "AUTH": "", "KEYB": ""},
-                            timeout=5)
-        rank.raise_for_status()
-        payload = rank.json()
-        if payload.get("rt_cd") != "0":
-            print("US-late premarket ranking unavailable:", payload.get("msg_cd"))
-            return []
-        tickers = []
-        for row in payload.get("output2") or []:
-            ticker = str(row.get("symb") or "")
-            name = row.get("knam") or row.get("enam") or row.get("name") or US_SYMBOL_NAMES.get(ticker, "")
-            if instrument_rejection_reason(ticker, name) is None:
-                tickers.append(ticker)
-                if name:
-                    US_SYMBOL_NAMES[ticker] = name
-        tickers = list(dict.fromkeys(tickers))
-    except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
-        print(f"US-late premarket ranking unavailable ({type(exc).__name__})")
-        return []
-
-    end = now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
-    leaders = []
-    for ticker in [t for t in tickers if re.fullmatch(r"[A-Z]{1,6}", t) and t not in US_SYMBOLS][:12]:
-        try:
-            chart = requests.get(base + "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice",
-                                 headers=dict(headers, tr_id="HHDFS76950200"),
-                                 params={"AUTH": "", "EXCD": "NAS", "SYMB": ticker, "NMIN": "1",
-                                         "PINC": "0", "NEXT": "", "NREC": "30", "FILL": "", "KEYB": ""},
-                                 timeout=5)
-            chart.raise_for_status()
-            body = chart.json()
-            if body.get("rt_cd") == "0" and has_premarket_liquidity(body.get("output2") or [], end):
-                leaders.append("DNAS" + ticker)
-                if len(leaders) == 4:
-                    break
-        except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
-            print(f"US-late {ticker} liquidity check unavailable ({type(exc).__name__})")
-    print(f"US-late 신규 프리장 감시: {', '.join(leaders) or '없음'}", flush=True)
-    return leaders
-
-
 # 동적 이슈 클러스터는 종목 묶음이다. KIS 거래대금 순위에는 ETF·ETN이 섞여 오므로
 # 브랜드명으로 걸러 낸다(``instrument_rejection_reason``은 복잡상품만 본다).
 FUND_NAME = re.compile(
@@ -2740,7 +2689,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
 
 def notify(market, candidates, closes, token, chat_id, companies=None, sectors=None,
            mode="intraday", themes=None, urgent=None, premarket=None, kr_premarket=None,
-           regime=None, counts=None):
+           regime=None, counts=None, us_discovery=None):
     """Send a decision alert under the gate that belongs to its own stage.
 
     ``mode='preopen'`` keeps the plan window (ten minutes before an opening ±2 minutes).
@@ -2772,7 +2721,16 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
 
     def rendered(expired=False):
         decision = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
-        return decision + "\n\n" + "\n".join(reference)
+        summary = ""
+        if us_discovery is not None:
+            venues = us_discovery.get("venues") or {}
+            names = {"NAS": "나스닥", "NYS": "NYSE", "AMS": "AMEX"}
+            summary = (f"\n1차 순위 스캔 {us_discovery['scanned']}/{us_discovery['target']}종목 · "
+                       f"실시간 호가·체결 감시 {us_discovery['stream_assigned']}종목")
+            missing = [names[venue] for venue, part in venues.items() if not part["pages"]]
+            if missing:
+                summary += "\n순위 자료 미확인: " + ", ".join(missing)
+        return decision + summary + "\n\n" + "\n".join(reference)
 
     for part in split_telegram_text(rendered(expired)):
         allowed, reason = (delivery_status(market, datetime.now(KST)) if mode == "preopen"
@@ -2937,6 +2895,8 @@ def main():
                 sleep(delay)
         previous_session = calendar.previous_session(today).date()
         theme_observations = {}
+        us_discovery = None
+        us_ranked = []
         if args.intraday_leaders:
             lookup_at = scheduled_open - timedelta(minutes=15)
             sleep(max(0, (lookup_at - datetime.now(local_zone)).total_seconds()))
@@ -2949,11 +2909,14 @@ def main():
                 KR_SYMBOL_NAMES[symbol + ".KS"] = name
             print(f"{market} 장중 거래대금 감시: {', '.join(symbols) or '후보 없음'}")
         elif overseas:
-            # The prior daily screen must not prevent premarket observation.
+            # First ranks must be observed after premarket opens; before then they can
+            # carry yesterday's tape. Leave regular-open research time after the ranking pass.
+            rank_at = scheduled_open + timedelta(minutes=2 if market == "US-early" else -20)
+            sleep(max(0, (rank_at - datetime.now(local_zone)).total_seconds()))
+            us_ranked, us_discovery = us_market_watch.fetch(app_key, app_secret, datetime.now(local_zone))
             symbols = [f"DNAS{ticker}" for ticker in (*US_SYMBOLS, "SQQQ", "SOXS", "SPXS")]
-            if market in {"US-late", "US-open"}:
-                symbols.extend(us_premarket_leaders(app_key, app_secret, datetime.now(local_zone)))
-            print(f"{market} 체결·호가 감시 후보 {len(symbols)}종목 (일봉 통과 조건 없음)")
+            for row in us_ranked:
+                US_SYMBOL_NAMES.setdefault(row.symbol, row.name)
         else:
             symbols = daily_candidates(previous_session, watch=theme_observations,
                                        issuer_at=datetime.now(local_zone) if market == 'KRX' else None)
@@ -2966,7 +2929,15 @@ def main():
                                if item.get('source') == FILING_SOURCE}
         theme_observations = {code: item for code, item in theme_observations.items()
                               if code not in filing_observations}
-        symbols = theme_watch.add_watch_symbols([*economic_symbols, *symbols], theme_observations)
+        if overseas:
+            symbols = us_market_watch.subscriptions(symbols, economic_symbols, us_ranked)
+            us_discovery['stream_assigned'] = len(symbols)
+            us_discovery['stream_ids'] = symbols
+            dump(Path(f"{market}-discovery.json"), us_discovery)
+            print("US_DISCOVERY=" + json.dumps({key:value for key,value in us_discovery.items()
+                                               if key != "rows"}, ensure_ascii=False), flush=True)
+        else:
+            symbols = theme_watch.add_watch_symbols([*economic_symbols, *symbols], theme_observations)
         for code, item in filing_observations.items():
             if code not in symbols and len(symbols) < 18:
                 symbols.append(code)
@@ -3043,7 +3014,8 @@ def main():
             if diagnostics and (candidates or not args.intraday_leaders):
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
                                   counts=diagnostics.get("counts"), themes=sector_snapshot.get("themes"),
-                                  regime=sector_snapshot.get("regime"))
+                                  regime=sector_snapshot.get("regime"),
+                                  **({"us_discovery": us_discovery} if us_discovery else {}))
             else:
                 delivery = {"market": market, "decision_at": decision_at.isoformat(), "sent": False,
                             "reason": "no_watch_symbols" if not symbols else "no_new_candidate"}
