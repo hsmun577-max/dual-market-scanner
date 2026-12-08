@@ -1,0 +1,49 @@
+name: SDS historical continuation audit
+on:
+  push:
+    branches: ['diag/sds-early-continuation-20261208']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Measure matched KRX historical price and volume (read only)
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: |
+          python -u - <<'PY'
+          from collections import defaultdict
+          from datetime import datetime
+          from industry_flow import Client
+          c=Client()
+          path='/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice'
+          for day in ('20261207','20261204','20261203','20261202','20261201','20261130'):
+              bars={}
+              for clock in ('093000','100000') + (('103000','110000','153000') if day=='20261207' else ()):
+                  try:
+                      r=c.get_body(path,'FHKST03010230',dict(FID_COND_MRKT_DIV_CODE='J',
+                                   FID_INPUT_ISCD='018260',FID_INPUT_HOUR_1=clock,FID_INPUT_DATE_1=day,
+                                   FID_PW_DATA_INCU_YN='N',FID_FAKE_TICK_INCU_YN='')) or {}
+                      rows=r.get('output2') or []
+                      for x in rows:
+                          if x.get('stck_bsop_date') != day: continue
+                          t=x['stck_cntg_hour']
+                          vals=tuple(int(x[k]) for k in ('stck_oprc','stck_hgpr','stck_lwpr','stck_prpr','cntg_vol'))
+                          if vals[2]>0 and vals[4]>=0: bars[t]=vals
+                      print('SDS_KIS',day,clock,len(rows),'matched',len(bars))
+                  except Exception as ex: print('SDS_KIS', day, clock, type(ex).__name__)
+              slots=defaultdict(list)
+              for t,v in sorted(bars.items()):
+                  m=int(t[2:4]); slots[t[:2]+str(m//5*5).zfill(2)].append(v)
+              for s,vals in slots.items():
+                  if '0900'<=s<'1100' or s=='1525':
+                      print('SDS_BAR',day,s,len(vals),vals[0][0],max(x[1] for x in vals),min(x[2] for x in vals),vals[-1][3],sum(x[4] for x in vals))
+          PY
