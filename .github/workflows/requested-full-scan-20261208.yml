@@ -1,0 +1,46 @@
+name: Requested fresh full scan (2026-12-08)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/requested-full-scan-20261208.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency: requested-full-scan-20261208
+jobs:
+  scan:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Require original request date and start a new scan
+        run: |
+          test "$(TZ=Asia/Seoul date +%F)" = "2026-12-08"
+          echo "REQUEST_SCAN_STARTED=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$GITHUB_ENV"
+      - name: Restore issuer profiles, not price results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python profile_universe.py --restore
+      - name: Run a fresh full price scan and candidate analysis
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python -u scanner.py --mode full
+      - name: Send the requested report to the configured Telegram chat
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -u requested_full_scan_delivery.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: requested-fresh-scan
+          path: reports/latest.json
+          if-no-files-found: warn

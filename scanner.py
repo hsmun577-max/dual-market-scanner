@@ -902,6 +902,7 @@ def prepare_selected_analysis(report):
     from theme_priority import prioritize as prioritize_theme_research
     report["theme_research_priority"] = {}
     for item in report["results"]:
+        item.pop("official_filing_watch", None)
         item.pop("issuer_catalyst_watch", None)
         item.pop("discovery_tracks", None)
     for market in ("KR", "US"):
@@ -1830,6 +1831,11 @@ def brief_preopen_message(report, market=None):
     issuer_watch = issuer_surge_lines(report.get('issuer_surge_watch')) if market != 'US' else []
     if issuer_watch:
         lines.extend(["", *issuer_watch])
+    if market != 'US':
+        from issuer_catalyst_discovery import filing_watch_lines
+        official_watch = filing_watch_lines(report.get('results', ()))
+        if official_watch:
+            lines.extend(["", *official_watch])
     lines.extend(["", *market_reference_lines(report.get("asset_regime"), report.get("theme_sectors"), market)])
     return "\n".join(today_buy.mark_lines(lines, entries))
 
@@ -1940,6 +1946,9 @@ def detailed_telegram_message(report):
     if new_issuer_watch:
         context_lines.extend(["", *new_issuer_watch])
     issuer_lines = format_issuer_catalysts(report.get('issuer_catalyst_discovery') or {}, market)
+    if market != 'US':
+        from issuer_catalyst_discovery import filing_watch_lines
+        issuer_lines.extend(filing_watch_lines(report.get('results', ())))
     if issuer_lines:
         context_lines.extend(['', *issuer_lines])
     from bearish_watch import format_block as format_bearish_watch

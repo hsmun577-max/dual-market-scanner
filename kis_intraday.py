@@ -37,6 +37,9 @@ from plan_rule import block_rule, shared_parts
 import today_buy
 import theme_watch
 import issuer_surge_watch
+from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
+
+OBSERVATION_ONLY_SOURCES = frozenset({issuer_surge_watch.SOURCE, FILING_SOURCE})
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -1723,6 +1726,10 @@ def daily_candidates(previous_session, overseas=False, watch=None, issuer_at=Non
                             source, previous_session.isoformat(), issuer_at).items():
                         if code not in regular_codes:
                             watch.setdefault(code, item)
+                    for code, item in opening_filing_watch(
+                            [row for row in fresh if row['symbol'].split('.')[0] not in regular_codes
+                             and row['symbol'].split('.')[0] not in watch], issuer_at).items():
+                        watch[code] = item
                 for item in candidates:
                     KR_SYMBOL_NAMES[item["symbol"]] = item.get("name") or item["symbol"]
                     KR_SYMBOL_NAMES[f"{item['symbol'].split('.')[0]}.KS"] = KR_SYMBOL_NAMES[item["symbol"]]
@@ -2082,8 +2089,10 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if symbol in rejected_set:
                 decisions[symbol] = "subscription_failed"
                 continue
-            if theme_observations.get(symbol, {}).get('source') == issuer_surge_watch.SOURCE:
-                decisions[symbol] = "issuer_surge_observation_only"
+            if theme_observations.get(symbol, {}).get('source') in OBSERVATION_ONLY_SOURCES:
+                decisions[symbol] = (
+                    "official_filing_observation_only" if theme_observations[symbol]['source'] == FILING_SOURCE
+                    else "issuer_surge_observation_only")
                 continue
             observed_bars = bars[symbol]
             if symbol in incomplete_tape:
@@ -2851,11 +2860,24 @@ def main():
         economic_symbols = event_watch_symbols(market,datetime.now(local_zone))
         for item in theme_observations.values():
             KR_SYMBOL_NAMES[item['symbol']] = item['name']
+        # Keep all existing ranked and observation subscriptions ahead of the additional
+        # official-filing lane. A name already chosen by another lane keeps that role.
+        filing_observations = {code: item for code, item in theme_observations.items()
+                               if item.get('source') == FILING_SOURCE}
+        theme_observations = {code: item for code, item in theme_observations.items()
+                              if code not in filing_observations}
         symbols = theme_watch.add_watch_symbols([*economic_symbols, *symbols], theme_observations)
+        for code, item in filing_observations.items():
+            if code not in symbols and len(symbols) < 18:
+                symbols.append(code)
+                theme_observations[code] = item
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]
-            theme_codes = [code for code in theme_observations if code not in issuer_codes]
+            filing_codes = [code for code, item in theme_observations.items() if item.get('source') == FILING_SOURCE]
+            theme_codes = [code for code in theme_observations if code not in issuer_codes and code not in filing_codes]
+            if filing_codes:
+                print(f"{market} 주요 공시 관찰(매수 아님): {', '.join(filing_codes)}", flush=True)
             if theme_codes:
                 print(f"{market} 주도테마 관찰(매수 아님): {', '.join(theme_codes)}", flush=True)
             if issuer_codes:
@@ -2864,7 +2886,7 @@ def main():
             opens = collection_open(opens, datetime.now(local_zone))
         # Observe the extra symbols on the same tape without adding costly entry research.
         entry_symbols = [code for code in symbols if
-                         theme_observations.get(code, {}).get('source') != issuer_surge_watch.SOURCE]
+                         theme_observations.get(code, {}).get('source') not in OBSERVATION_ONLY_SOURCES]
         companies = {}
         sector_snapshot = {"rows": sector_flow_snapshot("US" if overseas else "KR", datetime.now(local_zone))}
         if entry_symbols:

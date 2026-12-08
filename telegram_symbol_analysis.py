@@ -199,6 +199,36 @@ def korean_excerpt(value):
     return text if len(text) <= 86 else text[:85] + "…"
 
 
+FINANCIAL_GAPS = {
+    "current_financial_period": "최신 분기 재무제표 확인 못 함",
+    "latest_report_not_in_financials": "최신 공시와 재무제표의 분기 불일치",
+    "future_company_evidence": "분석 시점의 재무자료 확인 못 함",
+}
+
+
+def verified_kr_financial_line(company):
+    # Never mix consolidated and standalone statements or cumulative and quarterly values.
+    quarter = str(company.get("quarter") or "")
+    if not re.fullmatch(r"20[0-9]{2}-(?:03|06|09|12)", quarter):
+        return None
+    source = company.get("financial_source") or ""
+    basis = company.get("financial_basis") or {}
+    url = company.get("financial_filing_url") or ""
+    if (not source.startswith("DART ") or basis.get("receipt_match") != "exact"
+            or basis.get("revenue") != "three_month"
+            or not re.fullmatch(r"https://dart\.fss\.or\.kr/dsaf001/main\.do\?rcpNo=\d{14}", url)):
+        return None
+    sales = number(company.get("revenue_three_month_amount"))
+    income = number(company.get("operating_income_amount"))
+    if sales is None or sales <= 0 or income is None:
+        return None
+    scope = {"연결": "연결", "별도": "별도"}.get(basis.get("scope"))
+    if scope is None:
+        return None
+    return (f"확인된 재무: {quarter} {scope} · 매출 {sales/1e8:,.0f}억 · "
+            f"영업이익 {income/1e8:,.0f}억 (전자공시)")
+
+
 def render(row, at, entry=None, reason=None):
     """Format the actual Telegram reply; never infer an execution price from a plan."""
     market, symbol, name = (row[key] for key in ("market", "symbol", "name"))
@@ -265,6 +295,17 @@ def render(row, at, entry=None, reason=None):
     if reason and not ready:
         label = DECISION_LABELS.get(reason) or HOLD_REASON_LABELS.get(reason) or "매수 조건 재확인 필요"
         lines.append(f"대기 이유: {label}")
+    company = row.get("company_analysis") or {}
+    if market == "KR" and not is_fund(row):
+        if reason in {"analysis_incomplete", "analysis_stale_or_missing", "filings_unverified", "price_session_mismatch"}:
+            gaps = (row.get("company_forecast") or {}).get("missing_dimensions") or ()
+            details = [FINANCIAL_GAPS[gap] for gap in gaps if gap in FINANCIAL_GAPS]
+            if company.get("filing_status") not in (None, "checked"):
+                details.append("최근 전자공시 조회 미완료")
+            if details:
+                lines.append("미확인: " + " · ".join(dict.fromkeys(details)))
+        if financial_line := verified_kr_financial_line(company):
+            lines.append(financial_line)
     if plan:
         strategy = plan.get("strategy")
         label = _FALLBACK_LABELS.get(strategy) or TRACK_LABELS.get(strategy) or "조건부 진입"
