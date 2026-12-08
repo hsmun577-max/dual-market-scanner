@@ -124,6 +124,8 @@ KR_THEMES = (
     ("보안·사이버보안", (
         ("053800.KQ", "안랩"), ("263860.KQ", "지니언스"), ("150900.KQ", "파수AI"),
         ("067920.KQ", "이글루"),
+        # Own KpqC standard algorithm and NIST migration work, documented before this episode.
+        ("018260.KS", "삼성에스디에스"),
     )),
     ("엔터·미디어", (
         ("352820.KS", "하이브"), ("035900.KQ", "JYP Ent."), ("041510.KQ", "에스엠"),

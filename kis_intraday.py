@@ -2107,7 +2107,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     label = {"resistance_hold": "초반 고점 돌파 후 지지",
              "vwap_first_pullback": "거래량 가중평균가 회복·첫 눌림 지지"}.get(trigger, "종합평가")
     if impulse_setup:
-        label = "첫 급등 뒤 재돌파·지지"
+        label = ("급락 뒤 회복·고점 돌파 지지" if impulse_setup.get("source") == impulse_watch.RECOVERY_SOURCE
+                 else "첫 급등 뒤 재돌파·지지")
     projection = (forecast["base_price"], label)
     return "buy_signal", (symbol, *metrics, limit, stop, projection)
 
@@ -2171,9 +2172,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
                 allow_resistance_hold=True, theme_observation=symbol in theme_observations
-                                  and theme_observations[symbol].get("source") != impulse_watch.SOURCE,
+                                  and theme_observations[symbol].get("source") not in impulse_watch.RETEST_SOURCES,
                 impulse_setup=(theme_observations[symbol] if
-                               theme_observations.get(symbol, {}).get("source") == impulse_watch.SOURCE
+                               theme_observations.get(symbol, {}).get("source") in impulse_watch.RETEST_SOURCES
                                else None),
                 continuation_watch=theme_observations.get(symbol, {}).get("source")
                                    in {"rank_continuation", "intraday_theme"},
@@ -2971,12 +2972,21 @@ def main():
                 KR_SYMBOL_NAMES[item['symbol']] = item['name']
             active = [code for code in impulse_candidates if code in symbols]
             print(f"KRX 첫 급등 뒤 재돌파 감시: {', '.join(active) or '없음'}", flush=True)
+        if market == "KRX" and len(symbols) < 18:
+            recovery_candidates = impulse_watch.from_file(
+                Path("opening-scan/latest.json"), previous_session.isoformat(), symbols,
+                source=impulse_watch.RECOVERY_SOURCE)
+            for code, item in recovery_candidates.items():
+                symbols.append(code)
+                theme_observations[code] = item
+                KR_SYMBOL_NAMES[item['symbol']] = item['name']
+            print(f"KRX 급락 뒤 회복 감시: {', '.join(recovery_candidates) or '없음'}", flush=True)
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]
             filing_codes = [code for code, item in theme_observations.items() if item.get('source') == FILING_SOURCE]
             theme_codes = [code for code in theme_observations if code not in issuer_codes and code not in filing_codes
-                           and theme_observations[code].get("source") != impulse_watch.SOURCE]
+                           and theme_observations[code].get("source") not in impulse_watch.RETEST_SOURCES]
             if filing_codes:
                 print(f"{market} 주요 공시 관찰(매수 아님): {', '.join(filing_codes)}", flush=True)
             if theme_codes:
