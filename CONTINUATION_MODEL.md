@@ -19,3 +19,14 @@ python continuation_model.py data/ --cutoff YYYY-MM-DD --output continuation-aud
 ## 장중 +8% 별도 검증
 
 장 마감용 모델을 장중에 쓰면 신호 당시에는 알 수 없던 종가와 종일 거래량이 들어간다. 장중 모델을 검증하려면 +8% 최초 관측 시각과 그 시각까지의 ① 동일 구간 거래량과 매수세의 가격 반응, ② 당일·전일 고점 회복과 지지, ③ 시점이 확인된 공시·뉴스 및 같은 테마의 동반 강세, ④ 호가와 비용을 저장해야 한다. 진입가 대비 다음 날 +10%는 장 마감용 모델과 다른 정답이므로 별도로 측정한다.
+
+## 차트 외 근거
+
+종목 분석 답장에는 시장 분위기(확인 가능한 지수·금리·달러·변동성), 증권사 컨센서스, 기사, 공시, 해당 테마의 실제 상승 종목 비율을 별도로 표시한다. 증권사 평균 목표가는 다음 거래일 전망이나 회사의 확정 사실이 아니다. 시각이 없거나 뒤늦게 들어온 자료는 그 이전 시점의 근거로 사용하지 않는다.
+
+리서치 CLI에서 별도 근거를 붙일 수 있다:
+```sh
+python continuation_model.py data/ --cutoff YYYY-MM-DD --output continuation-audit.json \
+  --context-report latest.json --context-symbol 018260.KS --context-at YYYY-MM-DDT16:30:00+09:00
+```
+이 자료는 기존 확률·학습·진입 조건을 바꾸지 않고 `context_review`로만 저장된다.

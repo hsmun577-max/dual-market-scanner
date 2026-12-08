@@ -1,5 +1,5 @@
 """On-demand analysis using the scanner's existing evidence and entry policies."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime
 from functools import lru_cache
@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+import asset_regime
+import continuation_context
 import kis_intraday
 import live_quote
 import scanner
@@ -289,6 +291,8 @@ def render(row, at, entry=None, reason=None):
     if risk:
         lines.append("제외 이유: " + (korean_excerpt(risk.get("title"))
                      or korean_excerpt(risk.get("label")) or "위험 공시 확인"))
+        if context := row.get("continuation_context"):
+            lines.extend(continuation_context.korean_lines(context, korean_excerpt))
         return "\n".join(lines)
 
     reason = reason or (None if ready else entry.get("reason"))
@@ -332,7 +336,16 @@ def render(row, at, entry=None, reason=None):
         lines.append("근거: " + " / ".join(evidence[:2]))
     if not ready and (close := price(values.get("price"))):
         lines.append(f"최근 종가 {close} ({values.get('data_date') or '일자 미확인'})")
+    if context := row.get("continuation_context"):
+        lines.extend(continuation_context.korean_lines(context, korean_excerpt))
     return "\n".join(lines)
+
+
+def _context_result(future):
+    try:
+        return future.result(timeout=8)
+    except (TimeoutError, RuntimeError, requests.RequestException, ValueError, TypeError, KeyError):
+        return None
 
 
 def analyse(query):
@@ -353,8 +366,11 @@ def analyse(query):
         kis_intraday.KR_SYMBOL_NAMES[symbol] = name
     # The sector reading is a whole-market download and does not depend on the company read,
     # so it runs beside it instead of after it (2026-12-01 답장 지연: 한 종목 질문이 3분).
-    quote_pool = ThreadPoolExecutor(max_workers=1)
-    sectors_future = quote_pool.submit(scanner.sector_flow_snapshot, market, now_for(market))
+    quote_pool = ThreadPoolExecutor(max_workers=3)
+    observed_at = now_for(market)
+    sectors_future = quote_pool.submit(scanner.sector_flow_snapshot, market, observed_at)
+    theme_future = quote_pool.submit(continuation_context.theme_for_symbol, market, symbol, observed_at)
+    regime_future = quote_pool.submit(asset_regime.cached_block, observed_at)
     try:
         with timed("company"):
             companies, risks = kis_intraday.company_context("US-late" if overseas else "KRX",
@@ -395,13 +411,18 @@ def analyse(query):
             evidence_pool.shutdown(wait=False, cancel_futures=True)
         row["institutional_flows"] = supply
         row["supply_line"] = share_line(supply)
+        theme = _context_result(theme_future)
+        regime = _context_result(regime_future)
         at = now_for(market)
         with timed("forecast"):
             row["company_forecast"] = build_company_forecast(company, values, values["price"], at,
                 row["risk_evidence"], sectors, supply=supply, consensus=consensus)
         reference = scanner.last_completed_session(market, at).isoformat()
-        import asset_regime
-        report['asset_regime'] = asset_regime.cached_block(at)
+        active_session = live_quote.session_state(market, at) == "open"
+        display_day = continuation_context.localized_day(at, market) if active_session else reference
+        row["continuation_context"] = continuation_context.collect_context(
+            row, at, display_day, regime=regime, snapshots=(theme,), consensus=consensus)
+        report['asset_regime'] = regime or {}
         report["preopen_session"] = next_session(reference, market)
         evaluate_preopen(report, reference, at, market=market)
         plan = row.get("preopen_signal")
