@@ -39,8 +39,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python profile_universe.py --restore
 
-      - name: Load previous full scan
-        if: matrix.source == 'daily'
+      - name: Load previous full scan and confirmed listing venues
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

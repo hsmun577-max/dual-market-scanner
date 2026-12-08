@@ -36,6 +36,7 @@ from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
 import theme_watch
+import surge_continuation
 import issuer_surge_watch
 from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
 
@@ -1631,6 +1632,19 @@ def turnover_quotes(market):
     return list(INTRADAY_RANK_QUOTES.get(market, []))
 
 
+def known_kr_listings():
+    """Resolve the listing venue before adding new local subscription symbols."""
+    listings = {ticker[:6]: ticker for ticker in KR_SYMBOL_NAMES if ticker.endswith(('.KS', '.KQ'))}
+    try:
+        report = json.loads(Path('opening-scan/latest.json').read_text(encoding='utf-8'))
+        listings.update({row['symbol'][:6]: row['symbol'] for row in report['results']
+                         if row.get('market') == 'KR'
+                         and re.fullmatch(r'[0-9]{6}\.(?:KS|KQ)', row.get('symbol') or '')})
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return listings
+
+
 def korean_intraday_leaders(market, app_key, app_secret, watch=None):
     base = "https://openapi.koreainvestment.com:9443"
     auth = requests.post(base + "/oauth2/tokenP", timeout=8, json={
@@ -1657,6 +1671,8 @@ def korean_intraday_leaders(market, app_key, app_secret, watch=None):
     INTRADAY_RANK_QUOTES[market] = turnover_quote_rows(body["output"], market)
     if watch is not None:
         watch.update(theme_watch.rank_watch(body["output"], fund_name=FUND_NAME))
+        watch.update(theme_watch.rank_continuation_watch(
+            body["output"], fund_name=FUND_NAME, listings=known_kr_listings(), exclude=watch))
     dart_key = os.getenv("DART_API_KEY", "").strip()
     catalysts = []
     if dart_key:
@@ -1912,7 +1928,8 @@ def intraday_asset_class(symbol, overseas, company=None):
 
 
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
-                       require_pullback=False, allow_resistance_hold=False, theme_observation=False):
+                       require_pullback=False, allow_resistance_hold=False, theme_observation=False,
+                       continuation_watch=False, enforce_gain_cap=False):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -1927,6 +1944,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     limit = None
     trigger = "vwap_first_pullback" if require_pullback else "breakout_v2"
     company.pop("intraday_entry_rule", None)
+    company.pop("continuation", None)
+    catalyst = {}
     if require_pullback:
         status, metrics, limit = evaluate_first_pullback(
             bars, quote, closes, volume_baseline,
@@ -1969,7 +1988,17 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     if limit is None:
         return "strict_breakout_failed", None
     indicators = company.get('price_indicators') or {}
-    if theme_observation:
+    over_cap = False
+    previous = None
+    if not overseas and (enforce_gain_cap or continuation_watch):
+        previous = last_completed_session(market_code, closes).isoformat()
+        if (not valid_volume_baseline(indicators.get('price')) or indicators.get('data_date') != previous):
+            return "continuation_reference_unverified", None
+        over_cap = surge_continuation.above_gain_cap(max(limit, quote['ask']), indicators['price'])
+    continuation = over_cap or continuation_watch
+    if continuation and (not require_pullback or classify_asset(instrument)[0] != 'stock'):
+        return "continuation_observation_only", None
+    if theme_observation or continuation:
         # This lane is observation by default. Require a fresh, independently confirmed
         # setup around a prior high, not just strength relative to the last close.
         if (not require_pullback or indicators.get('data_date') != last_completed_session(market_code, closes).isoformat()
@@ -1997,6 +2026,12 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     status = context_status(evidence, window, symbol, closes, inverse_market_verified=inverse)
     if status != "supported":
         return status, None
+    continuation_evidence = None
+    if continuation:
+        reason, continuation_evidence = surge_continuation.assess(
+            company, instrument, bars, quote, metrics[0], closes, previous, catalyst)
+        if reason:
+            return reason, None
     applicable = [row for row in evidence if row.get("symbol") in (symbol, "*")
                   and row.get("market") in (window, "*")]
     forecast = build_company_forecast(company, company.get("price_indicators", {}),
@@ -2007,7 +2042,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     from strategy_router import route_strategies, allows
     # Only the verified retest removes the prior-day overheat flag for this setup.
     # Keep the original observations and all market, breakdown and event protections.
-    routing_indicators = dict(indicators, overheated=False) if theme_observation else indicators
+    routing_indicators = dict(indicators, overheated=False) if theme_observation or continuation else indicators
     routing_row = dict(instrument, indicators=routing_indicators,
                        strategy_market_context=company.get('strategy_market_context') or {},
                        nonchart_risk=company.get('nonchart_risk'))
@@ -2040,6 +2075,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         if reason:
             return reason, None
     company["intraday_entry_rule"] = trigger
+    if continuation_evidence:
+        company["continuation"] = continuation_evidence
     label = {"resistance_hold": "초반 고점 돌파 후 지지",
              "vwap_first_pullback": "거래량 가중평균가 회복·첫 눌림 지지"}.get(trigger, "종합평가")
     projection = (forecast["base_price"], label)
@@ -2105,6 +2142,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
                 allow_resistance_hold=True, theme_observation=symbol in theme_observations,
+                continuation_watch=theme_observations.get(symbol, {}).get("source")
+                                   in {"rank_continuation", "intraday_theme"},
+                enforce_gain_cap=True,
             )
             decisions[symbol] = status
             composite_scores[symbol] = (companies or {}).get(symbol, {}).get("forecast", {}).get("composite_score")
@@ -2268,6 +2308,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                               or "vwap_first_pullback",
                 "asset_class": intraday_asset_class(symbol, market == "US", (companies or {}).get(symbol)),
                 "strategy_context": (companies or {}).get(symbol, {}).get('strategy_context'),
+                "continuation": (companies or {}).get(symbol, {}).get("continuation"),
                 "entry_decision": (flags["published"] or {}).get("decisions", {}).get(symbol),
                 # The same clock-slot volume the live decision used, so a replay applies
                 # the operating rule instead of its opening-share fallback.
@@ -2568,6 +2609,13 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     return today_buy.mark_text("\n".join(lines), today_entries)
 
 NO_SIGNAL_REASONS = {
+    "continuation_reference_unverified": "전일 종가 미확인",
+    "continuation_observation_only": "9% 초과 · 관찰",
+    "continuation_evidence_unverified": "익일 강세 판단 자료 미확인",
+    "continuation_liquidity": "익일 예외 거래대금 미달",
+    "continuation_previous_volume": "익일 예외 전일 거래량 미달",
+    "continuation_catalyst_unverified": "익일 강세 재료 미확인",
+    "continuation_demand_unconfirmed": "돌파 뒤 거래량·가격 지지 미확인",
     "theme_entry_evidence_unverified": "테마 관찰 · 종목 자료 미확인",
     "theme_prior_high_unverified": "테마 관찰 · 전고점 미확인",
     "theme_prior_high_not_held": "테마 관찰 · 전고점 지지/진입가 미충족",
@@ -2615,7 +2663,8 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         no_data = {"subscription_failed", "missing_pullback_bars", "missing_quote", "stale_quote",
                    "vwap_unverified", "missing_market", "missing_event",
                    "composite_assessment_incomplete", "historical_volume_unverified", "observation_only",
-                   "theme_entry_evidence_unverified", "theme_prior_high_unverified"}
+                   "theme_entry_evidence_unverified", "theme_prior_high_unverified",
+                   "continuation_reference_unverified", "continuation_evidence_unverified"}
         only_data_gaps = bool(details) and all(status in no_data for status, _ in details)
         line = ("자료 미확인으로 판정 보류" if only_data_gaps else
                 "새로 발송할 매수 신호 없음" if (counts or {}).get("buy_signal") else
@@ -2641,6 +2690,9 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
             levels += f" · 손절 {price(stop)} (−{policy.stop_pct:.0%})"
         lines.extend(["", f"• {instrument['name']} ({ticker})", levels,
                       f"  {reason} · 거래량 {ratio:.1f}배"])
+        overnight = company.get("continuation") or {}
+        if overnight.get("next_session"):
+            lines.append(f"  9% 예외 · 다음 거래일 강세 지속 근거 확인 ({overnight['next_session'][5:]})")
         shown.append({"ticker": ticker, "name": instrument["name"]})
     if len(ready) > 5:
         lines.append(rest_note(len(ready), 5, "종목"))

@@ -8,9 +8,11 @@ from candidate_selection import (
 from research_asset import is_fund
 from supply_flow import number
 from theme_sectors import theme_membership
+from surge_continuation import GAIN_CAP as LEADER_GAIN_CAP
 
 SLOTS = 2
-LEADER_GAIN_CAP = 8
+
+CONTINUATION_SLOTS = 2
 
 
 def opening_watch(report, session):
@@ -70,6 +72,28 @@ def rank_watch(ranks, *, fund_name):
              for theme in themes if len(peers[theme]) >= 2]
     return _take(picks, 'intraday_theme')
 
+
+
+def rank_continuation_watch(ranks, *, fund_name, listings, exclude=()):
+    """Capture above-cap liquid stocks even before company/theme evidence arrives."""
+    choices = []
+    for r in ranks:
+        code = str(r.get('mksc_shrn_iscd') or '')
+        name = str(r.get('hts_kor_isnm') or code)
+        turnover, gain, price = map(lambda k: number(r.get(k)), ('acml_tr_pbmn', 'prdy_ctrt', 'stck_prpr'))
+        if (code not in listings or code in exclude or fund_name.search(name)
+                or instrument_rejection_reason(code, name) or price is None
+                or not meets_price_floor(code, 'KR', price)
+                or turnover is None or turnover < MIN_AVERAGE_TURNOVER['KR']
+                or gain is None or gain <= LEADER_GAIN_CAP):
+            continue
+        choices.append((-turnover, -gain, code, name))
+    picked = {}
+    for _, _, code, name in sorted(choices):
+        picked.setdefault(code, dict(symbol=listings[code], name=name, source='rank_continuation'))
+        if len(picked) >= CONTINUATION_SLOTS:
+            break
+    return picked
 
 def _take(picks, source):
     selected = {}
