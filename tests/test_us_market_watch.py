@@ -1,0 +1,82 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import requests
+
+import us_market_watch as watch
+
+AT = datetime(2026, 12, 8, 9, 2, tzinfo=timezone.utc)
+
+
+def raw(symbol, **overrides):
+    return dict(symb=symbol, last='57.50', rate='+2.5%', tvol='10,000', pbid='57.45',
+                pask='57.50', tamt='575,000', e_ordyn='Y', **overrides)
+
+
+def row(symbol, venue, source='volume_surge'):
+    return watch.parsed_row(raw(symbol), venue, source)
+
+
+def response(rows, continuation=''):
+    return SimpleNamespace(raise_for_status=lambda: None, headers={'tr_cont': continuation},
+                           json=lambda: {'rt_cd': '0', 'output2': rows})
+
+
+def test_nyse_roblox_ranks_and_is_subscribed_with_correct_venue():
+    rows = [row('RBLX', 'NYS'), row('AAQ', 'NAS'), row('XYY', 'AMS')]
+    ranked = watch.screen(rows)
+    fixed = [f'DNASX{i}' for i in range(11)]
+    events = [f'DNYSZ{i}' for i in range(6)]
+    codes = watch.subscriptions(fixed, events, ranked)
+    assert len(codes) == 18 and codes[:11] == fixed
+    assert 'DNYSRBLX' in codes and 'DNASRBLX' not in codes
+    assert 'DAMSXYY' in codes and 'DNASAAQ' in codes
+
+
+def test_screen_targets_100_unique_not_100_subscriptions_and_preserves_venues():
+    ranks = [row(f'A{i}', 'NAS') for i in range(105)]
+    ranks.extend([row('RBLX', 'NYS'), row('XYZ', 'AMS'), row('RBLX', 'NYS', 'gainers')])
+    picked = watch.screen(ranks)
+    assert len(picked) == len({r.symbol for r in picked}) == 100
+    assert {'NAS', 'NYS', 'AMS'} == {r.venue for r in picked}
+    assert len(watch.subscriptions([], [], picked)) == 18
+    assert not watch.screen([row('ABC', 'NAS'), row('ABC', 'NYS')])
+
+
+def test_rank_session_reports_partial_coverage_and_does_not_fabricate_100(monkeypatch):
+    api = Mock()
+    api.post.return_value = SimpleNamespace(raise_for_status=lambda: None,
+                                            json=lambda: {'access_token': 'sample'})
+    calls = []
+
+    def get(url, headers, params, **kw):
+        venue = params['EXCD']
+        calls.append((venue, url.rsplit('/', 1)[-1], headers['tr_cont']))
+        if venue == 'AMS':
+            raise requests.Timeout()
+        if venue == 'NYS' and headers['tr_cont'] == 'N':
+            return response([raw('SLB')])
+        return response([raw('RBLX' if venue == 'NYS' else 'MSFT')],
+                        'M' if venue == 'NYS' and url.endswith('volume-surge') else '')
+
+    api.get.side_effect = get
+    monkeypatch.setattr(watch, 'sleep', lambda x: None)
+    rows, result = watch.fetch('key', 'secret', AT, request_session=api)
+    assert result['target'] == 100 and result['scanned'] == 3
+    assert result['venues']['NYS']['selected'] == 2
+    assert result['venues']['AMS']['pages'] == 0
+    assert result['venues']['AMS']['gaps'] == 3
+    assert ('NYS', 'volume-surge', 'N') in calls
+    assert 'DNYSRBLX' in [r.code for r in rows]
+
+
+def test_stale_or_absent_rank_quote_never_supplied_as_entry():
+    values = raw('RBLX')
+    values.update(last='nan')
+    assert watch.parsed_row(values, 'NYS', 'volume_surge') is None
+    values = raw('RBLX') | {'pbid': '', 'pask': ''}
+    observations = watch.screen([watch.parsed_row(values, 'NYS', 'volume_surge')])
+    assert len(observations) == 1 and observations[0].spread_pct is None
+    # Ranking only emits identifiers: market, price freshness and execution gates remain separate.
+    assert watch.subscriptions([], [], observations) == ['DNYSRBLX']
