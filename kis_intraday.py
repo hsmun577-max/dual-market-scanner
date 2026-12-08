@@ -2866,9 +2866,19 @@ def start_intraday_theme_request(market, opens, destination):
             if delay > 0:
                 sleep(delay)
         try:
+            business_links = ()
+            if market in ('KRX', 'NXT'):
+                try:
+                    from thematic_evidence import valid
+                    source = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8"))
+                    business_links = valid((source.get("business_theme_links") or {}).get("verified"),
+                                           datetime.now(opens.tzinfo))
+                except (OSError, ValueError, TypeError):
+                    pass
             snapshot = theme_sector_snapshot(market, datetime.now(opens.tzinfo),
                                              mode="intraday" if regular else "previous",
-                                             with_news=False, extra_quotes=turnover_quotes(market))
+                                             with_news=False, extra_quotes=turnover_quotes(market),
+                                             **({"business_links": business_links} if business_links else {}))
             destination["themes"] = snapshot
         except Exception as exc:
             print(f"{market} 테마 참고자료 조회 실패 ({type(exc).__name__})", flush=True)

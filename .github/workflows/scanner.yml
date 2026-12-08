@@ -46,6 +46,13 @@ jobs:
           key: issuer-profiles-v1-${{ github.run_id }}
           restore-keys: issuer-profiles-v1-
 
+      - name: Restore verified theme evidence
+        uses: actions/cache@v4
+        with:
+          path: reports/theme-business-cache.json
+          key: business-theme-v1-${{ github.run_id }}
+          restore-keys: business-theme-v1-
+
       - name: Restore full issuer exposure index
         env:
           GH_TOKEN: ${{ github.token }}

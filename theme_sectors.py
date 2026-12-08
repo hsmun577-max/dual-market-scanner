@@ -289,14 +289,27 @@ ISSUE_UNCONFIRMED = "이슈: 뉴스 미확인"
 _HEADLINE_CACHE = {}
 
 
-def theme_membership(market):
+def themes_for(market, business_links=()):
+    """Add only verified operating-company links, preserving every static member."""
+    themes = THEME_UNIVERSE[market]
+    if market != 'KR' or not business_links:
+        return themes
+    extra = {}
+    for row in business_links:
+        extra.setdefault(row['theme'], {}).setdefault(row['symbol'], row['name'])
+    return tuple((name, (*members, *((symbol, label) for symbol, label in extra.get(name, {}).items()
+                                     if symbol not in dict(members))))
+                 for name, members in themes)
+
+
+def theme_membership(market, business_links=()):
     """종목코드 → 그 종목이 속한 테마 이름들. 한 종목이 여러 테마에 속할 수 있다.
 
     2026-11-26 지시(증권사 화면은 한 종목을 여러 섹터에 중복으로 넣는다)에 따라 테마 정의는
     종목 중복을 허용한다. 집계는 테마별 자기 구성종목만 보므로 중복이 등락률·거래대금을
     두 번 더하지 않고, 어느 테마가 같은 종목을 공유하는지는 여기서 확인한다.
     """
-    themes = THEME_UNIVERSE["US" if str(market).upper().startswith("US") else "KR"]
+    themes = themes_for("US" if str(market).upper().startswith("US") else "KR", business_links)
     membership = {}
     for name, members in themes:
         for member in members:
@@ -304,7 +317,7 @@ def theme_membership(market):
     return {symbol: tuple(names) for symbol, names in membership.items()}
 
 
-def outside_basket_quotes(results, market, limit=12):
+def outside_basket_quotes(results, market, limit=12, business_links=()):
     """고정 테마 바스켓에 없는 종목의 당일 거래대금·등락 지표(동적 클러스터 입력).
 
     스캔 결과(`scanner.scan_market`의 지표)에서 거래대금(종가×거래량)과 20일 평균 배수를
@@ -312,7 +325,7 @@ def outside_basket_quotes(results, market, limit=12):
     테마 집계에는 들어가지 않고 동적 클러스터의 후보로만 쓰인다.
     """
     market = "US" if str(market).upper().startswith("US") else "KR"
-    basket = theme_membership(market)
+    basket = theme_membership(market, business_links)
     quotes = []
     for row in results or []:
         if row.get("market") != market or row.get("asset_type") not in ("stock_or_etf", "stock"):
@@ -846,7 +859,7 @@ def session_progress(now, market):
 
 
 def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
-                          headlines=None, with_news=True, mode=None, extra_quotes=None):
+                          headlines=None, with_news=True, mode=None, extra_quotes=None, business_links=()):
     """한 시장의 세부 테마 스냅샷. 시세가 없으면 지어내지 않고 error로 남긴다.
 
     `mode`는 어느 세션을 읽을지 정한다.
@@ -865,7 +878,9 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
     live = (mode == "intraday") if mode else (session_progress(now, market) is not None)
     if mode == "previous":
         live = False
-    themes = THEME_UNIVERSE[market]
+    from thematic_evidence import valid
+    business_links = valid(business_links, now) if now.utcoffset() is not None else ()
+    themes = themes_for(market, business_links)
     symbols = [member[0] for _, members in themes for member in members]
     benchmark = BENCHMARK_SYMBOLS[market]
     snapshot = dict(market=market, benchmark=benchmark, benchmark_return_pct=None,
@@ -875,7 +890,7 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
                     excluded=[], missing_price_data=[], unaligned=[], error=None, checked_at=now.isoformat(),
                     dynamic_clusters=[], outside_quotes=0, early_theme_watch=None,
                     # 한 종목이 여러 테마에 속하는 공유 종목 수(중복 허용의 가시화).
-                    shared_members=sum(1 for names in theme_membership(market).values()
+                    shared_members=sum(1 for names in theme_membership(market, business_links).values()
                                        if len(names) > 1))
     try:
         prices = _download(list(dict.fromkeys([*symbols, benchmark])), market, downloader)
