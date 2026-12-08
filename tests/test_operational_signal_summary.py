@@ -144,3 +144,42 @@ def test_theme_watch_requires_a_fresh_prior_high_retest_and_preserves_risk_contr
         company['filing_status'] = 'unavailable'
         assert k.evaluate_candidate(*args, prior_highs=(10000,), **options) == (
             'theme_entry_evidence_unverified', None)
+
+
+def test_over_nine_is_not_a_buy_without_a_fresh_next_session_continuation_setup():
+    from surge_continuation import above_gain_cap
+
+    assert not above_gain_cap(10900, 10000)
+    assert above_gain_cap(10901, 10000)
+    bars, quote, context, company = sample()
+    company['price_indicators'].update(
+        price=9100, data_date='2026-11-23', average_turnover_20d=8e9,
+        volume=600_000, volume_ratio=1.5, ma20=8900, ma60=8700,
+        return_5d=.05, return_20d=.10, relative_strength=.03)
+    company['filing_status'] = 'checked'
+    base = (bars, quote, AT, 'KRX', '005930', context, False)
+    opts = dict(company=company, volume_baseline=100, require_pullback=True,
+                allow_resistance_hold=True, enforce_gain_cap=True, prior_highs=(10000,))
+    catalyst = dict(eligible=True, kind='contract', source='https://dart.fss.or.kr/verified',
+                    observed_at=(AT-timedelta(hours=1)).isoformat())
+    with patch.object(k, 'build_company_forecast', return_value=dict(composite_score=75, base_price=10700)), \
+         patch('catalyst_track.confirmed_catalyst', return_value={}) as confirmed:
+        assert k.evaluate_candidate(*base, **opts) == ('continuation_catalyst_unverified', None)
+        confirmed.return_value = catalyst
+        assert k.evaluate_candidate(*base, **opts)[0] == 'buy_signal'
+        assert company['continuation']['next_session'] == '2026-11-25'
+        assert not company['continuation']['probability_calibrated']
+        assert k.evaluate_candidate(*base, **{**opts, 'volume_baseline': None}) == (
+            'historical_volume_unverified', None)
+        confirmed.return_value = dict(catalyst, observed_at=(AT-timedelta(days=2)).isoformat())
+        assert k.evaluate_candidate(*base, **opts) == ('continuation_catalyst_unverified', None)
+        assert 'continuation' not in company
+        confirmed.return_value = catalyst
+        company['price_indicators']['volume_ratio'] = 1.19
+        assert k.evaluate_candidate(*base, **opts) == ('continuation_previous_volume', None)
+        company['price_indicators']['volume_ratio'] = 1.5
+        company['price_indicators']['average_turnover_20d'] = 3.99e9
+        assert k.evaluate_candidate(*base, **opts) == ('continuation_liquidity', None)
+        company['price_indicators']['average_turnover_20d'] = 8e9
+        bars[4]['volume'] = 75
+        assert k.evaluate_candidate(*base, **opts) == ('continuation_demand_unconfirmed', None)
