@@ -822,10 +822,13 @@ def scan_market(market, tickers, benchmark, names=None, prices=None, *,
                 indicators["price"], policy=exit_policy_for(result)
             )
             if market == "KR" and result["asset_type"] == "stock_or_etf":
-                from impulse_watch import pattern
+                from impulse_watch import pattern, recovery_pattern
                 impulse = pattern(data)
                 if impulse:
                     result["impulse_retest"] = impulse
+                recovery = recovery_pattern(data)
+                if recovery:
+                    result["recovery_retest"] = recovery
             result["selection_filter"] = candidate_rejection_reason(result, market) or "eligible"
             results.append(result)
             if prices is None:
@@ -1837,11 +1840,14 @@ def brief_preopen_message(report, market=None):
     if issuer_watch:
         lines.extend(["", *issuer_watch])
     if market != 'US':
-        from impulse_watch import lines as impulse_lines
+        from impulse_watch import RECOVERY_SOURCE, lines as impulse_lines
         scan_session = (report.get('buy_evaluation_by_market') or {}).get('KR', {}).get('previous_session')
+        recovery = impulse_lines(report, scan_session, source=RECOVERY_SOURCE)
         impulse = impulse_lines(report, scan_session)
         if impulse:
             lines.extend(["", *impulse])
+        if recovery:
+            lines.extend(["", *recovery])
     if market != 'US':
         from issuer_catalyst_discovery import filing_watch_lines
         official_watch = filing_watch_lines(report.get('results', ()))
@@ -1958,11 +1964,14 @@ def detailed_telegram_message(report):
         context_lines.extend(["", *new_issuer_watch])
     issuer_lines = format_issuer_catalysts(report.get('issuer_catalyst_discovery') or {}, market)
     if market != 'US':
-        from impulse_watch import lines as impulse_lines
+        from impulse_watch import RECOVERY_SOURCE, lines as impulse_lines
         scan_session = (report.get('buy_evaluation_by_market') or {}).get('KR', {}).get('previous_session')
+        recovery = impulse_lines(report, scan_session, source=RECOVERY_SOURCE)
         impulse = impulse_lines(report, scan_session)
         if impulse:
             context_lines.extend(["", *impulse])
+        if recovery:
+            context_lines.extend(["", *recovery])
     if market != 'US':
         from issuer_catalyst_discovery import filing_watch_lines
         issuer_lines.extend(filing_watch_lines(report.get('results', ())))
