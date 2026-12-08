@@ -859,7 +859,7 @@ def session_progress(now, market):
 
 
 def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
-                          headlines=None, with_news=True, mode=None, extra_quotes=None, business_links=()):
+                          headlines=None, with_news=True, mode=None, extra_quotes=None, business_links=(), focus_symbol=None):
     """한 시장의 세부 테마 스냅샷. 시세가 없으면 지어내지 않고 error로 남긴다.
 
     `mode`는 어느 세션을 읽을지 정한다.
@@ -881,6 +881,9 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
     from thematic_evidence import valid
     business_links = valid(business_links, now) if now.utcoffset() is not None else ()
     themes = themes_for(market, business_links)
+    if focus_symbol:
+        themes = [(name, members) for name, members in themes
+                  if any(member[0] == focus_symbol for member in members)]
     symbols = [member[0] for _, members in themes for member in members]
     benchmark = BENCHMARK_SYMBOLS[market]
     snapshot = dict(market=market, benchmark=benchmark, benchmark_return_pct=None,

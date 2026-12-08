@@ -208,7 +208,13 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--cutoff", required=True, help="Last verified completed KRX date, YYYY-MM-DD")
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--context-report", type=Path, help="Optional scanner latest.json for non-chart evidence")
+    parser.add_argument("--context-symbol", help="KR listing symbol, e.g. 018260.KS")
+    parser.add_argument("--context-at", help="Timezone-aware time the source report was available")
     args = parser.parse_args()
+    if any((args.context_report, args.context_symbol, args.context_at)) and not all(
+            (args.context_report, args.context_symbol, args.context_at)):
+        parser.error("--context-report, --context-symbol and --context-at must be supplied together")
     roster = json.loads((args.directory/"roster.json").read_text())
     benchmarks = {suffix: read_bars(args.directory/(ticker+".json"))
                   for suffix,ticker in ((".KS","^KS11"),(".KQ","^KQ11"))}
@@ -235,6 +241,23 @@ def main():
                                "Daily close, not intraday 8% decision or live fills",
                                "No point-in-time corporate filings, themes, or order book in training",
                                "Price prediction task, not strategy P&L"])
+    if args.context_report:
+        from continuation_context import collect_context, localized_day
+        from datetime import datetime
+        stamp = datetime.fromisoformat(args.context_at.replace("Z", "+00:00"))
+        if stamp.utcoffset() is None or localized_day(stamp, "KR").isoformat() < args.cutoff:
+            parser.error("Context time must have a timezone and cannot predate the model cutoff")
+        scan = json.loads(args.context_report.read_text(encoding="utf-8-sig"))
+        generated = datetime.fromisoformat(scan["generated_at"].replace("Z", "+00:00"))
+        if generated.utcoffset() is None or generated > stamp:
+            parser.error("Context report is later than context time")
+        row = next((r for r in scan.get("results", ()) if r.get("symbol") == args.context_symbol
+                    and r.get("market") == "KR"), None)
+        report["context_review"] = (collect_context(
+            row, stamp, args.cutoff, regime=scan.get("asset_regime"),
+            snapshots=scan.get("theme_sectors") or (),
+            consensus=(row.get("company_forecast") or {}).get("analyst_consensus"))
+            if row else {"status": "symbol_missing", "actionable": False})
     args.output.write_text(json.dumps(report,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
 
 
