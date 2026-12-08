@@ -183,3 +183,29 @@ def test_over_nine_is_not_a_buy_without_a_fresh_next_session_continuation_setup(
         company['price_indicators']['average_turnover_20d'] = 8e9
         bars[4]['volume'] = 75
         assert k.evaluate_candidate(*base, **opts) == ('continuation_demand_unconfirmed', None)
+
+
+def test_impulse_route_requires_live_retest_and_does_not_override_nine_percent_gate():
+    bars, quote, context, company = sample()
+    company['price_indicators'].update(
+        price=9900, data_date='2026-11-23', average_turnover_20d=8e9, overheated=True,
+        volume=600_000, volume_ratio=.6, ma20=8900, ma60=9100,
+        return_5d=.05, return_20d=.10, relative_strength=.03)
+    company['filing_status'] = 'checked'
+    args = (bars, quote, AT, 'KRX', '005930', context, False)
+    opts = dict(company=company, volume_baseline=100, require_pullback=True,
+                allow_resistance_hold=True, enforce_gain_cap=True,
+                impulse_setup={'trigger': 10000, 'reference_close': 9900})
+    with patch.object(k, 'build_company_forecast', return_value=dict(composite_score=75, base_price=10700)), \
+         patch('catalyst_track.confirmed_catalyst', return_value={}):
+        status, row = k.evaluate_candidate(*args, **opts)
+        assert status == 'buy_signal' and '재돌파' in row[-1][1]
+        assert k.evaluate_candidate(*args, **{**opts, 'volume_baseline': 480})[1] is None
+        assert k.evaluate_candidate(*args, **{**opts, 'impulse_setup': {
+            'trigger': 10030, 'reference_close': 9900}}) == ('impulse_retest_unconfirmed', None)
+        company['price_indicators']['average_turnover_20d'] = 3.99e9
+        assert k.evaluate_candidate(*args, **opts) == ('impulse_liquidity', None)
+        company['price_indicators'].update(price=9100, average_turnover_20d=8e9, volume_ratio=1.5)
+        opts['impulse_setup']['reference_close'] = 9100
+        assert k.evaluate_candidate(*args, prior_highs=(10000,), **opts) == (
+            'continuation_catalyst_unverified', None)

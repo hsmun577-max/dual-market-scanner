@@ -38,6 +38,8 @@ import today_buy
 import theme_watch
 import surge_continuation
 import issuer_surge_watch
+import impulse_watch
+from candidate_selection import liquidity_rejection_reason
 from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
 
 OBSERVATION_ONLY_SOURCES = frozenset({issuer_surge_watch.SOURCE, FILING_SOURCE})
@@ -1929,7 +1931,7 @@ def intraday_asset_class(symbol, overseas, company=None):
 
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
                        require_pullback=False, allow_resistance_hold=False, theme_observation=False,
-                       continuation_watch=False, enforce_gain_cap=False):
+                       continuation_watch=False, enforce_gain_cap=False, impulse_setup=None):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -1998,6 +2000,31 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     continuation = over_cap or continuation_watch
     if continuation and (not require_pullback or classify_asset(instrument)[0] != 'stock'):
         return "continuation_observation_only", None
+    if impulse_setup:
+        if (overseas or not require_pullback or classify_asset(instrument)[0] != 'stock'
+                or indicators.get('data_date') != previous
+                or company.get('filing_status') != 'checked'
+                or company.get('nonchart_risk') or indicators.get('breakdown')):
+            return "impulse_evidence_unverified", None
+        if liquidity_rejection_reason(dict(instrument, indicators=indicators), "KR"):
+            return "impulse_liquidity", None
+        if metrics[0] < 2:
+            return "impulse_volume_unconfirmed", None
+        reference = impulse_setup.get('reference_close')
+        anchor = impulse_setup.get('trigger')
+        if (not valid_volume_baseline(reference) or not valid_volume_baseline(anchor)
+                or abs(reference / indicators['price'] - 1) > .005):
+            return "impulse_evidence_unverified", None
+        # Use the impulse/pause high for this setup. For >9% the independent
+        # 20-day high and fresh overnight catalyst checks still apply below.
+        if not continuation:
+            cap = floor_order_price(Decimal(str(anchor)) *
+                                    (1 + Decimal(str(MAX_BREAKOUT_EXTENSION))), overseas=False)
+            if (bars[2]['close'] <= anchor
+                    or min(bars[3]['low'], bars[4]['low'], quote['bid']) < anchor
+                    or quote['ask'] > cap):
+                return "impulse_retest_unconfirmed", None
+            limit = min(limit, cap)
     if theme_observation or continuation:
         # This lane is observation by default. Require a fresh, independently confirmed
         # setup around a prior high, not just strength relative to the last close.
@@ -2042,7 +2069,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     from strategy_router import route_strategies, allows
     # Only the verified retest removes the prior-day overheat flag for this setup.
     # Keep the original observations and all market, breakdown and event protections.
-    routing_indicators = dict(indicators, overheated=False) if theme_observation or continuation else indicators
+    routing_indicators = dict(indicators, overheated=False) if theme_observation or continuation or impulse_setup else indicators
     routing_row = dict(instrument, indicators=routing_indicators,
                        strategy_market_context=company.get('strategy_market_context') or {},
                        nonchart_risk=company.get('nonchart_risk'))
@@ -2079,6 +2106,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         company["continuation"] = continuation_evidence
     label = {"resistance_hold": "초반 고점 돌파 후 지지",
              "vwap_first_pullback": "거래량 가중평균가 회복·첫 눌림 지지"}.get(trigger, "종합평가")
+    if impulse_setup:
+        label = "첫 급등 뒤 재돌파·지지"
     projection = (forecast["base_price"], label)
     return "buy_signal", (symbol, *metrics, limit, stop, projection)
 
@@ -2141,7 +2170,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 company=(companies or {}).get(symbol),
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
-                allow_resistance_hold=True, theme_observation=symbol in theme_observations,
+                allow_resistance_hold=True, theme_observation=symbol in theme_observations
+                                  and theme_observations[symbol].get("source") != impulse_watch.SOURCE,
+                impulse_setup=(theme_observations[symbol] if
+                               theme_observations.get(symbol, {}).get("source") == impulse_watch.SOURCE
+                               else None),
                 continuation_watch=theme_observations.get(symbol, {}).get("source")
                                    in {"rank_continuation", "intraday_theme"},
                 enforce_gain_cap=True,
@@ -2609,6 +2642,10 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     return today_buy.mark_text("\n".join(lines), today_entries)
 
 NO_SIGNAL_REASONS = {
+    "impulse_evidence_unverified": "재돌파용 시세·공시 미확인",
+    "impulse_liquidity": "재돌파 거래대금 미달",
+    "impulse_volume_unconfirmed": "재돌파 동시간대 거래량 미달",
+    "impulse_retest_unconfirmed": "최근 급등 고점 돌파·지지 미확인",
     "continuation_reference_unverified": "전일 종가 미확인",
     "continuation_observation_only": "9% 초과 · 관찰",
     "continuation_evidence_unverified": "익일 강세 판단 자료 미확인",
@@ -2923,11 +2960,23 @@ def main():
             if code not in symbols and len(symbols) < 18:
                 symbols.append(code)
                 theme_observations[code] = item
+        if market == "KRX" and len(symbols) < 18:
+            impulse_candidates = impulse_watch.from_file(
+                Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
+            for code, item in impulse_candidates.items():
+                if len(symbols) >= 18:
+                    break
+                symbols.append(code)
+                theme_observations[code] = item
+                KR_SYMBOL_NAMES[item['symbol']] = item['name']
+            active = [code for code in impulse_candidates if code in symbols]
+            print(f"KRX 첫 급등 뒤 재돌파 감시: {', '.join(active) or '없음'}", flush=True)
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]
             filing_codes = [code for code, item in theme_observations.items() if item.get('source') == FILING_SOURCE]
-            theme_codes = [code for code in theme_observations if code not in issuer_codes and code not in filing_codes]
+            theme_codes = [code for code in theme_observations if code not in issuer_codes and code not in filing_codes
+                           and theme_observations[code].get("source") != impulse_watch.SOURCE]
             if filing_codes:
                 print(f"{market} 주요 공시 관찰(매수 아님): {', '.join(filing_codes)}", flush=True)
             if theme_codes:
