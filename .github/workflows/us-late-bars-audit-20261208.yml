@@ -1,0 +1,46 @@
+name: US December 8 five-minute coverage audit
+on:
+  push:
+    branches: ['diag/us-late-bars-20261208']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Compare KIS archived minute data on each venue (read only)
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: |
+          python -u - <<'PY'
+          import collections, os, requests
+          url='https://openapi.koreainvestment.com:9443'
+          k,s=os.environ['KIS_APP_KEY'],os.environ['KIS_APP_SECRET']
+          ar=requests.post(url+'/oauth2/tokenP',json=dict(grant_type='client_credentials',appkey=k,appsecret=s),timeout=8)
+          ar.raise_for_status()
+          headers=dict(authorization='Bearer '+ar.json()['access_token'],appkey=k,appsecret=s,custtype='P',tr_id='HHDFS76950200',tr_cont='N')
+          for sym, venues in [('SOXS',['NAS','AMS','NYS']),('SPXS',['NAS','AMS','NYS']),('MAT',['NAS']),('BILZ',['AMS','NYS']),('JPST',['AMS','NYS']),('NVDA',['NAS'])]:
+              for venue in venues:
+                  try:
+                      r=requests.get(url+'/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice',headers=headers,
+                         params=dict(AUTH='',EXCD=venue,SYMB=sym,NMIN='1',PINC='1',NEXT='1',NREC='120',FILL='',KEYB='20261208084500'),timeout=8)
+                      b=r.json()
+                      bars=collections.Counter()
+                      dates=set(); minutes=set()
+                      for row in b.get('output2') or []:
+                          d,t=row.get('xymd',''),row.get('xhms','')
+                          dates.add(d)
+                          if d!='20261208' or not ('082000'<=t<'084500') or t in minutes: continue
+                          minutes.add(t)
+                          value=int(str(row.get('evol') or 0).replace(',',''))
+                          if value>0: bars[t[:2]+str(int(t[2:4])//5*5).zfill(2)]+=value
+                      print('CHECK_BARS',sym,venue,r.status_code,b.get('rt_cd'), b.get('msg_cd'),len(b.get('output2') or []),len(minutes),dict(sorted(bars.items())),sorted(dates))
+                  except Exception as e: print('CHECK_BARS',sym,venue,type(e).__name__)
+          PY
