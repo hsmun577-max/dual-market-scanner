@@ -37,6 +37,7 @@ from plan_rule import block_rule, shared_parts
 import today_buy
 import theme_watch
 import us_market_watch
+import us_premarket_volume
 import surge_continuation
 import issuer_surge_watch
 import impulse_watch
@@ -3029,7 +3030,9 @@ def main():
 
         if symbols:
             resistance = prior_resistance(entry_symbols, previous_session, overseas)
-            history = volume_history(entry_symbols, overseas) if entry_symbols and market != "NXT" else None
+            premarket_volume = market in {"US-early", "US-late"}
+            history = (volume_history(entry_symbols, overseas)
+                       if entry_symbols and market != "NXT" and not premarket_volume else None)
             def refresh_companies():
                 checked_at = datetime.now(local_zone)
                 sector_snapshot["rows"] = sector_flow_snapshot("US" if overseas else "KR", checked_at)
@@ -3066,6 +3069,10 @@ def main():
             baseline = {}
             if market == "NXT":
                 start_nxt_volume_history(symbols, opens, baseline)
+            elif premarket_volume and entry_symbols:
+                us_premarket_volume.start_history(
+                    entry_symbols, opens, calendar, previous_session, baseline,
+                    sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS)
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations))
