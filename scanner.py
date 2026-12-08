@@ -849,7 +849,7 @@ def rank_korean_candidates(candidates, limit=5):
     """Keep the public domestic selector on the shared market eligibility rules."""
     return rank_market_candidates(candidates, "KR", limit)
 
-def prepare_selected_analysis(report):
+def prepare_selected_analysis(report, *, persist_business_themes=False):
     """Fetch evidence for the actual daily alert candidates before saving and sending."""
     from kis_intraday import company_context, KR_SYMBOL_NAMES as context_kr_names, US_SYMBOL_NAMES as context_us_names
     from economic_graph import load_profiles, discover, select_analysis_candidates
@@ -1072,6 +1072,15 @@ def prepare_selected_analysis(report):
         except Exception as exc:
             report['issuer_surge_watch'] = {'items': [], 'error': type(exc).__name__}
             print('Issuer surge watch unavailable (' + type(exc).__name__ + ')')
+    if report.get('full_market_scan') and any(row['market'] == 'KR' for row in report['results']):
+        try:
+            from thematic_evidence import collect
+            block = collect(report, datetime.now(timezone.utc),
+                            persist=persist_business_themes)
+            print(f"BUSINESS_THEMES requested={block['requested']} checked={block['checked']} "
+                  f"verified={len(block['verified'])} unavailable={block['unavailable']}", flush=True)
+        except Exception as exc:
+            print(f"Business theme evidence unavailable ({type(exc).__name__})", flush=True)
     # The message names conditions plans and watch names, so read their live quote once
     # here (bounded per market). A closed session or a missing credential is recorded, not
     # raised: the scan and the alert go out either way.
@@ -1853,6 +1862,11 @@ def brief_preopen_message(report, market=None):
         official_watch = filing_watch_lines(report.get('results', ()))
         if official_watch:
             lines.extend(["", *official_watch])
+    if market != 'US':
+        from thematic_evidence import render
+        business = render(report.get('business_theme_links'))
+        if business:
+            lines.extend(["", *business])
     lines.extend(["", *market_reference_lines(report.get("asset_regime"), report.get("theme_sectors"), market)])
     return "\n".join(today_buy.mark_lines(lines, entries))
 
@@ -1977,6 +1991,11 @@ def detailed_telegram_message(report):
         issuer_lines.extend(filing_watch_lines(report.get('results', ())))
     if issuer_lines:
         context_lines.extend(['', *issuer_lines])
+    if market != 'US':
+        from thematic_evidence import render
+        business = render(report.get('business_theme_links'))
+        if business:
+            context_lines.extend(["", *business])
     from bearish_watch import format_block as format_bearish_watch
     bearish_lines = format_bearish_watch(report.get('bearish_watch'), market)
     if bearish_lines:
@@ -2307,6 +2326,8 @@ def main():
             row for market, zone in (("KR", "Asia/Seoul"), ("US", "America/New_York"))
             for row in sector_flow_snapshot(market, checked.astimezone(ZoneInfo(zone)))
         ]
+        from thematic_evidence import from_cache
+        known_business_themes = from_cache(checked)
         report["theme_sectors"] = []
         for market, zone in (("KR", "Asia/Seoul"), ("US", "America/New_York")):
             try:
@@ -2314,10 +2335,12 @@ def main():
                 # 후보로 넘긴다. 새 API를 부르지 않고, 테마 순위에는 끼지 않는다.
                 report["theme_sectors"].append(
                     theme_sector_snapshot(market, checked.astimezone(ZoneInfo(zone)),
-                                          extra_quotes=outside_basket_quotes(report["results"], market)))
+                                          extra_quotes=outside_basket_quotes(
+                                              report["results"], market, business_links=known_business_themes),
+                                          business_links=known_business_themes))
             except Exception as exc:  # 테마 집계 실패가 전체 리포트를 막지 않는다
                 print(f"{market} theme sectors unavailable ({type(exc).__name__})")
-        prepare_selected_analysis(report)
+        prepare_selected_analysis(report, persist_business_themes=True)
 
     import bearish_watch
     bearish_watch.attach(report, last_completed_session("US", datetime.now(timezone.utc)).isoformat())
