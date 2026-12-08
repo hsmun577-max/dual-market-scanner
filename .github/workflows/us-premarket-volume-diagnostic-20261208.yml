@@ -1,0 +1,55 @@
+name: US premarket volume source diagnostic
+on:
+  push:
+    branches: ['diag/us-premarket-volume-20261208']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Check historical chart coverage (read only)
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: |
+          python -u - <<'PY'
+          import collections, datetime as dt, os, requests, time
+          from industry_flow import Client
+          url = 'https://openapi.koreainvestment.com:9443/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice'
+          headers = dict(Client().headers, tr_id='HHDFS76950200')
+          for venue, symbol in [('NYS','RBLX'),('NAS','NVDA'),('NAS','TSLA')]:
+              for day in ['20261207','20261204','20261203','20261202','20261201']:
+                  p = dict(AUTH='', EXCD=venue, SYMB=symbol, NMIN='1', PINC='1',
+                           NEXT='1', NREC='120', FILL='', KEYB=day+'093000')
+                  for cont in ('N', ''):
+                      try:
+                          time.sleep(.25)
+                          res = requests.get(url, headers=dict(headers,tr_cont=cont), params=p, timeout=8)
+                          j = res.json()
+                      except (requests.RequestException, ValueError) as e:
+                          print('SCAN_TEST',symbol,day,cont,type(e).__name__)
+                          continue
+                      rows = j.get('output2') or []
+                      if not isinstance(rows,list): rows=[]
+                      dates = sorted({str(r.get('xymd','')) for r in rows if r.get('xymd')})
+                      volumes = collections.defaultdict(float)
+                      for r in rows:
+                          day_at, clock = str(r.get('xymd','')), str(r.get('xhms',''))
+                          if day_at != day or not (len(clock)==6 and clock.isdigit()): continue
+                          try: vol = float(str(r.get('evol', '')).replace(',',''))
+                          except ValueError: continue
+                          if not ('040000' <= clock < '093000' and vol > 0): continue
+                          minute=int(clock[2:4])
+                          volumes[clock[:2]+f'{minute//5*5:02d}'] += vol
+                      print('SCAN_TEST',symbol,day,cont or '-',res.status_code,j.get('rt_cd'), j.get('msg_cd'),
+                            len(rows),dates, 'pre_positive_slots',len(volumes),
+                            'selected', {s:volumes[s] for s in ('0410','0415','0830','0900')})
+                      if volumes: break
+          PY
