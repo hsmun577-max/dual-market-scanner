@@ -30,3 +30,5 @@ python continuation_model.py data/ --cutoff YYYY-MM-DD --output continuation-aud
   --context-report latest.json --context-symbol 018260.KS --context-at YYYY-MM-DDT16:30:00+09:00
 ```
 이 자료는 기존 확률·학습·진입 조건을 바꾸지 않고 `context_review`로만 저장된다.
+
+종목 답장의 테마 수치는 분석 대상 종목을 제외한 동종목 구성원만 계산한다. 같은 거래일에 최소 2종목과 구성원의 절반 이상을 확인한 경우에만 평균과 상승 종목 수를 표시한다. 일반 시장 전체 테마 순위는 그대로다. 원본이 시장 전체 테마 평균만 제공하면 독립적인 동반 흐름은 미확인으로 둔다.
