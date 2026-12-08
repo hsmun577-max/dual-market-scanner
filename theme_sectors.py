@@ -967,6 +967,13 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
                      if snapshot.get("benchmark_aligned") else None)
     aggregate = theme_rows(market, themes, metrics, excess_return,
                            session_progress=progress if intraday_now else None)
+    if focus_symbol:
+        other_members = [(name, [m for m in members if m[0] != focus_symbol])
+                         for name, members in themes]
+        snapshot["peer_excluded_symbol"] = focus_symbol
+        snapshot["peer_rows"] = theme_rows(
+            market, other_members, metrics, excess_return,
+            session_progress=progress if intraday_now else None)
     ranked = rank_theme_sectors(
         aggregate, limit, weights=INTRADAY_LEADERSHIP_WEIGHTS if intraday_now else LEADERSHIP_WEIGHTS)
     # Screen the whole aligned theme universe, not just the reported leaders.

@@ -16,7 +16,9 @@ CLAIMS = [
 ]
 THEME = {"market":"KR","checked_at":OLD,"data_date":DAY,"benchmark_date":DAY,
          "benchmark_aligned":True,"benchmark":"^KS11","benchmark_return_pct":1.,
-         "rows":[{"name":"보안","return_pct":4.2,"total":4,"up":3,"data_date":DAY,"symbols":[SYMBOL]}]}
+         "peer_excluded_symbol": SYMBOL,
+         "peer_rows":[{"name":"보안","return_pct":4.2,"total":4,"declared":5,"up":3,"data_date":DAY,
+                       "symbols":["064400.KS","263860.KQ","053300.KQ","356680.KQ"]}]}
 REGIME = {"observed_at":OLD,"sentiment":{"summary":"신중 · 이슈: 검증 안 된 주장","evidence":["VIX"]}}
 ANALYST = {"status":"measured","as_of":DAY,"target_price":310000.,"observed_at":OLD,"source":"Naver"}
 
@@ -73,3 +75,35 @@ def test_actual_symbol_reply_pipeline_adds_context_without_creating_signal(monke
     message=bot.analyse("삼성SDS")
     assert "매수 대기" in message and "매수 조건 충족" not in message
     assert all(key in message for key in ("시황:", "전문가:", "테마:", "뉴스:", "공시:"))
+
+
+def test_focal_gain_cannot_make_down_peers_look_strong(monkeypatch):
+    import pandas as pd
+    import theme_sectors as ts
+
+    members = [(SYMBOL,"대상"),("064400.KS","다른 종목 1"),("263860.KQ","다른 종목 2")]
+    monkeypatch.setattr(ts,"themes_for",lambda *_:[("보안",members)])
+    days = pd.bdate_range("2026-10-26",DAY)
+    data = {}
+    for ticker, move in ((SYMBOL, .08),("064400.KS",-.01),("263860.KQ",0),("^KS11",0)):
+        data[(ticker,"Close")] = [10000.]*(len(days)-1)+[10000.*(1+move)]
+        data[(ticker,"Volume")] = [100000.]*len(days)
+    data=pd.DataFrame(data,index=days)
+    snap=ts.theme_sector_snapshot("KR",AT,with_news=False,focus_symbol=SYMBOL,
+                                  downloader=lambda *_:data)
+    assert snap["rows"][0]["return_pct"]>0
+    assert snap["peer_rows"][0]["return_pct"]==-.5
+    r=cc.collect_context({"market":"KR","symbol":SYMBOL},AT,DAY,snapshots=[snap])
+    line=" ".join(cc.korean_lines(r,str))
+    assert "다른 종목 평균 -0.5%" in line and "상승 0/2종목" in line
+    assert "시세 2/2종목 확인" in line
+
+
+def test_broad_and_sparse_aggregates_cannot_claim_peer_confirmation():
+    row={"market":"KR","symbol":SYMBOL}
+    broad={**THEME,"peer_excluded_symbol":None,"rows":THEME["peer_rows"]}
+    assert cc.collect_context(row,AT,DAY,snapshots=[broad])["theme"] is None
+    sparse={**THEME,"peer_rows":[{**THEME["peer_rows"][0],"total":1,"declared":5,"up":1}]}
+    context=cc.collect_context(row,AT,DAY,snapshots=[sparse])
+    text=" ".join(cc.korean_lines(context,str))
+    assert "표본 부족" in text and "+4.2%" not in text

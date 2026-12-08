@@ -63,15 +63,21 @@ def collect_context(row, at, reference_day, *, regime=None, snapshots=(), consen
               and consensus.get("source") and recommendation_as_of and
               today - timedelta(days=90) <= recommendation_as_of <= today and
               _observed(consensus.get("observed_at"), at, timedelta(hours=36)) else None)
-    snapshot = next((s for s in snapshots if s and s.get("market") == market
-                     and _observed(s.get("checked_at"), at, timedelta(hours=36))
-                     and _day(s.get("data_date")) == reference_day), {})
-    theme = next((r for r in (snapshot.get("rows") or ()) if symbol in (r.get("symbols") or ())
-                  and _day(r.get("data_date")) == reference_day and (_num(r.get("total")) or 0) >= 2
-                  and _num(r.get("return_pct")) is not None), None)
+    current = [s for s in snapshots if s and s.get("market") == market
+               and _observed(s.get("checked_at"), at, timedelta(hours=36))
+               and _day(s.get("data_date")) == reference_day]
+    peer_snapshot = next((s for s in current if s.get("peer_excluded_symbol") == symbol), {})
+    snapshot = peer_snapshot or next(iter(current), {})
+    peers = [r for r in (peer_snapshot.get("peer_rows") or ())
+             if symbol not in (r.get("symbols") or ()) and _day(r.get("data_date")) == reference_day
+             and 0 < (_num(r.get("total")) or 0) <= (_num(r.get("declared")) or 0)
+             and _num(r.get("return_pct")) is not None]
+    theme = max(peers, key=lambda r: (r["total"] >= 2 and r["total"] * 2 >= r["declared"],
+                                       r["total"] / r["declared"], r["total"]), default=None)
     if theme:
-        theme = {**theme, "intraday": bool(snapshot.get("intraday")), "source": snapshot.get("source"),
-                 "checked_at": snapshot.get("checked_at")}
+        theme = {**theme, "intraday": bool(peer_snapshot.get("intraday")),
+                 "source": peer_snapshot.get("source"), "checked_at": peer_snapshot.get("checked_at"),
+                 "sample_sufficient": theme["total"] >= 2 and theme["total"] * 2 >= theme["declared"]}
     benchmark = _num(snapshot.get("benchmark_return_pct"))
     index = ({"return_pct": benchmark, "symbol": snapshot.get("benchmark"), "date": snapshot.get("benchmark_date")}
              if benchmark is not None and snapshot.get("benchmark_aligned")
@@ -120,12 +126,17 @@ def korean_lines(context, excerpt):
         lines.append("전문가: 날짜가 확인된 목표가 자료 없음")
     theme = context.get("theme")
     if theme:
-        reported = "장중" if theme["intraday"] else "종가"
-        up = _num(theme.get("up"))
-        breadth = f" · 상승 {int(up)}/{int(theme['total'])}종목" if up is not None else ""
-        lines.append(f"테마: {theme['name']} {theme['return_pct']:+.1f}%{breadth} ({theme['data_date'][5:]} {reported})")
+        coverage = f"시세 {int(theme['total'])}/{int(theme['declared'])}종목 확인"
+        if not theme["sample_sufficient"]:
+            lines.append(f"테마: {theme['name']} 동반 흐름 미확인 ({coverage}, 표본 부족)")
+        else:
+            reported = "장중" if theme["intraday"] else "종가"
+            up = _num(theme.get("up"))
+            breadth = f"상승 {int(up)}/{int(theme['total'])}종목 · " if up is not None else ""
+            lines.append(f"테마: {theme['name']} 다른 종목 평균 {theme['return_pct']:+.1f}%"
+                         f" · {breadth}{coverage} ({theme['data_date'][5:]} {reported})")
     else:
-        lines.append("테마: 같은 거래일의 동반 흐름 미확인")
+        lines.append("테마: 같은 거래일의 다른 종목 흐름 미확인")
     news, filing = context.get("news"), context.get("filing")
     if news:
         title = excerpt(news["headline"]) or "최근 기사 확인 (원문 참고)"
