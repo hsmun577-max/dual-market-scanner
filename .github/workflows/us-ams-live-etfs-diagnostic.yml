@@ -1,0 +1,25 @@
+name: Check US ETF live quote and trade routes
+on:
+  push:
+    branches: ['diag/us-ams-live-etfs-20261209']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'websockets>=14,<18' requests
+      - name: Read live AMS market-data frames without any bot or trading actions
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: |
+          for symbol in DAMSSOXS DAMSSPXS; do
+            echo "CHECK_LIVE $symbol"
+            python -u kis_feed_probe.py US --symbol "$symbol" --seconds 50 || echo "NOT_FULLY_VERIFIED $symbol"
+          done
