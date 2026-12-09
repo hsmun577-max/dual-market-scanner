@@ -1,0 +1,40 @@
+name: December 9 KRX requested recap
+on:
+  push:
+    branches: ['ops/resend-krx-20261209-02282aa']
+permissions: {}
+concurrency:
+  group: krx-recap-20261209-02282aa
+  cancel-in-progress: false
+jobs:
+  recap:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Resend saved KRX recap to configured Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import datetime, http.client, json, os, sys
+          from zoneinfo import ZoneInfo
+          if datetime.datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat() != '2026-12-09':
+              sys.exit('Recap expired without sending')
+          token, chat = (os.getenv(k) for k in ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
+          if not token or not chat:
+              sys.exit('Existing scanner Telegram destination is not configured')
+          try:
+              conn = http.client.HTTPSConnection('api.telegram.org', timeout=12)
+              conn.request('POST', '/bot' + token + '/sendMessage', json.dumps({
+                  'chat_id': chat, 'text': "📌 12월 9일 국내장 매수 신호 · 재전송\n\n확정 매수 0종목 (오전 10:30까지)\n• 08:25 NXT 0건 · 09:25 정규장 0건 · 10:30 재점검 0건\n\n관찰만 · 매수 아님\n• 아가방컴퍼니: 돌파 미확인\n• 한국전자인증: 10:30 시세 누락\n• 아톤: 거래량 가중평균가 회복 미확인\n\n오전 스캔 기록 요약이며, 새 실시간 신호가 아닙니다.", 'disable_web_page_preview': True
+              }).encode(), {'Content-Type': 'application/json'})
+              response = conn.getresponse()
+              result = json.loads(response.read())
+              if response.status != 200 or result.get('ok') is not True:
+                  sys.exit('Telegram rejected the recap')
+          except Exception:
+              sys.exit('Could not verify Telegram recap response; do not retry automatically')
+          print('KRX_RECAP_TELEGRAM_ACCEPTED')
+          PY
