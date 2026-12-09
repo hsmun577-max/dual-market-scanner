@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 import thematic_evidence as ev
-from scanner import brief_preopen_message
+from scanner import brief_preopen_message, detailed_telegram_message
 from theme_sectors import theme_membership, themes_for, theme_sector_snapshot
 
 AT = datetime(2026, 12, 8, tzinfo=timezone.utc)
@@ -36,7 +36,8 @@ def test_document_requires_owned_existing_business_and_allows_multiple_themes():
         ev.document_links(b'<document><title>other</title></document>', 'name')
 
 
-def test_verified_enters_theme_roster_but_headline_never_does():
+def test_verified_enters_theme_roster_but_headline_never_does(monkeypatch):
+    monkeypatch.setenv("DELIVERY_MARKET", "KR")
     report = data()
     block = ev.collect(report, AT, lookup=lambda r: DOC)
     assert block['checked'] == 1
@@ -49,8 +50,11 @@ def test_verified_enters_theme_roster_but_headline_never_does():
     theme_sector_snapshot('KR', AT, business_links=block['verified'],
                           downloader=lambda syms, market: seen.extend(syms))
     assert SYMBOL in seen
-    msg = brief_preopen_message(report, 'KR')
-    assert '공시로 확인한 사업 테마' in msg and '기사 언급만 확인' in msg
+    for msg in (brief_preopen_message(report, 'KR'), detailed_telegram_message(report)):
+        assert '공시로 확인한 사업 테마' not in msg
+        assert '테스트에스디에스 · 보안·사이버보안' not in msg
+        assert '테스트에스디에스 · AI 소프트웨어' not in msg
+        assert '기사 언급만 확인' in msg
     # A reread of the same report does not redownload unchanged evidence.
     assert ev.collect(report, AT, lookup=lambda r: pytest.fail('already checked'))['requested'] == 0
 

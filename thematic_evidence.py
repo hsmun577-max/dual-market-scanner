@@ -278,9 +278,6 @@ def render(block):
     result = []
     verified = block.get('verified') or []
     news = block.get('news_only') or []
-    if verified:
-        result.append('📌 공시로 확인한 사업 테마')
-        result.extend(f"• {r['name']} · {r['theme']}" for r in verified[:4])
     if news:
         result.append('🔎 기사 언급만 확인 · 관찰')
         result.extend(f"• {r['name']} · {r['theme']}" for r in news[:2])
