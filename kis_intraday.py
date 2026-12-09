@@ -2126,6 +2126,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if observation_status:
                 decisions[symbol] = observation_status
                 continue
+            if (theme_observations.get(symbol) or {}).get("source") == prebreak_watch.ENTRY_SOURCE:
+                decisions[symbol] = "prebreak_check_only"
+                continue
             observed_bars = bars[symbol]
             if symbol in incomplete_tape:
                 observed_bars = {slot: {**bar, "trade_value": None}
@@ -2149,11 +2152,6 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             composite_scores[symbol] = (companies or {}).get(symbol, {}).get("forecast", {}).get("composite_score")
             if candidate is not None:
                 candidates.append(candidate)
-        counts = {status: sum(value == status for value in decisions.values())
-                  for status in sorted(set(decisions.values()))}
-        print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
-        for symbol, status in decisions.items():
-            print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
         coverage = {}
         live_observations = {}
         if market == "KRX" and source == "stream":
@@ -2167,7 +2165,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 coverage['trigger_observations'] = live_observations
         if market == "KRX" and source == "stream" and prebreak_hours is not None:
             from catalyst_track import confirmed_catalyst
-            shadow = {}
+            shadow, alternatives = {}, []
             previous = last_completed_session("KR", decision_at).isoformat()
             for code, hour in prebreak_hours.items():
                 if code in rejected_set or code in incomplete_tape or code not in decisions:
@@ -2196,6 +2194,46 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     catalyst=catalyst.get("eligible") is True and fresh, spread_limit=MAX_SPREAD_PCT,
                     quote_age_limit=MAX_QUOTE_AGE)
                 shadow[code] = dict(status=reason, plan=plan)
+                if plan is None or decisions[code] not in {
+                    "no_confirmed_breakout", "no_price_breakout", "low_volume",
+                    "vwap_not_recovered", "first_pullback_not_supported", "pullback_entry_not_confirmed",
+                    "prebreak_check_only",
+                }:
+                    continue
+                from strategy_router import route_strategies
+                instrument = intraday_instrument(code, False, company)
+                route = route_strategies(dict(instrument, indicators=v,
+                    strategy_market_context=company.get("strategy_market_context") or {},
+                    nonchart_risk=company.get("nonchart_risk")), decision_at)
+                if route["market_regime"] != "risk_on":
+                    shadow[code]["status"] = "prebreak_market_block"
+                    continue
+                applicable = [r for r in evidence if r.get("symbol") in (code,"*")
+                              and r.get("market") in (samples_path.stem,"*")]
+                forecast = build_company_forecast(company,v,plan["entry"],decision_at,
+                    applicable,(sector_snapshot or {}).get("rows",[]))
+                score = forecast.get("composite_score")
+                strategy = "earnings_catalyst" if catalyst.get("kind") == "earnings_surprise" else "trend"
+                if score is None or score < score_floor(instrument,strategy):
+                    shadow[code]["status"] = "prebreak_company_score_block"
+                    continue
+                sized = prebreak_watch.starter_plan(plan,quotes.get(code),bars[code],forecast.get("base_price"))
+                if sized is None:
+                    shadow[code]["status"] = "prebreak_size_or_reward_block"
+                    continue
+                model = v.get("early_surge") or {}
+                ranking = model.get("rank_score") if model.get("high") else None
+                alternatives.append((code,sized,forecast,ranking,model))
+            if alternatives and len(candidates) < 5:
+                code, plan, forecast, _, model = max(alternatives,
+                    key=lambda r:(r[3] is not None,r[3] or 0,r[1]["actual_reward_risk"],r[0]))
+                company = companies[code]
+                company.update(prebreak_starter=plan, forecast=forecast, intraday_entry_rule="prebreak_starter")
+                shadow[code].update(status="prebreak_starter",plan=plan, model=model)
+                candidates.append((code,plan["volume_ratio"],quotes[code]["spread_pct"],plan["entry"],
+                                   plan["entry"],plan["exit_stop"],(plan["target"],"돌파 전 소액 매수")))
+                composite_scores[code] = forecast["composite_score"]
+                decisions[code] = "prebreak_starter"
             coverage["prebreak_shadow"] = shadow
         if market == "US" and source == "stream":
             # Counts only: acceptance alone does not prove live prices were received.
@@ -2206,6 +2244,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 "quote_seen": symbol in quotes,
                 "historical_volume": valid_volume_baseline((volume_baseline or {}).get(symbol)),
             } for symbol in symbols}}
+        counts = {status: sum(value == status for value in decisions.values())
+                  for status in sorted(set(decisions.values()))}
+        print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
+        for symbol, status in decisions.items():
+            print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
         dump(samples_path.with_name(f"{samples_path.stem}-decisions-replay.json"),
              {"signal_at": decision_at.isoformat(), "counts": counts, "symbols": decisions,
               "composite_scores": composite_scores, "source": source,
@@ -2217,7 +2260,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     def publish(rejected_set, source, decision_at=None):
         payload = decide(rejected_set, source, decision_at)
         ordered = sorted(payload["candidates"],
-                         key=lambda row: (-(payload["composite_scores"].get(row[0]) or 0), -row[1], row[0]))
+                         key=lambda row: (payload["decisions"].get(row[0]) == "prebreak_starter",
+                                          -(payload["composite_scores"].get(row[0]) or 0), -row[1], row[0]))
         flags["published"] = payload
         flags["evaluated"] = True
         flags["source"] = source
@@ -2406,7 +2450,7 @@ def exit_watch(candidates, bars, after_bars, closes, observed_quotes=None):
     post-signal bars, or without a pre-entry volume baseline, the rule keeps its fixed
     +6% branch and reports that the surge could not be confirmed.
     """
-    from exit_policy import ExitPolicy, evaluate_series
+    from exit_policy import ExitPolicy, evaluate_series, starter_exit_policy
     decisions = []
     for row in candidates:
         if row[4] is None:
@@ -2443,6 +2487,8 @@ def exit_watch(candidates, bars, after_bars, closes, observed_quotes=None):
             ratio = round(1 - fixed_stop / row[4], 6)
             if 0 < ratio < 1:
                 policy = ExitPolicy(stop_pct=ratio)
+        if row[6] and row[6][1] == "돌파 전 소액 매수":
+            policy = starter_exit_policy(row[4],row[5],row[6][0]) or policy
         decision = evaluate_series(row[4], observations, policy=policy, entry_at=closes,
                                    baseline_volume=(sum(baseline) / len(baseline)) if baseline else None,
                                    bar_mode=bar_mode)
@@ -2740,6 +2786,16 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         instrument = intraday_instrument(symbol, overseas, company)
         policy = exit_policy_for(instrument)
         price = lambda value: f"${value:,.2f}" if overseas else f"{value:,.0f}원"
+        starter = company.get("prebreak_starter") or {}
+        if starter:
+            lines.extend(["",f"• {instrument['name']} ({ticker}) · 돌파 전 소액 매수",
+                          f"  진입 상한 {price(entry)} · 최대 {starter['shares']}주",
+                          f"  목표 {price(starter['target'])} · 손절 {price(stop)}",
+                          f"  같은 시간대 거래량 {ratio:.1f}배 · 비용 반영 손익비 {starter['actual_reward_risk']:.1f}:1"])
+            if (company.get("price_indicators",{}).get("early_surge") or {}).get("high"):
+                lines.append("  3거래일 내 +10% 가능성 상위군 · 모델 참고")
+            shown.append({"ticker":ticker,"name":instrument["name"]})
+            continue
         target = entry * (1 + policy.take_profit_pct)
         reason = ("초반 고점 돌파 후 지지" if company.get("intraday_entry_rule") == "resistance_hold"
                   else "거래량 가중평균가 회복·첫 눌림 지지")
@@ -3073,6 +3129,13 @@ def main():
                 KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
                 active.append(code)
             print(f"KRX 선행 조건 감시: {', '.join(active) or '없음'}", flush=True)
+        if market == "KRX" and args.intraday_leaders:
+            spare = prebreak_watch.spare_candidates(Path("opening-scan/latest.json"),
+                previous_session.isoformat(), set(symbols), min(2,18-len(symbols)))
+            for code, item in spare.items():
+                symbols.append(code)
+                theme_observations[code] = item
+                KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]

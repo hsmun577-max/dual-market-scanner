@@ -114,6 +114,13 @@ def _policy_for(position):
     base = exit_policy_for({"asset_type": "etf" if position.get("asset_class") == "fund" else "stock"})
     try:
         from dataclasses import replace
+        if position.get("strategy") == "prebreak_starter":
+            from exit_policy import starter_exit_policy
+            contract = position.get("exit_contract") or {}
+            custom = starter_exit_policy(position.get("entry"),contract.get("stop_price"),
+                                         contract.get("target_price"))
+            if custom is not None:
+                base = custom
         return replace(base, surge_window=DAILY_SURGE_WINDOW)
     except (TypeError, ValueError):
         return base
@@ -448,14 +455,21 @@ def save_intraday_watch(market, decision_at, candidates, companies=None, *, comp
         company = (companies or {}).get(feed_symbol)
         instrument = kis_intraday.intraday_instrument(feed_symbol, overseas, company)
         contract = exit_contract_for(instrument)
+        starter = (company or {}).get("prebreak_starter") or {}
+        if starter:
+            from exit_policy import starter_exit_policy
+            special = starter_exit_policy(entry, starter.get("exit_stop"), starter.get("target"))
+            if special is not None:
+                contract = dict(mode="instrument_policy",hold_sessions=3,**special.snapshot(),
+                                stop_price=starter["exit_stop"],target_price=starter["target"])
         ticker = feed_symbol[4:] if overseas else feed_symbol + (
             ".KQ" if feed_symbol + ".KQ" in kis_intraday.KR_SYMBOL_NAMES else ".KS")
         positions.append(dict(
             symbol=ticker, feed_symbol=feed_symbol, name=instrument["name"],
             market="US" if overseas else "KR", entry=entry,
             entry_session=local.date().isoformat(), entry_at=local.isoformat(),
-            strategy=(company or {}).get("entry_strategy"),
-            asset_class="fund" if contract["stop_pct"] == FUND_STOP_PCT else "stock",
+            strategy="prebreak_starter" if starter and contract.get("stop_price") else (company or {}).get("entry_strategy"),
+            asset_class=kis_intraday.intraday_asset_class(feed_symbol,overseas,company),
             stop_pct=contract["stop_pct"], take_profit_pct=contract["take_profit_pct"],
             hold_sessions=contract["hold_sessions"], exit_contract=contract,
             entry_assumption="signal_limit_not_confirmed_fill"))
