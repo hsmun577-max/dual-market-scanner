@@ -2129,8 +2129,16 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
              "deadline": closes, "source": None}
     incomplete_tape = set()
 
+    rest_quote_recovery = {}
+
     def decide(rejected_set, source, decision_at=None):
         decision_at = decision_at or closes
+        if market == "US" and source == "stream":
+            from rest_fallback import fresh_quote
+            for code, quote in rest_quote_recovery.copy().items():
+                if (code not in rejected_set and fresh_quote(quote, decision_at, MAX_QUOTE_AGE)
+                        and not fresh_quote(quotes.get(code), decision_at, MAX_QUOTE_AGE)):
+                    quotes[code] = quote
         candidates = []
         decisions = {}
         composite_scores = {}
@@ -2266,6 +2274,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 "completed_trade_bars": sorted(set(bars[symbol]) & OPENING_SLOTS),
                 "complete_tape": symbol not in incomplete_tape and set(bars[symbol]) == OPENING_SLOTS,
                 "quote_seen": symbol in quotes,
+                "quote_source": (quotes.get(symbol) or {}).get("source","stream") if symbol in quotes else None,
                 "historical_volume": valid_volume_baseline((volume_baseline or {}).get(symbol)),
             } for symbol in symbols}}
         counts = {status: sum(value == status for value in decisions.values())
@@ -2377,6 +2386,39 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     ):
                         quotes[symbol] = item
 
+    async def rescue_us_books():
+        # Allow the streamed quote to win. Only patch a genuine gap in an
+        # otherwise collected tape, without extending the decision window.
+        from rest_fallback import fresh_quote, overseas_quote, _client
+        await asyncio.sleep(max(0, (closes - datetime.now(KST)).total_seconds() - 7))
+        sampled = datetime.now(KST)
+        targets = [code for code in symbols if code not in rejected and code not in incomplete_tape
+                   and set(bars[code]) == OPENING_SLOTS
+                   and not fresh_quote(quotes.get(code),sampled,MAX_QUOTE_AGE-5)][:6]
+        if not targets or sampled >= closes:
+            return
+        try:
+            client = await asyncio.to_thread(_client)
+        except (RuntimeError, requests.RequestException, ValueError):
+            return
+
+        async def fetch_book(code):
+            if datetime.now(KST) >= closes:
+                return
+            try:
+                quote = await asyncio.to_thread(overseas_quote,client,code[4:],code[1:4])
+            except (requests.RequestException,ValueError,TypeError,KeyError):
+                return
+            now = datetime.now(KST)
+            if now < closes and fresh_quote(quote,now,MAX_QUOTE_AGE):
+                rest_quote_recovery[code] = quote
+
+        await asyncio.gather(*(fetch_book(code) for code in targets))
+
+    if market == "US":
+        recovery_task = asyncio.create_task(rescue_us_books())
+    else:
+        recovery_task = None
     attempts = 0
     while True:
         try:
@@ -2392,6 +2434,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             print(f"{market} 실시간 연결 끊김 ({type(exc).__name__}) · 재연결 {attempts}/{reconnect_attempts}", flush=True)
             await asyncio.sleep(RECONNECT_BACKOFF_SECONDS[min(attempts - 1, len(RECONNECT_BACKOFF_SECONDS) - 1)])
 
+    if recovery_task is not None and not recovery_task.done():
+        recovery_task.cancel()
     if not flags["evaluated"]:
         from rest_fallback import market_snapshot
         try:

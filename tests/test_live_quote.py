@@ -170,3 +170,17 @@ class QuoteLineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_us_premarket_current_book_is_labelled_and_stale_book_is_not_shown():
+    now=datetime(2026,12,9,4,57,22,tzinfo=ZoneInfo("America/New_York"))
+    q=dict(ask=56.75,bid=56.71,price=56.73,event_time=now.replace(second=21).isoformat())
+    with patch("live_quote.datetime") as clock, patch("rest_fallback.overseas_quote",return_value=q) as source:
+        clock.now.return_value=now
+        r=live_quote.fetch("US","SOXS",now,object())
+        assert r["status"]=="observed" and r["session"]=="premarket"
+        assert "프리장" in live_quote.quote_line(r)
+        assert source.call_count==1
+        del q["event_time"]
+        r=live_quote.fetch("US","SOXS",now,object())
+        assert r["reason"]=="stale_or_untimed_order_book"
