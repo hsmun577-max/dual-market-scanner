@@ -1,0 +1,40 @@
+name: Requested December 9 trigger update
+on:
+  push:
+    branches: ['ops/krx-trigger-update-20261209-814e7f0']
+permissions: {}
+concurrency:
+  group: krx-trigger-update-20261209-814e7f0
+  cancel-in-progress: false
+jobs:
+  recap:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send the requested observation recap to configured Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import datetime, http.client, json, os, sys
+          from zoneinfo import ZoneInfo
+          if datetime.datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat() != '2026-12-09':
+              sys.exit('Recap expired without sending')
+          token, chat = (os.getenv(k) for k in ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
+          if not token or not chat:
+              sys.exit('Existing scanner Telegram destination is not configured')
+          try:
+              conn = http.client.HTTPSConnection('api.telegram.org', timeout=12)
+              conn.request('POST', '/bot' + token + '/sendMessage', json.dumps({
+                  'chat_id': chat, 'text': "📌 12월 9일 국내장 · 종목 포착 추가\n확정 매수 0건 (기존 오전 10:30 스캔)\n\n🔎 관찰용 · 매수 아님\n• 이수스페셜티케미컬: 어제 +15.3% · 거래량 3.0배\n• 에이플러스에셋: 오늘 장중 52주 신고가 15,880원 · 지지 미확인\n• 포스코인터내셔널: 최근 10일 증권사 4곳 리포트 · 인도네시아 팜 사업\n\n가격·거래량은 네이버 증권 조회 기준. 관찰 항목은 매수 판정과 별개입니다.", 'disable_web_page_preview': True
+              }).encode(), {'Content-Type': 'application/json'})
+              response = conn.getresponse()
+              result = json.loads(response.read())
+              if response.status != 200 or result.get('ok') is not True:
+                  sys.exit('Telegram rejected the recap')
+          except Exception:
+              sys.exit('Could not verify Telegram recap response; do not retry automatically')
+          print('KRX_TRIGGER_TELEGRAM_ACCEPTED')
+          PY
