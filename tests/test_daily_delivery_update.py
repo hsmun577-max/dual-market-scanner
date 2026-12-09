@@ -5,6 +5,12 @@ from unittest.mock import patch, Mock
 import scanner
 from telegram_text import split_telegram_text
 
+class FixtureClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 11, 18, 1, 5, tzinfo=timezone.utc)
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
 
 class DailyDeliveryTests(unittest.TestCase):
     def test_daily_selection_excludes_partial_current_session_and_keeps_previous(self):
@@ -35,16 +41,17 @@ class DailyDeliveryTests(unittest.TestCase):
         self.assertEqual(actual['operating_margin_pct'],15)
         self.assertAlmostEqual(actual['revenue_yoy_pct'],20)
 
-    def row(self):
+    def row(self, now=None):
         return dict(market='KR',symbol='005930.KS',name='삼성전자',asset_type='stock_or_etf',
             signal=dict(score=6,stage='장중 조건부 진입 후보',reasons=['거래량 증가']),
             indicators=dict(price=10000.,volume=2000000.,volume_ratio=2.,ma20=9500.,ma60=9000.,
                 return_5d=.05,return_20d=.1,relative_strength=.05,obv_rising=True,breakout=True,market_above_ma20=True,
-                breakdown=False,rebound=False,overheated=False,data_date=scanner.last_completed_session('KR', datetime.now(timezone.utc)).isoformat()),
+                breakdown=False,rebound=False,overheated=False,data_date=scanner.last_completed_session('KR', now or datetime.now(timezone.utc)).isoformat()),
             fundamentals='미검증',news_and_filings='미검증')
 
+    @patch.object(scanner, "datetime", FixtureClock)
     def test_actual_daily_candidates_are_enriched_before_sending(self):
-        row=self.row()
+        row=self.row(FixtureClock.now(timezone.utc))
         report=dict(results=[row],sectors=[dict(market='KR',name='반도체',symbol='091160.KS',
                     early=True,starting=True,active=True,turnover_ratio=2.4,return_pct=1.,
                     market_excess_pct=.5,data_date='2026-11-17')],successful=1,attempted=1)
