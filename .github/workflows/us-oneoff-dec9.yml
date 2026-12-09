@@ -1,0 +1,28 @@
+name: One-off US premarket rescan
+on:
+  push:
+    branches: [us-rescan-dec09-early]
+permissions:
+  contents: read
+jobs:
+  scan:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Read current KIS premarket data
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python us_oneoff_rescan.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: us-rescan-summary
+          path: us-rescan-summary.json
+          if-no-files-found: ignore
