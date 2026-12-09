@@ -115,20 +115,28 @@ def completed_hour(frame, opens, at):
     data = frame[["Open","High","Low","Close","Volume"]].copy().sort_index()
     data.index = data.index.tz_convert(opens.tzinfo)
 
-    def window(anchor):
+    def window(anchor, exclude_open=None):
         clocks = pd.date_range(anchor, periods=12, freq="5min")
         rows = list(data.reindex(clocks).itertuples(index=False,name=None))
-        if not all(all(map(positive,b)) and b[2] <= min(b[0],b[3]) <= max(b[0],b[3]) <= b[1]
+        if not all(all(map(positive,b[:4])) and b[2] <= min(b[0],b[3]) <= max(b[0],b[3]) <= b[1]
                    for b in rows):
             return None
+        # One supplier publishes a zero placeholder on the first opening candle.
+        # Never infer that volume or include unequal intervals. Keep all price bars,
+        # and compare :05–:59 on both sides only for that explicit opening zero.
+        skip = (anchor.time() == opens.time() and rows[0][4] == 0) if exclude_open is None else exclude_open
+        if not all(positive(b[4]) for b in rows[int(skip):]):
+            return None
         return dict(open=rows[0][0], close=rows[-1][3], high=max(b[1] for b in rows),
-                    low=min(b[2] for b in rows), volume=sum(b[4] for b in rows))
+                    low=min(b[2] for b in rows), volume=sum(b[4] for b in rows[int(skip):]),
+                    volume_minutes=55 if skip else 60)
 
     current = window(start)
     if current is None:
         return None
     dates = sorted({stamp.date() for stamp in data.index if stamp.date() < start.date()})[-5:]
-    references = [window(start.replace(year=d.year,month=d.month,day=d.day)) for d in dates]
+    references = [window(start.replace(year=d.year,month=d.month,day=d.day),
+                         current["volume_minutes"] == 55) for d in dates]
     volumes = [r["volume"] for r in references if r is not None]
     if len(volumes) < 3:
         return None
@@ -136,7 +144,7 @@ def completed_hour(frame, opens, at):
 
 
 def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalyst=False,
-           context_ok=False, spread_limit=.5, quote_age_limit=30):
+           context_ok=False, technical_ok=False, spread_limit=.5, quote_age_limit=30):
     """Record a candidate without producing any buy row, hold, exit, or order."""
     from datetime import datetime, timedelta
     from surge_continuation import above_gain_cap
@@ -168,8 +176,14 @@ def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalys
         return "unusable_quote", None
     if not trigger < bid <= ask < pivot or bid < hour["open"] or above_gain_cap(ask, previous_close):
         return "price_not_in_prebreak_window", None
-    if not relative_ok or not context_ok or not catalyst:
+    if not relative_ok or not context_ok:
         return "context_unverified", None
+    if not catalyst:
+        if not technical_ok:
+            return "context_unverified", None
+        if (hour["volume_ratio"] < 2.5 or hour["high"] <= hour["low"]
+                or (hour["close"]-hour["low"])/(hour["high"]-hour["low"]) < .65):
+            return "standalone_demand_unconfirmed", None
     stop = max(support, ask*.97)
     # Cross the spread on entry and account for an equal absolute spread on exit.
     ratio = net_reward_risk(ask, stop-(ask-bid), pivot-(ask-bid))
@@ -177,7 +191,7 @@ def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalys
         return "insufficient_reward_to_first_resistance", None
     return "shadow_only", dict(entry=ask, stop=stop, first_resistance=pivot,
                                volume_ratio=hour["volume_ratio"], reward_risk=ratio,
-                               hour_end=hour["end"])
+                               hour_end=hour["end"], volume_minutes=hour.get("volume_minutes",60), evidence="issuer_catalyst" if catalyst else "standalone_demand")
 
 
 ENTRY_SOURCE = "prebreak_starter"
@@ -221,3 +235,33 @@ def spare_candidates(path, session, exclude, limit):
         return {}
     rows = [r for r in ranked(report,session) if r["symbol"][:6] not in exclude]
     return {r["symbol"][:6]:dict(**r, source=ENTRY_SOURCE) for r in rows[:limit]}
+
+
+def hour_recovery(fetch, tickers, session_open, deadline, destination, *, now, wait):
+    """Refetch only unresolved symbols after the full hour can be published."""
+    from datetime import timedelta
+    closed_at = session_open + timedelta(hours=1)
+    for minutes in (2, 10):
+        check_at = closed_at + timedelta(minutes=minutes)
+        delay = (check_at-now()).total_seconds()
+        if delay > 0:
+            wait(delay)
+        if now() >= deadline:
+            return
+        unresolved = [code for code in tickers if destination.get(code) is None]
+        if not unresolved:
+            return
+        try:
+            data = fetch(unresolved)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            continue
+        received = now()
+        if data is None or received >= deadline:
+            continue
+        for code in unresolved:
+            try:
+                result = completed_hour(data[tickers[code]], session_open, received)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                continue
+            if result is not None:
+                destination[code] = result

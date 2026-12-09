@@ -1350,7 +1350,8 @@ def company_context(market, symbols, now):
                 print(f"{market} {symbol} filing index unavailable ({type(exc).__name__})")
         elif corp_codes.get(symbol):
             try:
-                snapshot["filings"], filing_risks = dart_disclosures(dart_key, corp_codes[symbol], now)
+                snapshot["filings"], filing_risks = provider_call(
+                    dart_disclosures,dart_key,corp_codes[symbol],now,attempts=2,backoff=(1,))
                 snapshot["filing_status"] = "checked"
                 risks.extend({**record, "kind": "event", "market": market, "symbol": symbol,
                               "assessment": "risk"} for record in filing_risks)
@@ -1609,6 +1610,24 @@ def known_kr_listings():
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return listings
+
+
+def domestic_leader_listing(leaders, previous_session, path=Path("opening-scan/latest.json")):
+    """Restore venue by code before the history/company lookups use the suffix."""
+    selected = {}
+    try:
+        with path.open(encoding="utf-8") as source:
+            report = json.load(source)
+    except (OSError, ValueError, TypeError):
+        return selected
+    if not isinstance(report,dict):
+        return selected
+    for row in report.get("results", ()):
+        symbol = row.get("symbol") or ""
+        if (row.get("market") == "KR" and re.fullmatch(r"[0-9A-Z]{6}\.K[QS]",symbol)
+                and symbol[:6] in leaders and (row.get("indicators") or {}).get("data_date") == previous_session):
+            selected[symbol[:6]] = symbol
+    return selected
 
 
 def korean_intraday_leaders(market, app_key, app_secret, watch=None):
@@ -2167,7 +2186,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             from catalyst_track import confirmed_catalyst
             shadow, alternatives = {}, []
             previous = last_completed_session("KR", decision_at).isoformat()
-            for code, hour in prebreak_hours.items():
+            for code, hour in prebreak_hours.copy().items():
                 if code in rejected_set or code in incomplete_tape or code not in decisions:
                     continue
                 company = (companies or {}).get(code) or {}
@@ -2191,9 +2210,17 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     context_ok=(not observation_only and company.get("filing_status") == "checked"
                                 and not (v.get("overheated") or v.get("breakdown") or company.get("nonchart_risk"))
                                 and context_status(evidence or [], samples_path.stem, code, decision_at) == "supported"),
-                    catalyst=catalyst.get("eligible") is True and fresh, spread_limit=MAX_SPREAD_PCT,
+                    catalyst=catalyst.get("eligible") is True and fresh,
+                    technical_ok=(v.get("market_lag_sessions") == 0
+                                  and v.get("market_above_ma20") is True
+                                  and (v.get("relative_strength") or 0) >= .03),
+                    spread_limit=MAX_SPREAD_PCT,
                     quote_age_limit=MAX_QUOTE_AGE)
-                shadow[code] = dict(status=reason, plan=plan)
+                if reason == "context_unverified" and company.get("filing_status") != "checked":
+                    reason = "filing_feed_unverified"
+                shadow[code] = dict(status=reason, plan=plan, news_status=company.get("news_status"),
+                                    filing_status=company.get("filing_status"),
+                                    confirmed_positive_event=bool(catalyst.get("eligible") and fresh))
                 if plan is None or decisions[code] not in {
                     "no_confirmed_breakout", "no_price_breakout", "low_volume",
                     "vwap_not_recovered", "first_pullback_not_supported", "pullback_entry_not_confirmed",
@@ -2792,6 +2819,10 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                           f"  진입 상한 {price(entry)} · 최대 {starter['shares']}주",
                           f"  목표 {price(starter['target'])} · 손절 {price(stop)}",
                           f"  같은 시간대 거래량 {ratio:.1f}배 · 비용 반영 손익비 {starter['actual_reward_risk']:.1f}:1"])
+            if starter.get("volume_minutes") == 55:
+                lines.append("  거래량은 시초 5분 제외, 같은 55분끼리 비교")
+            if starter.get("evidence") == "standalone_demand":
+                lines.append("  새 호재 없이 수급·상대강도로 확인")
             if (company.get("price_indicators",{}).get("early_surge") or {}).get("high"):
                 lines.append("  3거래일 내 +10% 가능성 상위군 · 모델 참고")
             shown.append({"ticker":ticker,"name":instrument["name"]})
@@ -3035,8 +3066,9 @@ def main():
             except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
                 raise RuntimeError(f"KIS 장중 순위 조회 실패 ({type(exc).__name__})") from None
             symbols = list(leaders)
+            listings = domestic_leader_listing(leaders,previous_session.isoformat())
             for symbol, name in leaders.items():
-                KR_SYMBOL_NAMES[symbol + ".KS"] = name
+                KR_SYMBOL_NAMES[listings.get(symbol, symbol + ".KS")] = name
             print(f"{market} 장중 거래대금 감시: {', '.join(symbols) or '후보 없음'}")
         elif overseas:
             # First ranks must be observed after premarket opens; before then they can
@@ -3255,16 +3287,25 @@ def main():
                 prebreak_hours = {}
                 hour_at = datetime.now(local_zone)
                 session_open = calendar.session_open(today).to_pydatetime().astimezone(local_zone)
+                hour_tickers = {}
                 for code in entry_symbols:
                     v = (companies.get(code) or {}).get("price_indicators") or {}
                     if not v.get(prebreak_watch.SOURCE):
                         continue
                     ticker = code + (".KQ" if code + ".KQ" in KR_SYMBOL_NAMES else ".KS")
+                    hour_tickers[code] = ticker
                     try:
                         prebreak_hours[code] = prebreak_watch.completed_hour(
                             (history[ticker] if history is not None else None), session_open, hour_at)
                     except (KeyError, ValueError, TypeError, AttributeError):
                         prebreak_hours[code] = None
+                if any(r is None for r in prebreak_hours.values()):
+                    Thread(target=prebreak_watch.hour_recovery,
+                           args=(lambda codes: volume_history(codes,False),hour_tickers,
+                                 session_open,opens+timedelta(minutes=DECISION_MINUTES,seconds=-20),
+                                 prebreak_hours),
+                           kwargs={"now":lambda: datetime.now(local_zone),"wait":sleep},
+                           daemon=True,name="prebreak-hour-recovery").start()
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
