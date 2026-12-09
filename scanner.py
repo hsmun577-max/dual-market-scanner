@@ -1857,6 +1857,10 @@ def brief_preopen_message(report, market=None):
             lines.extend(["", *impulse])
         if recovery:
             lines.extend(["", *recovery])
+        from ignition_watch import lines as ignition_lines
+        ignition = ignition_lines(report, scan_session)
+        if ignition:
+            lines.extend(["", *ignition])
     if market != 'US':
         from issuer_catalyst_discovery import filing_watch_lines
         official_watch = filing_watch_lines(report.get('results', ()))
@@ -1986,6 +1990,10 @@ def detailed_telegram_message(report):
             context_lines.extend(["", *impulse])
         if recovery:
             context_lines.extend(["", *recovery])
+        from ignition_watch import lines as ignition_lines
+        ignition = ignition_lines(report, scan_session)
+        if ignition:
+            context_lines.extend(["", *ignition])
     if market != 'US':
         from issuer_catalyst_discovery import filing_watch_lines
         issuer_lines.extend(filing_watch_lines(report.get('results', ())))
