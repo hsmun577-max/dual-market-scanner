@@ -58,3 +58,54 @@ def test_shadow_respects_quote_volume_and_resistance():
     assert assess(SETUP,hour,dict(quote,event_time=(AT-timedelta(seconds=31)).isoformat()),AT,9680,**options)[0] == "unusable_quote"
     assert assess(SETUP,hour,dict(quote,ask=9890),AT,9680,**options)[0] == "unusable_quote"
     assert net_reward_risk(9900,9700,10300,.003) < 2
+
+
+def test_zero_open_volume_compares_exact_same_55_minutes_without_filling():
+    start=AT.replace(hour=9,minute=0)
+    days=[start-timedelta(days=i) for i in (7,6,5,0)]
+    clocks=[day+timedelta(minutes=5*i) for day in days for i in range(12)]
+    frame=pd.DataFrame(dict(Open=9800,High=9900,Low=9770,Close=9880,
+                            Volume=([500]+[100]*11)*3+[0]+[200]*11),index=clocks)
+    hour=completed_hour(frame,start,AT)
+    assert hour["volume_ratio"]==2 and hour["volume_minutes"]==55
+    frame.loc[clocks[-1],"Volume"]=0
+    assert completed_hour(frame,start,AT) is None
+
+
+def test_standalone_demand_does_not_need_positive_news_or_filing_event():
+    hour=dict(open=9820,low=9770,high=9880,close=9860,volume_ratio=2.6,end=AT.replace(minute=0).isoformat())
+    quote=dict(bid=9840,ask=9850,event_time=AT.isoformat())
+    kwargs=dict(relative_ok=True,technical_ok=True,context_ok=True)
+    status,plan=assess(SETUP,hour,quote,AT,9680,**kwargs)
+    assert status=="shadow_only" and plan["evidence"]=="standalone_demand"
+    assert assess(SETUP,dict(hour,volume_ratio=2.4),quote,AT,9680,**kwargs)[0]=="standalone_demand_unconfirmed"
+    assert assess(SETUP,hour,quote,AT,9680,**dict(kwargs,context_ok=False))[1] is None
+
+
+def test_missing_hour_only_is_retried_after_publish_window(monkeypatch):
+    import prebreak_watch as m
+    start=AT.replace(hour=9,minute=0)
+    clock=[start+timedelta(hours=1)]
+    state={"ready":{"volume":10},"late":None}
+    times=[]
+    def now(): return clock[0]
+    def wait(seconds): clock[0]+=timedelta(seconds=seconds)
+    def fetch(codes):
+        assert codes==["late"]
+        times.append(now().minute)
+        return {} if len(times)==1 else {"L":"fresh"}
+    monkeypatch.setattr(m,"completed_hour",lambda *args: {"source":"verified"})
+    m.hour_recovery(fetch,{"ready":"R","late":"L"},start,AT,state,now=now,wait=wait)
+    assert times==[2,10]
+    assert state=={"ready":{"volume":10},"late":{"source":"verified"}}
+
+
+def test_recent_ranked_kosdaq_symbol_uses_own_venue(tmp_path):
+    import json
+    from kis_intraday import domestic_leader_listing
+    report=tmp_path/"prior.json"
+    report.write_text(json.dumps({"results":[
+        {"market":"KR","symbol":"211270.KQ","indicators":{"data_date":"2026-12-08"}},
+        {"market":"KR","symbol":"466100.KQ","indicators":{"data_date":"2026-12-07"}}
+    ]}))
+    assert domestic_leader_listing({"211270":"AP","466100":"Clobot"},"2026-12-08",report)=={"211270":"211270.KQ"}
