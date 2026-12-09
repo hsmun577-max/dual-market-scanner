@@ -34,7 +34,7 @@ jobs:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
           python - <<'PY'
-          import asyncio, json, os, subprocess
+          import asyncio, json, os
           from pathlib import Path
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
@@ -48,26 +48,12 @@ jobs:
               raise SystemExit("US live collection is outside a trading session")
           previous=calendar.previous_session(now.date().isoformat()).date()
           key=os.environ["KIS_APP_KEY"]; secret=os.environ["KIS_APP_SECRET"]
-          symbols=["DNAS"+s for s in k.US_SYMBOLS]
-          runs=json.loads(subprocess.run(["gh","run","list","--workflow","scanner.yml","--branch","main","--status","success","--limit","3","--json","databaseId"],capture_output=True,text=True,check=True).stdout)
-          for run in runs:
-              folder=Path("source")/str(run["databaseId"])
-              result=subprocess.run(["gh","run","download",str(run["databaseId"]),"--name","scan-results","--dir",str(folder)],capture_output=True)
-              files=list(folder.rglob("latest.json"))
-              if result.returncode==0 and files:
-                  report=json.loads(files[0].read_text(encoding="utf-8-sig"))
-                  for row in report["results"]:
-                      if row.get("market")=="US" and row.get("company_forecast",{}).get("composite_score") is not None:
-                          symbols.append("DNAS"+row["symbol"])
-                  # Include daily-discovery candidates, without treating the daily score as a buy.
-                  import scanner
-                  for row in k.rank_market_candidates([r for r in report["results"] if r.get("market")=="US"],"US"):
-                      if row.get("market")=="US":
-                          symbols.append("DNAS"+row["symbol"])
-                  break
-          symbols.extend(k.us_premarket_leaders(key,secret,now))
-          symbols=list(dict.fromkeys(symbols))[:24]
-          symbols=[s for s in symbols if k.instrument_rejection_reason(s[4:],k.US_SYMBOL_NAMES.get(s[4:],"")) is None]
+          ranks,discovery=k.us_market_watch.fetch(key,secret,now)
+          symbols=k.us_market_watch.subscriptions(ranks)
+          for row in ranks:
+              k.US_SYMBOL_NAMES.setdefault(row.symbol,row.name)
+          if not symbols:
+              raise SystemExit("No current ranked movers; no fixed fallback")
           companies,events=k.company_context("US-late",symbols,datetime.now(zone))
           sectors={"rows":k.sector_flow_snapshot("US",datetime.now(zone))}
           evidence=k.market_evidence("US-late",previous,datetime.now(zone))+events

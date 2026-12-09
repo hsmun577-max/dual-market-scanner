@@ -26,10 +26,8 @@ def response(rows, continuation=''):
 def test_nyse_roblox_ranks_and_is_subscribed_with_correct_venue():
     rows = [row('RBLX', 'NYS'), row('AAQ', 'NAS'), row('XYY', 'AMS')]
     ranked = watch.screen(rows)
-    fixed = [f'DNASX{i}' for i in range(11)]
-    events = [f'DNYSZ{i}' for i in range(6)]
-    codes = watch.subscriptions(fixed, events, ranked)
-    assert len(codes) == 18 and codes[:11] == fixed
+    codes = watch.subscriptions(ranked, ["DNYSNOTRANKED"])
+    assert len(codes) == 3
     assert 'DNYSRBLX' in codes and 'DNASRBLX' not in codes
     assert 'DAMSXYY' in codes and 'DNASAAQ' in codes
 
@@ -40,7 +38,7 @@ def test_screen_targets_100_unique_not_100_subscriptions_and_preserves_venues():
     picked = watch.screen(ranks)
     assert len(picked) == len({r.symbol for r in picked}) == 100
     assert {'NAS', 'NYS', 'AMS'} == {r.venue for r in picked}
-    assert len(watch.subscriptions([], [], picked)) == 18
+    assert len(watch.subscriptions(picked)) == 18
     assert not watch.screen([row('ABC', 'NAS'), row('ABC', 'NYS')])
 
 
@@ -79,21 +77,27 @@ def test_stale_or_absent_rank_quote_never_supplied_as_entry():
     observations = watch.screen([watch.parsed_row(values, 'NYS', 'volume_surge')])
     assert len(observations) == 1 and observations[0].spread_pct is None
     # Ranking only emits identifiers: market, price freshness and execution gates remain separate.
-    assert watch.subscriptions([], [], observations) == ['DNYSRBLX']
+    assert watch.subscriptions(observations) == ['DNYSRBLX']
 
 
-def test_fixed_etf_routes_survive_rank_and_event_duplicates_under_existing_cap():
-    from kis_intraday import US_FIXED_STREAM_SYMBOLS
+def test_inverse_etfs_compete_and_retain_verified_routes_without_fixed_watch():
+    from dataclasses import replace
     from us_market_watch import Rank, subscriptions, STREAM_SYMBOLS
-
     def ranked(ticker, venue):
         return Rank(ticker, venue, ticker, 25, 4, 1_000_000, 40_000, .1, "volume_surge")
-
     rows = [ranked("SOXS", "NAS"), ranked("SPXS", "AMS"), ranked("RBLX", "NYS"),
             *(ranked(f"T{i}", "NAS") for i in range(40))]
-    chosen = subscriptions(US_FIXED_STREAM_SYMBOLS, ["DNASSPXS", "DAMSSOXS"], rows)
-    assert len(US_FIXED_STREAM_SYMBOLS) == 11
-    assert chosen[:11] == list(US_FIXED_STREAM_SYMBOLS)
-    assert [code for code in chosen if code[4:] in {"SOXS", "SPXS", "SQQQ"}] == [
-        "DNASSQQQ", "DAMSSOXS", "DAMSSPXS"]
-    assert "DNYSRBLX" in chosen and len(chosen) == len({code[4:] for code in chosen}) == STREAM_SYMBOLS == 18
+    chosen = subscriptions(rows, ["DNASSPXS", "DAMSUNKNOWN"])
+    assert "DNYSRBLX" in chosen and "DAMSSOXS" in chosen and "DAMSSPXS" in chosen
+    assert "DNASSOXS" not in chosen and "DNASSQQQ" not in chosen and "DAMSUNKNOWN" not in chosen
+    assert len(chosen) == len({code[4:] for code in chosen}) == STREAM_SYMBOLS == 18
+    assert subscriptions([], ["DNASAAPL"]) == []
+    assert subscriptions([replace(rows[0], gain=-2)], ["DAMSSOXS"]) == []
+
+
+def test_liquid_winners_rotate_between_runs_even_when_an_old_favorite_is_flat():
+    from dataclasses import replace
+    first = [row("AAPL","NAS"), row("RBLX","NYS")]
+    assert "DNASAAPL" in watch.subscriptions(first)
+    second = [replace(first[0], gain=0), row("CHWY","NYS"), row("TSLA","NAS")]
+    assert set(watch.subscriptions(second)) == {"DNYSCHWY", "DNASTSLA"}

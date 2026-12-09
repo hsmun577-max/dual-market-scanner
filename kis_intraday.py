@@ -65,11 +65,6 @@ from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
 
 # Common shares from the current watchlist. NXT subscription acceptance is checked per session.
 SYMBOLS = tuple(symbol.split(".")[0] for symbol in list(KR_SYMBOL_NAMES)[:9])
-US_SYMBOLS = ("AAPL", "MSFT", "NVDA", "AMD", "AMZN", "META", "GOOGL", "TSLA")
-# KIS market-data routes are provider codes, not literal exchange names.
-# SOXS/SPXS use AMS (NYSE Arca); NAS returned no bars in the Dec 8 KIS audit.
-US_FIXED_STREAM_SYMBOLS = (*(f"DNAS{ticker}" for ticker in US_SYMBOLS),
-                           "DNASSQQQ", "DAMSSOXS", "DAMSSPXS")
 # 마지막으로 읽은 KIS 장중 거래대금 순위(시장별). 테마 스냅샷의 동적 이슈 클러스터에
 # 바스켓 밖 종목으로 넘긴다. 조회 실패면 비어 있고, 그때는 클러스터가 나오지 않는다.
 INTRADAY_RANK_QUOTES = {}
@@ -1690,6 +1685,8 @@ def select_intraday_leaders(rows, limit=None):
 
 
 def daily_candidates(previous_session, overseas=False, watch=None, issuer_at=None):
+    if overseas:  # All US entry windows now use the broker's current multi-venue rank.
+        return []
     report = Path("opening-scan/latest.json")
     if not overseas and report.is_file():
         try:
@@ -1740,7 +1737,7 @@ def daily_candidates(previous_session, overseas=False, watch=None, issuer_at=Non
             print(f"직전 거래일 스캔 사용 실패 ({type(exc).__name__})")
     if not overseas:
         print("직전 거래일 전 종목 스캔 자료 없음: 기존 감시 목록 사용")
-    tickers = list(US_SYMBOLS) if overseas else [f"{symbol}.KS" for symbol in SYMBOLS]
+    tickers = [f"{symbol}.KS" for symbol in SYMBOLS]
     market = "US" if overseas else "KR"
     # 국내는 코스피·코스닥 지수를 모두 받아 종목이 상장된 시장의 지수로 판정한다. 코스피 하나로
     # 코스닥 종목을 재면 그 종목이 속하지 않은 시장의 국면이 붙는다(2026-11-26 전수점검).
@@ -2888,6 +2885,10 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
             names = {"NAS": "나스닥", "NYS": "NYSE", "AMS": "AMEX"}
             summary = (f"\n1차 순위 스캔 {us_discovery['scanned']}/{us_discovery['target']}종목 · "
                        f"실시간 호가·체결 감시 {us_discovery['stream_assigned']}종목")
+            if us_discovery.get("stream_status") == "ranking_unavailable":
+                summary += "\n순위 조회 자료 없음 · 고정 종목으로 대체하지 않음"
+            elif us_discovery.get("stream_status") == "no_qualified_movers":
+                summary += "\n상승·거래대금 기준을 충족한 감시 종목 없음"
             missing = [names[venue] for venue, part in venues.items() if not part["pages"]]
             if missing:
                 summary += "\n순위 자료 미확인: " + ", ".join(missing)
@@ -3076,7 +3077,6 @@ def main():
             rank_at = scheduled_open + timedelta(minutes=2 if market == "US-early" else -20)
             sleep(max(0, (rank_at - datetime.now(local_zone)).total_seconds()))
             us_ranked, us_discovery = us_market_watch.fetch(app_key, app_secret, datetime.now(local_zone))
-            symbols = list(US_FIXED_STREAM_SYMBOLS)
             for row in us_ranked:
                 US_SYMBOL_NAMES.setdefault(row.symbol, row.name)
         else:
@@ -3092,9 +3092,12 @@ def main():
         theme_observations = {code: item for code, item in theme_observations.items()
                               if code not in filing_observations}
         if overseas:
-            symbols = us_market_watch.subscriptions(symbols, economic_symbols, us_ranked)
+            symbols = us_market_watch.subscriptions(us_ranked, economic_symbols)
             us_discovery['stream_assigned'] = len(symbols)
             us_discovery['stream_ids'] = symbols
+            us_discovery['stream_selection'] = 'dynamic_no_fixed_symbols'
+            if not symbols:
+                us_discovery['stream_status'] = 'no_qualified_movers' if us_ranked else 'ranking_unavailable'
             dump(Path(f"{market}-discovery.json"), us_discovery)
             print("US_DISCOVERY=" + json.dumps({key:value for key,value in us_discovery.items()
                                                if key != "rows"}, ensure_ascii=False), flush=True)
@@ -3312,7 +3315,10 @@ def main():
                                     if market == "KRX" else None)))
         else:
             print(f"{market} 감시 후보 없음")
-            publish([])
+            if overseas:
+                publish([], {"decision_at": datetime.now(local_zone), "counts": {}})
+            else:
+                publish([])
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
     except (OSError, ValueError, TimeoutError, WebSocketException) as exc:

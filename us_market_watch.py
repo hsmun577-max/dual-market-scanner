@@ -8,13 +8,15 @@ from time import monotonic, sleep
 
 import requests
 
-from candidate_selection import instrument_rejection_reason
+from candidate_selection import instrument_rejection_reason, is_inverse
 
 BASE = 'https://openapi.koreainvestment.com:9443'
 EXCHANGES = ('NAS', 'NYS', 'AMS')
 LIMIT = 100
 STREAM_SYMBOLS = 18  # Retain production limit; each requires two feeds.
 MIN_PRICE = 5
+# Provider routing only: these symbols never receive a reserved watch slot.
+KIS_VENUE = {"SOXS": "AMS", "SPXS": "AMS"}
 ENDPOINTS = (
     ('volume_surge', 'volume-surge', 'HHDFS76270000', {'MINX': '0'}),
     ('gainers', 'updown-rate', 'HHDFS76290000', {'NDAY': '0', 'GUBN': '1'}),
@@ -64,7 +66,7 @@ def parsed_row(row, venue, source):
     if price is None or price < MIN_PRICE or gain is None or volume is None or volume <= 0:
         return None
     spread = 100 * (ask - bid) / ask if bid is not None and ask is not None and 0 < bid <= ask else None
-    return Rank(symbol, venue, name, price, gain, amount if amount and amount > 0 else price * volume,
+    return Rank(symbol, KIS_VENUE.get(symbol, venue), name, price, gain, amount if amount and amount > 0 else price * volume,
                 volume, spread, source)
 
 
@@ -93,28 +95,27 @@ def screen(records, limit=LIMIT):
     return (front + [r for r in filtered if r not in front])[:limit]
 
 
-def subscriptions(fixed, events, rows, limit=STREAM_SYMBOLS):
+def subscriptions(rows, events=(), limit=STREAM_SYMBOLS):
+    """Select each window's verified, liquid movers. No pinned or fallback ticker."""
     chosen = []
     by_ticker = set()
+    event_tickers = {code[4:] for code in (events or ()) if code.startswith("D")}
 
-    def add(code):
-        if code[4:] not in by_ticker and len(chosen) < limit:
-            chosen.append(code)
-            by_ticker.add(code[4:])
+    def add(row):
+        if row is not None and row.symbol not in by_ticker and len(chosen) < limit:
+            chosen.append("D" + KIS_VENUE.get(row.symbol, row.venue) + row.symbol)
+            by_ticker.add(row.symbol)
 
-    for code in fixed:
-        add(code)
-    early = [r for r in rows if r.gain > 0 and r.amount >= 100_000 and r.symbol not in by_ticker]
-    # Reserve a few live slots for rotating movers, including NYSE and AMEX, without removing
-    # the original 11. The remainder keeps the existing economic-event path.
-    first = [next((r for r in early if r.venue == venue), None) for venue in ('NYS', 'NAS', 'AMS')]
-    for row in first:
-        if row is not None:
-            add(row.code)
-    for code in events:
-        add(code)
-    for row in early:
-        add(row.code)
+    eligible = [r for r in screen(rows) if r.gain > 0 and r.amount >= 100_000]
+    # Keep all active venues represented when space permits. An inverse ETF and
+    # fresh event names can compete only if present in this same rank snapshot.
+    for venue in EXCHANGES:
+        add(next((r for r in eligible if r.venue == venue), None))
+    add(next((r for r in eligible if is_inverse(r.symbol,r.name)), None))
+    for row in [r for r in eligible if r.symbol in event_tickers][:3]:
+        add(row)
+    for row in eligible:
+        add(row)
     return chosen
 
 
