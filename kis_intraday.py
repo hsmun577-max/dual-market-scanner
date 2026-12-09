@@ -43,6 +43,7 @@ import issuer_surge_watch
 import ignition_watch
 import impulse_watch
 import swing_reclaim
+import prebreak_watch
 import trigger_watch
 from candidate_selection import liquidity_rejection_reason
 from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
@@ -2090,7 +2091,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                   observation_only=False, resistance=None, refresh_context=None, companies=None,
                   sector_snapshot=None, followup_minutes=30, volume_baseline=None,
                   reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
-                  trigger_reference=None):
+                  trigger_reference=None, prebreak_hours=None):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2164,6 +2165,38 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     live_observations[code] = dict(name=name, tags=tags)
             if live_observations:
                 coverage['trigger_observations'] = live_observations
+        if market == "KRX" and source == "stream" and prebreak_hours is not None:
+            from catalyst_track import confirmed_catalyst
+            shadow = {}
+            previous = last_completed_session("KR", decision_at).isoformat()
+            for code, hour in prebreak_hours.items():
+                if code in rejected_set or code in incomplete_tape or code not in decisions:
+                    continue
+                company = (companies or {}).get(code) or {}
+                v = company.get("price_indicators") or {}
+                setup = v.get(prebreak_watch.SOURCE)
+                if (not setup or v.get("data_date") != previous
+                        or classify_asset(intraday_instrument(code, False, company))[0] != "stock"
+                        or liquidity_rejection_reason(dict(
+                            intraday_instrument(code, False, company), indicators=v), "KR")):
+                    continue
+                catalyst = confirmed_catalyst(company, decision_at, "KR") or {}
+                try:
+                    fresh = datetime.fromisoformat(catalyst.get("observed_at", ""))
+                    fresh = decision_at - timedelta(hours=24) <= fresh < decision_at
+                except (TypeError, ValueError):
+                    fresh = False
+                reason, plan = prebreak_watch.assess(
+                    setup, hour, quotes.get(code), decision_at, v.get("price"),
+                    relative_ok=v.get("market_lag_sessions") == 0 and
+                        prebreak_watch.positive(v.get("relative_strength")),
+                    context_ok=(not observation_only and company.get("filing_status") == "checked"
+                                and not (v.get("overheated") or v.get("breakdown") or company.get("nonchart_risk"))
+                                and context_status(evidence or [], samples_path.stem, code, decision_at) == "supported"),
+                    catalyst=catalyst.get("eligible") is True and fresh, spread_limit=MAX_SPREAD_PCT,
+                    quote_age_limit=MAX_QUOTE_AGE)
+                shadow[code] = dict(status=reason, plan=plan)
+            coverage["prebreak_shadow"] = shadow
         if market == "US" and source == "stream":
             # Counts only: acceptance alone does not prove live prices were received.
             coverage = {"stream_coverage": {symbol: {
@@ -3154,8 +3187,23 @@ def main():
                     sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS)
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
+            prebreak_hours = None
+            if market == "KRX" and args.intraday_leaders:
+                prebreak_hours = {}
+                hour_at = datetime.now(local_zone)
+                session_open = calendar.session_open(today).to_pydatetime().astimezone(local_zone)
+                for code in entry_symbols:
+                    v = (companies.get(code) or {}).get("price_indicators") or {}
+                    if not v.get(prebreak_watch.SOURCE):
+                        continue
+                    ticker = code + (".KQ" if code + ".KQ" in KR_SYMBOL_NAMES else ".KS")
+                    try:
+                        prebreak_hours[code] = prebreak_watch.completed_hour(
+                            (history[ticker] if history is not None else None), session_open, hour_at)
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        prebreak_hours[code] = None
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
-                                trigger_reference=(trigger_watch.reference_rows(
+                                prebreak_hours=prebreak_hours, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
                                     if market == "KRX" else None)))
         else:

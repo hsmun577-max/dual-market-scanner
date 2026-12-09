@@ -1,0 +1,176 @@
+"""Domestic pre-breakout research/watch; deliberately not an executable entry."""
+import math
+import re
+
+from candidate_selection import (MIN_AVERAGE_TURNOVER, instrument_rejection_reason,
+                                 meets_price_floor)
+from research_asset import is_fund
+
+SOURCE = "prebreak_watch"
+MAX_ROWS = 3
+
+
+def positive(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def daily_structure(bars):
+    """20 completed (open, high, low, close, volume) rows, oldest first."""
+    if len(bars) != 20 or any(len(b) != 5 or not all(positive(v) for v in b)
+                              or not b[2] <= min(b[0], b[3]) <= max(b[0], b[3]) <= b[1]
+                              for b in bars):
+        return None
+    base = bars[-5:]
+    price = base[-1][3]
+    base_high = max(b[1] for b in base)
+    low = min(b[2] for b in base[-2:])
+    if not min(b[2] for b in base[:2]) < min(b[2] for b in base[2:]) <= low < price:
+        return None
+    earlier = bars[:-5]
+    old_range = max(b[1] for b in earlier) - min(b[2] for b in earlier)
+    new_range = base_high - min(b[2] for b in base)
+    if not 0 < new_range <= .65 * old_range or new_range > .085 * price:
+        return None
+    down = [b[4] for prev, b in zip(bars[-6:-1], base) if b[3] < prev[3]]
+    up = [b[4] for prev, b in zip(bars[-6:-1], base) if b[3] > prev[3]]
+    if not down or not up or sum(down) / len(down) >= sum(up) / len(up):
+        return None
+    peak = max(b[1] for b in earlier)
+    if base_high >= peak:
+        return None
+    # An early reversal can be far below its old peak. Use its closest verified
+    # overhead swing high instead of treating the far-away 20-day peak as reward.
+    rebound = price < .92 * peak
+    local_highs = [earlier[i][1] for i in range(1, len(earlier)-1)
+                   if earlier[i][1] > max(earlier[i-1][1], earlier[i+1][1])]
+    resistance = min((h for h in [*local_highs, peak] if h > base_high), default=peak)
+    if not .025 <= resistance / price - 1 <= .12:
+        return None
+    return dict(kind="rebound" if rebound else "compression", pivot=resistance,
+                local_trigger=max(b[1] for b in base[-2:]), support=low,
+                base_range=new_range / price)
+
+
+def ranked(report, session):
+    picks = {}
+    if not session:
+        return []
+    for row in report.get("results") or ():
+        symbol = row.get("symbol") or ""
+        v = row.get("indicators") or {}
+        setup = v.get(SOURCE) or {}
+        avg, price, rs = (v.get(k) for k in ("average_turnover_20d", "price", "relative_strength"))
+        if (row.get("market") != "KR" or not re.fullmatch(r"[0-9]{6}\.K[QS]", symbol)
+                or is_fund(row) or instrument_rejection_reason(symbol, row.get("name"), row.get("asset_type"))
+                or row.get("nonchart_risk") or v.get("breakdown") or v.get("overheated")
+                or v.get("data_date") != session or v.get("market_lag_sessions") != 0
+                or not positive(avg) or avg < MIN_AVERAGE_TURNOVER["KR"]
+                or not positive(price) or not meets_price_floor(symbol, "KR", price)
+                or not positive(rs) or not isinstance(setup, dict)):
+            continue
+        trigger, pivot, support = (setup.get(k) for k in ("local_trigger","pivot","support"))
+        if (not all(map(positive, (trigger, pivot, support)))
+                or not support < price <= trigger < pivot):
+            continue
+        picks[symbol] = dict(kind=setup.get("kind"), pivot=pivot, local_trigger=trigger, support=support,
+                             base_range=setup.get("base_range") or 0, symbol=symbol,
+                             name=row.get("name") or symbol, average_turnover=avg)
+    return sorted(picks.values(), key=lambda r: (r["base_range"], -r["average_turnover"],r["symbol"]))
+
+
+def lines(report, session):
+    rows = ranked(report, session)
+    if not rows:
+        return []
+    result = ["🔎 돌파 전 선행 관찰 · 매수 아님"]
+    for r in rows[:MAX_ROWS]:
+        label = "반등형" if r["kind"] == "rebound" else "가격 압축형"
+        result.append(f"• {r['name']} ({r['symbol'][:6]}) · {label} · 눌림 회복 기준 {r['local_trigger']:,.0f}원"
+                      f" / 주요 저항 {r['pivot']:,.0f}원")
+    return result
+
+
+def net_reward_risk(entry, support, resistance, roundtrip=.003):
+    """Approximate costs on both sides of the reward/risk comparison."""
+    if not all(map(positive, (entry, support, resistance))) or not support < entry < resistance:
+        return None
+    cost = entry * roundtrip
+    return (resistance - entry - cost) / (entry - support + cost)
+
+
+def completed_hour(frame, opens, at):
+    """One exchange-aligned completed hour ending before at; no gap-filled candles."""
+    from datetime import timedelta
+    import pandas as pd
+    if (frame is None or frame.index.tz is None or not frame.index.is_unique
+            or opens.tzinfo is None or at.tzinfo is None
+            or (at - opens) // timedelta(hours=1) < 1):
+        return None
+    end = opens + ((at - opens) // timedelta(hours=1)) * timedelta(hours=1)
+    start = end - timedelta(hours=1)
+    data = frame[["Open","High","Low","Close","Volume"]].copy().sort_index()
+    data.index = data.index.tz_convert(opens.tzinfo)
+
+    def window(anchor):
+        clocks = pd.date_range(anchor, periods=12, freq="5min")
+        rows = list(data.reindex(clocks).itertuples(index=False,name=None))
+        if not all(all(map(positive,b)) and b[2] <= min(b[0],b[3]) <= max(b[0],b[3]) <= b[1]
+                   for b in rows):
+            return None
+        return dict(open=rows[0][0], close=rows[-1][3], high=max(b[1] for b in rows),
+                    low=min(b[2] for b in rows), volume=sum(b[4] for b in rows))
+
+    current = window(start)
+    if current is None:
+        return None
+    dates = sorted({stamp.date() for stamp in data.index if stamp.date() < start.date()})[-5:]
+    references = [window(start.replace(year=d.year,month=d.month,day=d.day)) for d in dates]
+    volumes = [r["volume"] for r in references if r is not None]
+    if len(volumes) < 3:
+        return None
+    return dict(**current, volume_ratio=current["volume"]/(sum(volumes)/len(volumes)), end=end.isoformat())
+
+
+def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalyst=False,
+           context_ok=False, spread_limit=.005, quote_age_limit=30):
+    """Record a candidate without producing any buy row, hold, exit, or order."""
+    from datetime import datetime, timedelta
+    from surge_continuation import above_gain_cap
+    if not hour:
+        return "missing_completed_hour", None
+    try:
+        hour_age = at - datetime.fromisoformat(hour["end"])
+        if not timedelta(0) <= hour_age < timedelta(hours=1):
+            return "missing_completed_hour", None
+    except (KeyError, ValueError, TypeError):
+        return "missing_completed_hour", None
+    if not all(map(positive, (previous_close, setup.get("support"), setup.get("pivot"),
+                              setup.get("local_trigger"), hour.get("volume_ratio")))):
+        return "unverified_reference", None
+    support, trigger, pivot = (setup[k] for k in ("support","local_trigger","pivot"))
+    if hour["low"] <= support or not trigger < hour["close"] < pivot or hour["high"] >= pivot:
+        return "no_prebreak_reclaim", None
+    if hour["volume_ratio"] < 1.8:
+        return "weak_same_hour_volume", None
+    if not quote:
+        return "missing_quote", None
+    try:
+        age = (at - datetime.fromisoformat(quote["event_time"])).total_seconds()
+    except (ValueError, TypeError, KeyError):
+        return "missing_quote", None
+    ask, bid = quote.get("ask"), quote.get("bid")
+    if (not 0 <= age <= quote_age_limit or not all(map(positive,(ask,bid)))
+            or not 0 < bid <= ask or (ask-bid) / bid > spread_limit):
+        return "unusable_quote", None
+    if not trigger < bid <= ask < pivot or above_gain_cap(ask, previous_close):
+        return "price_not_in_prebreak_window", None
+    if not relative_ok or not context_ok or not catalyst:
+        return "context_unverified", None
+    stop = max(support, ask*.97)
+    # Cross the spread on entry and account for an equal absolute spread on exit.
+    ratio = net_reward_risk(ask, stop-(ask-bid), pivot-(ask-bid))
+    if ratio is None or ratio < 2:
+        return "insufficient_reward_to_first_resistance", None
+    return "shadow_only", dict(entry=ask, stop=stop, first_resistance=pivot,
+                               volume_ratio=hour["volume_ratio"], reward_risk=ratio,
+                               hour_end=hour["end"])
