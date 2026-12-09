@@ -40,11 +40,17 @@ import us_market_watch
 import us_premarket_volume
 import surge_continuation
 import issuer_surge_watch
+import ignition_watch
 import impulse_watch
 from candidate_selection import liquidity_rejection_reason
 from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
 
-OBSERVATION_ONLY_SOURCES = frozenset({issuer_surge_watch.SOURCE, FILING_SOURCE})
+OBSERVATION_STATUSES = {
+    FILING_SOURCE: "official_filing_observation_only",
+    issuer_surge_watch.SOURCE: "issuer_surge_observation_only",
+    ignition_watch.SOURCE: "early_momentum_observation_only",
+}
+OBSERVATION_ONLY_SOURCES = frozenset(OBSERVATION_STATUSES)
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -2110,10 +2116,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if symbol in rejected_set:
                 decisions[symbol] = "subscription_failed"
                 continue
-            if theme_observations.get(symbol, {}).get('source') in OBSERVATION_ONLY_SOURCES:
-                decisions[symbol] = (
-                    "official_filing_observation_only" if theme_observations[symbol]['source'] == FILING_SOURCE
-                    else "issuer_surge_observation_only")
+            observation_status = OBSERVATION_STATUSES.get(theme_observations.get(symbol, {}).get("source"))
+            if observation_status:
+                decisions[symbol] = observation_status
                 continue
             observed_bars = bars[symbol]
             if symbol in incomplete_tape:
@@ -2625,6 +2630,7 @@ NO_SIGNAL_REASONS = {
     "no_confirmed_breakout": "고점 돌파·거래량 미충족",
     "no_price_breakout": "고점 돌파 미확인",
     "issuer_surge_observation_only": "새 호재·거래량 급증 관찰",
+    "early_momentum_observation_only": "초기 상승 감시 · 매수 아님",
     "vwap_not_recovered": "거래량 가중평균가 회복 미확인",
     "first_pullback_not_supported": "첫 눌림 지지 미확인",
     "pullback_entry_not_confirmed": "눌림 뒤 재상승 미확인",
@@ -2977,12 +2983,24 @@ def main():
                 theme_observations[code] = item
                 KR_SYMBOL_NAMES[item['symbol']] = item['name']
             print(f"KRX 급락 뒤 회복 감시: {', '.join(recovery_candidates) or '없음'}", flush=True)
+        if market == "KRX" and len(symbols) < 18:
+            ignition_candidates = ignition_watch.from_file(
+                Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
+            active = []
+            for code, item in ignition_candidates.items():
+                if len(symbols) >= 18:
+                    break
+                symbols.append(code)
+                theme_observations[code] = item
+                KR_SYMBOL_NAMES[item['symbol']] = item['name']
+                active.append(code)
+            print(f"KRX 초기 상승 감시: {', '.join(active) or '없음'}", flush=True)
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]
             filing_codes = [code for code, item in theme_observations.items() if item.get('source') == FILING_SOURCE]
-            theme_codes = [code for code in theme_observations if code not in issuer_codes and code not in filing_codes
-                           and theme_observations[code].get("source") not in impulse_watch.RETEST_SOURCES]
+            theme_codes = [code for code in theme_observations if theme_observations[code].get("source") not in
+                           (impulse_watch.RETEST_SOURCES | OBSERVATION_ONLY_SOURCES)]
             if filing_codes:
                 print(f"{market} 주요 공시 관찰(매수 아님): {', '.join(filing_codes)}", flush=True)
             if theme_codes:
