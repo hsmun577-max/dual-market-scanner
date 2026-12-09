@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '30 21 * * 0-4'
     - cron: '30 22 * * 0-4'
+    - cron: '37 2 * * 1-5'  # KST 11:37; fresh discovery at 13:00
   workflow_dispatch:
     inputs:
       market:
@@ -13,6 +14,7 @@ on:
         options:
           - NXT
           - KRX
+          - KRX-afternoon
 
 permissions:
   contents: read
@@ -55,10 +57,14 @@ jobs:
             fi
           done
       - name: Collect opening data and notify
-        if: matrix.source == 'daily' || inputs.market == 'KRX' || github.event.schedule == '30 22 * * 0-4'
+        if: >-
+          ((inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5') && matrix.source == 'leaders')
+          || ((inputs.market != 'KRX-afternoon' && github.event.schedule != '37 2 * * 1-5')
+          && (matrix.source == 'daily' || inputs.market == 'KRX' || github.event.schedule == '30 22 * * 0-4'))
         env:
           CANDIDATE_SOURCE: ${{ matrix.source }}
-          MARKET: ${{ inputs.market || (github.event.schedule == '30 21 * * 0-4' && 'NXT' || 'KRX') }}
+          MARKET: ${{ inputs.market == 'KRX-afternoon' && 'KRX' || inputs.market || (github.event.schedule == '30 21 * * 0-4' && 'NXT' || 'KRX') }}
+          AFTERNOON: ${{ inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5' }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
@@ -72,6 +78,9 @@ jobs:
           fi
           if [[ "$CANDIDATE_SOURCE" == leaders ]]; then
             context_args+=(--intraday-leaders)
+          fi
+          if [[ "$AFTERNOON" == true ]]; then
+            context_args+=(--afternoon)
           fi
           set +e
           python -u kis_intraday.py "$MARKET" "${context_args[@]}" 2>&1 | tee intraday-status.log
@@ -97,7 +106,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.source == 'daily' && 'intraday-replay' || 'intraday-replay-leaders' }}
+          name: ${{ (inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5') && 'intraday-replay-afternoon' || matrix.source == 'daily' && 'intraday-replay' || 'intraday-replay-leaders' }}
           path: |
             *-replay.json
             *-delivery.json

@@ -76,6 +76,10 @@ def market_reference_lines(regime, snapshots, market=None):
     themes = [snap for snap in (snapshots or []) if isinstance(snap, dict)
               and (market is None or snap.get("market") in (None, market))]
     for snap in themes:
+        if snap.get("mode") == "premarket":
+            from us_premarket_context import lines as premarket_lines
+            lines.extend(["", *premarket_lines(snap)])
+            continue
         # Keep the original turnover-weighted ranking and timestamp. The full news
         # text and dynamic clusters remain in the analysis, not in the brief alert.
         try:

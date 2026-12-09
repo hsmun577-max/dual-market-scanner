@@ -89,6 +89,20 @@ def market_frame(last_sessions, sessions=25):
 
 
 class LocalIndexFallback(unittest.TestCase):
+    def setUp(self):
+        provider = patch("kr_index_prices.naver_closes", return_value=pd.DataFrame())
+        self.secondary = provider.start()
+        self.addCleanup(provider.stop)
+
+    def test_secondary_provider_recovers_a_missing_local_index(self):
+        previous = date(2026, 11, 19)
+        primary = market_frame({"^KS11": previous})
+        self.secondary.return_value = market_frame({"^KQ11": previous})["^KQ11"]
+        with patch("kis_intraday.yf.download", return_value=primary):
+            result = market_evidence("KRX", previous, OPENS)
+        self.secondary.assert_called_once_with("^KQ11", previous)
+        self.assertEqual(result[0]["snapshot"]["^KQ11"]["date"], "2026-11-19")
+
     def test_one_session_lag_still_produces_a_market_record(self):
         previous = date(2026, 11, 19)
         data = market_frame({"^KS11": date(2026, 11, 18), "^KQ11": previous})

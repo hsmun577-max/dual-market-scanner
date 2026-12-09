@@ -909,7 +909,13 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
     through = (today - timedelta(days=1)).isoformat() if mode == "previous" else None
     # 기준지수의 세션별 등락: 구성종목의 기준 세션과 견줄 값. 지수가 세션을 건너뛰었으면
     # 그 사실을 따로 남기고 상대강도는 계산하지 않는다(아래).
-    benchmark_moves = benchmark_session_moves(_frame(prices, benchmark))
+    benchmark_frame = _frame(prices, benchmark)
+    if market == "KR" and not live and downloader is None and now.utcoffset() is not None:
+        from scanner import last_completed_session
+        from kr_index_prices import recover
+        completed = last_completed_session(market, now)
+        benchmark_frame, snapshot["benchmark_source"] = recover(benchmark_frame, benchmark, completed)
+    benchmark_moves = benchmark_session_moves(benchmark_frame)
     if through:
         benchmark_moves = {day: move for day, move in benchmark_moves.items() if day <= through}
     metrics = {}

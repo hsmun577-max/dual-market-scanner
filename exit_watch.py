@@ -434,7 +434,7 @@ def previous_analysis(market, workflow="preopen-delivery.yml", runner=None, limi
 
 INTRADAY_SOURCES = {
     "NXT": ("kis-intraday.yml", ("intraday-replay",), ("NXT",)),
-    "KRX": ("kis-intraday.yml", ("intraday-replay", "intraday-replay-leaders"), ("KRX",)),
+    "KRX": ("kis-intraday.yml", ("intraday-replay", "intraday-replay-leaders", "intraday-replay-afternoon"), ("KRX",)),
     "US_PRE": ("kis-us-intraday.yml", ("intraday-replay",), ("US-early",)),
     "US": ("kis-us-intraday.yml", ("intraday-replay",), ("US-late", "US-open")),
 }
@@ -542,7 +542,7 @@ def import_intraday_watch(report, artifact_market, *, runner=None, now=None):
                if isinstance(run, dict) and run.get("databaseId")
                and (created := _day(run.get("createdAt"))) is not None
                and (now.date() - created).days <= 15
-               for name in artifact_names if f"{run['databaseId']}/{name}" not in state["intraday_seen"]][:10]
+               for name in artifact_names if f"{run['databaseId']}/{name}" not in state["intraday_seen"]][:16]
     imported = {}
     if pending:
         with ThreadPoolExecutor(max_workers=5) as pool:

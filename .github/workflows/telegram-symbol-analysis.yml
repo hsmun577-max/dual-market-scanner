@@ -21,7 +21,9 @@ jobs:
   reply:
     if: vars.TELEGRAM_REPLY_MODE != 'service'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # This repository is public: GitHub-hosted standard runner minutes are free.
+    # A private fork keeps the 10-minute window to avoid unapproved runner charges.
+    timeout-minutes: ${{ github.event.repository.private && 20 || 135 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,4 +39,4 @@ jobs:
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
-        run: python -u telegram_symbol_bot.py --serve --window 600
+        run: python -u telegram_symbol_bot.py --serve --window ${{ github.event.repository.private && 600 || 7200 }}
