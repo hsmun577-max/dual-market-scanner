@@ -80,3 +80,20 @@ def test_stale_or_absent_rank_quote_never_supplied_as_entry():
     assert len(observations) == 1 and observations[0].spread_pct is None
     # Ranking only emits identifiers: market, price freshness and execution gates remain separate.
     assert watch.subscriptions([], [], observations) == ['DNYSRBLX']
+
+
+def test_fixed_etf_routes_survive_rank_and_event_duplicates_under_existing_cap():
+    from kis_intraday import US_FIXED_STREAM_SYMBOLS
+    from us_market_watch import Rank, subscriptions, STREAM_SYMBOLS
+
+    def ranked(ticker, venue):
+        return Rank(ticker, venue, ticker, 25, 4, 1_000_000, 40_000, .1, "volume_surge")
+
+    rows = [ranked("SOXS", "NAS"), ranked("SPXS", "AMS"), ranked("RBLX", "NYS"),
+            *(ranked(f"T{i}", "NAS") for i in range(40))]
+    chosen = subscriptions(US_FIXED_STREAM_SYMBOLS, ["DNASSPXS", "DAMSSOXS"], rows)
+    assert len(US_FIXED_STREAM_SYMBOLS) == 11
+    assert chosen[:11] == list(US_FIXED_STREAM_SYMBOLS)
+    assert [code for code in chosen if code[4:] in {"SOXS", "SPXS", "SQQQ"}] == [
+        "DNASSQQQ", "DAMSSOXS", "DAMSSPXS"]
+    assert "DNYSRBLX" in chosen and len(chosen) == len({code[4:] for code in chosen}) == STREAM_SYMBOLS == 18
