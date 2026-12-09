@@ -7,7 +7,7 @@ from candidate_selection import liquidity_rejection_reason, MIN_DEMAND_VOLUME_RA
 from catalyst_policy import stamp
 from supply_flow import number
 
-GAIN_CAP = 9
+GAIN_CAP = 10
 KST = ZoneInfo("Asia/Seoul")
 
 

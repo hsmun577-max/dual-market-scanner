@@ -72,10 +72,10 @@ def test_live_rank_keeps_normal_cap_and_watches_hot_member_only_with_peer():
     assert not rank_watch([gen, dict(peer, prdy_ctrt='-1')], fund_name=k.FUND_NAME)
 
 
-def test_regular_rank_accepts_exactly_nine_and_reserves_liquid_unsupported_symbol():
+def test_regular_rank_accepts_exactly_ten_and_reserves_liquid_unsupported_symbol():
     from theme_watch import rank_continuation_watch
-    exact = rank_row('005490', 'POSCO홀딩스', 9)
-    over = rank_row('004020', '현대제철', 9.01)
+    exact = rank_row('005490', 'POSCO홀딩스', 10)
+    over = rank_row('004020', '현대제철', 10.01)
     thin = rank_row('011170', '롯데케미칼', 12, turnover=3_999_999_999)
     unknown = rank_row('999999', '모르는 종목', 13)
     rows = [exact, over, thin, unknown]

@@ -1978,7 +1978,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         if (not valid_volume_baseline(reference) or not valid_volume_baseline(anchor)
                 or abs(reference / indicators['price'] - 1) > .005):
             return "impulse_evidence_unverified", None
-        # Use the impulse/pause high for this setup. For >9% the independent
+        # Use the impulse/pause high for this setup. Above the gain cap the independent
         # 20-day high and fresh overnight catalyst checks still apply below.
         if not continuation:
             cap = floor_order_price(Decimal(str(anchor)) *
@@ -2633,7 +2633,7 @@ NO_SIGNAL_REASONS = {
     "impulse_volume_unconfirmed": "재돌파 동시간대 거래량 미달",
     "impulse_retest_unconfirmed": "최근 급등 고점 돌파·지지 미확인",
     "continuation_reference_unverified": "전일 종가 미확인",
-    "continuation_observation_only": "9% 초과 · 관찰",
+    "continuation_observation_only": f"{surge_continuation.GAIN_CAP}% 초과 · 관찰",
     "continuation_evidence_unverified": "익일 강세 판단 자료 미확인",
     "continuation_liquidity": "익일 예외 거래대금 미달",
     "continuation_previous_volume": "익일 예외 전일 거래량 미달",
@@ -2717,7 +2717,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                       f"  {reason} · 거래량 {ratio:.1f}배"])
         overnight = company.get("continuation") or {}
         if overnight.get("next_session"):
-            lines.append(f"  9% 예외 · 다음 거래일 강세 지속 근거 확인 ({overnight['next_session'][5:]})")
+            lines.append(f"  {surge_continuation.GAIN_CAP}% 초과 예외 · 다음 거래일 강세 지속 근거 확인 ({overnight['next_session'][5:]})")
         shown.append({"ticker": ticker, "name": instrument["name"]})
     if len(ready) > 5:
         lines.append(rest_note(len(ready), 5, "종목"))

@@ -146,11 +146,12 @@ def test_theme_watch_requires_a_fresh_prior_high_retest_and_preserves_risk_contr
             'theme_entry_evidence_unverified', None)
 
 
-def test_over_nine_is_not_a_buy_without_a_fresh_next_session_continuation_setup():
+def test_over_ten_is_not_a_buy_without_a_fresh_next_session_continuation_setup():
     from surge_continuation import above_gain_cap
 
-    assert not above_gain_cap(10900, 10000)
-    assert above_gain_cap(10901, 10000)
+    assert not above_gain_cap(10950, 10000)
+    assert not above_gain_cap(11000, 10000)
+    assert above_gain_cap(11001, 10000)
     bars, quote, context, company = sample()
     company['price_indicators'].update(
         price=9100, data_date='2026-11-23', average_turnover_20d=8e9,
@@ -185,7 +186,7 @@ def test_over_nine_is_not_a_buy_without_a_fresh_next_session_continuation_setup(
         assert k.evaluate_candidate(*base, **opts) == ('continuation_demand_unconfirmed', None)
 
 
-def test_impulse_route_requires_live_retest_and_does_not_override_nine_percent_gate():
+def test_impulse_route_requires_live_retest_and_does_not_override_ten_percent_gate():
     bars, quote, context, company = sample()
     company['price_indicators'].update(
         price=9900, data_date='2026-11-23', average_turnover_20d=8e9, overheated=True,
