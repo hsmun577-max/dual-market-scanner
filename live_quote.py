@@ -23,6 +23,7 @@ Three rules hold:
   limitations text is rewritten to match what actually happened.
 """
 import math
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import exchange_calendars
@@ -93,6 +94,9 @@ def _client():
 def fetch(market, symbol, at, client=None):
     """One quote for one instrument, with the reason it is not there when it is not."""
     state = session_state(market, at)
+    us = str(market).upper() == "US"
+    if us and state == "preopen" and at.astimezone(NY).time() >= time(4):
+        state = "premarket"
     record = {"market": market, "symbol": symbol, "checked_at": at.isoformat() if at else None,
               "meaning": MEANING}
     if state == "closed":
@@ -116,13 +120,16 @@ def fetch(market, symbol, at, client=None):
         return {**record, "status": "unavailable", "reason": type(exc).__name__}
     if not quote:
         return {**record, "status": "unavailable", "reason": "no_order_book_returned"}
+    if us and not rest_fallback.fresh_quote(quote, datetime.now(NY)):
+        return {**record, "status":"unavailable","reason":"stale_or_untimed_order_book"}
+
     ask, bid = _number(quote.get("ask")), _number(quote.get("bid"))
     if ask is None or bid is None or ask <= 0 or bid <= 0:
         return {**record, "status": "unavailable", "reason": "incomplete_order_book"}
     return {**record, "status": "observed", "price": _number(quote.get("price")),
             "bid": bid, "ask": ask, "spread_pct": _number(quote.get("spread_pct")),
             "source": quote.get("source"), "exchange": quote.get("exchange"),
-            "session": state}
+            "session": state, **({"event_time": quote["event_time"]} if us else {})}
 
 
 def _targets(report, limit):
@@ -208,9 +215,9 @@ def quote_line(quote, market=None):
     parts.append(f"매수 {fmt(bid)} / 매도 {fmt(ask)}")
     if spread is not None:
         parts.append(f"스프레드 {spread:.2f}%")
-    stamp = str(quote.get("checked_at") or "")[11:16]
+    stamp = str(quote.get("event_time") or quote.get("checked_at") or "")[11:16]
     head = " · ".join(parts) + (f" ({stamp})" if stamp else "")
-    return head + " · 체결 아님"
+    return ("프리장 · " if quote.get("session") == "premarket" else "") + head + " · 체결 아님"
 
 
 def _rewrite_limitations(report, summary):

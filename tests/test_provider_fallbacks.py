@@ -228,3 +228,34 @@ class SecFinancialsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_us_one_level_book_uses_correct_request_and_preserves_provider_time():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    now=datetime(2026,12,9,4,50,4,tzinfo=ZoneInfo("America/New_York"))
+    body={"output1":{"rsym":"DAMSSOXS","last":"56","dymd":"20261209","dhms":"045002"},
+          "output2":[{"pbid1":"55.99","pask1":"56.01"}]}
+    book=rest_fallback.parse_overseas_quote(body,"SOXS","AMS",now)
+    assert book["price"]==56 and book["bid"]==55.99 and book["ask"]==56.01
+    assert book["event_time"]==now.replace(second=2).isoformat()
+    assert rest_fallback.fresh_quote(book,now)
+    assert not rest_fallback.fresh_quote(book,now.replace(second=20))
+    with patch("rest_fallback._get",return_value=body) as request:
+        assert rest_fallback.overseas_quote(Mock(),"SOXS","AMS") is not None
+        assert request.call_args.args[1:]==(
+          "/uapi/overseas-price/v1/quotations/inquire-asking-price","HHDFS76200100",
+          {"AUTH":"","EXCD":"AMS","SYMB":"SOXS"})
+
+
+def test_us_quote_missing_or_wrong_timestamp_is_not_fresh():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    now=datetime(2026,12,9,4,50,4,tzinfo=ZoneInfo("America/New_York"))
+    body={"output1":{"rsym":"DNASNVDA","dymd":"20261208","dhms":"045002"},
+          "output2":{"pask1":"129.19","pbid1":"129.18"}}
+    result=rest_fallback.parse_overseas_quote(body,"NVDA","NAS",now)
+    assert result["ask"]==129.19
+    assert not rest_fallback.fresh_quote(result,now)
+    assert rest_fallback.parse_overseas_quote(
+        {"output2":{"rsym":"DNASAAPL","pask1":"129.19","pbid1":"129.18"}},"NVDA","NAS",now) is None

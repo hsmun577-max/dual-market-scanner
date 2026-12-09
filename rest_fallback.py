@@ -126,20 +126,66 @@ def overseas_bars(client, symbol, opens, closes, exchange=None):
     return {}
 
 
+def parse_overseas_quote(body, symbol, exchange, observed):
+    """Read provider book sections, without assigning a fetch timestamp to the quote."""
+    def rows(key):
+        data = body.get(key)
+        if isinstance(data, dict):
+            return [data]
+        return [r for r in data or () if isinstance(r, dict)] if isinstance(data, list) else []
+
+    def matches(row):
+        code = str(row.get("rsym") or "").strip().upper()
+        return not code or code in {symbol.upper(), "D"+exchange+symbol.upper()}
+
+    meta = [r for r in rows("output1") if matches(r)]
+    for row in [*rows("output2"), *meta, *rows("output3")]:
+        if not matches(row):
+            continue
+        bid = _number(row.get("pbid1"))
+        ask = _number(row.get("pask1"))
+        if bid is None or ask is None or not 0 < bid <= ask:
+            continue
+        info = meta[0] if len(meta) == 1 else {}
+        stamp_row = row if row.get("dymd") or row.get("dhms") else info
+        stamp = None
+        try:
+            date = str(stamp_row.get("dymd") or "").strip()
+            clock = str(stamp_row.get("dhms") or "").strip()
+            if len(date) == 8 and len(clock) == 6 and date.isdigit() and clock.isdigit():
+                tick = datetime.strptime(date+clock,"%Y%m%d%H%M%S")
+                # Only use a venue clock that matches actual current time. This
+                # discards a trade-session date, zero placeholders and stale books.
+                if observed.utcoffset() is not None:
+                    matches_now = [tick.replace(tzinfo=z) for z in (NY,KST)
+                                   if 0 <= (observed-tick.replace(tzinfo=z)).total_seconds() <= 10]
+                    if len(matches_now) == 1:
+                        stamp = matches_now[0].isoformat()
+        except (ValueError, TypeError):
+            pass
+        return {"bid": bid,"ask": ask,"spread_pct":round((ask-bid)*200/(ask+bid),4),
+                "price": _number(info.get("last") or row.get("last")),
+                "exchange": exchange,"source":"KIS REST overseas asking price",
+                **({"event_time": stamp} if stamp else {})}
+    return None
+
+
 def overseas_quote(client, symbol, exchange=None):
     for code in ([exchange] if exchange else US_EXCHANGES):
-        body = _get(client, "/uapi/overseas-price/v1/quotations/inquire-asking-price-exp-ccn",
-                    "HHDFS76200200", {"AUTH": "", "EXCD": code, "SYMB": symbol})
-        output = body.get("output1") or body.get("output2") or {}
-        ask = next((_number(output.get(key)) for key in ("pask1", "askp1", "ask1")
-                    if _number(output.get(key))), None)
-        bid = next((_number(output.get(key)) for key in ("pbid1", "bidp1", "bid1")
-                    if _number(output.get(key))), None)
-        if ask and bid and ask > 0 and bid > 0 and ask >= bid:
-            return {"bid": bid, "ask": ask, "spread_pct": round((ask - bid) * 200 / (ask + bid), 4),
-                    "price": _number((body.get("output2") or output).get("last")),
-                    "source": "KIS REST overseas asking price", "exchange": code}
+        body = _get(client, "/uapi/overseas-price/v1/quotations/inquire-asking-price",
+                    "HHDFS76200100", {"AUTH": "", "EXCD": code, "SYMB": symbol})
+        quote = parse_overseas_quote(body,symbol,code,datetime.now(KST))
+        if quote:
+            return quote
     return None
+
+
+def fresh_quote(quote, as_of, max_age=10):
+    try:
+        age = (as_of-datetime.fromisoformat(quote["event_time"])).total_seconds()
+        return 0 <= age <= max_age
+    except (TypeError, ValueError, KeyError):
+        return False
 
 
 def market_snapshot(market, symbols, opens, closes, client=None):
@@ -151,8 +197,9 @@ def market_snapshot(market, symbols, opens, closes, client=None):
         code = symbol[4:] if overseas else symbol
         try:
             if overseas:
-                found = overseas_bars(client, code, opens, closes)
-                quote = overseas_quote(client, code)
+                venue = symbol[1:4] if symbol[1:4] in US_EXCHANGES else None
+                found = overseas_bars(client, code, opens, closes, venue)
+                quote = overseas_quote(client, code, venue)
             else:
                 found = domestic_bars(client, code, opens, closes, market=market)
                 quote = domestic_quote(client, code, market=market)
@@ -161,6 +208,9 @@ def market_snapshot(market, symbols, opens, closes, client=None):
             continue
         if found:
             bars[symbol] = found
-        if quote:
-            quotes[symbol] = dict(quote, event_time=datetime.now(KST).isoformat())
+        if overseas:
+            if fresh_quote(quote,datetime.now(KST)):
+                quotes[symbol] = quote
+        elif quote:
+            quotes[symbol] = dict(quote,event_time=datetime.now(KST).isoformat())
     return bars, quotes
