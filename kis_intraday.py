@@ -56,6 +56,10 @@ from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
 # Common shares from the current watchlist. NXT subscription acceptance is checked per session.
 SYMBOLS = tuple(symbol.split(".")[0] for symbol in list(KR_SYMBOL_NAMES)[:9])
 US_SYMBOLS = ("AAPL", "MSFT", "NVDA", "AMD", "AMZN", "META", "GOOGL", "TSLA")
+# KIS market-data routes are provider codes, not literal exchange names.
+# SOXS/SPXS use AMS (NYSE Arca); NAS returned no bars in the Dec 8 KIS audit.
+US_FIXED_STREAM_SYMBOLS = (*(f"DNAS{ticker}" for ticker in US_SYMBOLS),
+                           "DNASSQQQ", "DAMSSOXS", "DAMSSPXS")
 # 마지막으로 읽은 KIS 장중 거래대금 순위(시장별). 테마 스냅샷의 동적 이슈 클러스터에
 # 바스켓 밖 종목으로 넘긴다. 조회 실패면 비어 있고, 그때는 클러스터가 나오지 않는다.
 INTRADAY_RANK_QUOTES = {}
@@ -2139,10 +2143,20 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
         for symbol, status in decisions.items():
             print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
+        coverage = {}
+        if market == "US" and source == "stream":
+            # Counts only: acceptance alone does not prove live prices were received.
+            coverage = {"stream_coverage": {symbol: {
+                "accepted": symbol not in rejected_set,
+                "completed_trade_bars": sorted(set(bars[symbol]) & OPENING_SLOTS),
+                "complete_tape": symbol not in incomplete_tape and set(bars[symbol]) == OPENING_SLOTS,
+                "quote_seen": symbol in quotes,
+                "historical_volume": valid_volume_baseline((volume_baseline or {}).get(symbol)),
+            } for symbol in symbols}}
         dump(samples_path.with_name(f"{samples_path.stem}-decisions-replay.json"),
              {"signal_at": decision_at.isoformat(), "counts": counts, "symbols": decisions,
               "composite_scores": composite_scores, "source": source,
-              "theme_observations": theme_observations}, indent=2)
+              "theme_observations": theme_observations, **coverage}, indent=2)
         return dict(candidates=candidates, decisions=decisions, counts=counts,
                     composite_scores=composite_scores, source=source, decision_at=decision_at)
 
@@ -2915,7 +2929,7 @@ def main():
             rank_at = scheduled_open + timedelta(minutes=2 if market == "US-early" else -20)
             sleep(max(0, (rank_at - datetime.now(local_zone)).total_seconds()))
             us_ranked, us_discovery = us_market_watch.fetch(app_key, app_secret, datetime.now(local_zone))
-            symbols = [f"DNAS{ticker}" for ticker in (*US_SYMBOLS, "SQQQ", "SOXS", "SPXS")]
+            symbols = list(US_FIXED_STREAM_SYMBOLS)
             for row in us_ranked:
                 US_SYMBOL_NAMES.setdefault(row.symbol, row.name)
         else:
