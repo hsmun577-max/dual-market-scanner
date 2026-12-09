@@ -3,9 +3,12 @@ from collections import defaultdict
 from datetime import date, timedelta
 import re
 
-from candidate_selection import instrument_rejection_reason, meets_price_floor
+from candidate_selection import MIN_AVERAGE_TURNOVER, instrument_rejection_reason, meets_price_floor
 from research_asset import is_fund
 from supply_flow import number
+
+LEAD_SOURCE = 'early_trigger_watch'
+LEAD_LANES = ('near_high', 'selloff', 'research_setup')
 
 
 def previous_52w_high(high, *, include_latest=False):
@@ -39,7 +42,7 @@ def broker_focus(researches, symbol, at_day):
     return len(brokers)
 
 
-def select(report, session, at_day, *, limit=2):
+def select(report, session, at_day, *, limit=2, lanes_to_show=None):
     if not session:
         return {}
     lanes = defaultdict(list)
@@ -69,10 +72,35 @@ def select(report, session, at_day, *, limit=2):
         brokers = broker_focus([*(consensus.get('recent_research') or []), *research], code, at_day)
         if brokers >= 2:
             lanes['research'].append((-brokers, code, name, f'증권사 {brokers}곳 최근 10일 리포트'))
+        if v.get('breakdown'):
+            continue
+        week, mean_turnover, ma20, ma60, opening, relative = (number(v.get(k)) for k in (
+            'return_5d', 'average_turnover_20d', 'ma20', 'ma60', 'open', 'relative_strength'))
+        if (ref and high and 0 < price <= high < ref and high / ref >= .98 and price / ref >= .965
+                and mean_turnover and mean_turnover >= 300_000_000
+                and week is not None and week >= .05 and mult is not None and mult >= 1
+                and v.get('breakout') is True and v.get('obv_rising') is True):
+            gap = 1 - price / ref
+            lanes['near_high'].append((gap, code, name, f'52주 고점 접근 {ref:,.0f}원 · 종가 기준 {gap:.1%} 남음'))
+        # A plunge is not a buy. Preserve only liquid, previously relatively strong names
+        # that ended near the 20-day average without losing their longer-term average.
+        if (None not in (move, mult, mean_turnover, ma20, ma60, opening, high, relative)
+                and move <= -.08 and mult >= 1.5 and mean_turnover >= MIN_AVERAGE_TURNOVER['KR']
+                and opening > 0 and price / opening <= .94 and ma20 > 0 and .98 <= price / ma20 <= 1.02
+                and ma60 > 0 and price >= ma60 and relative > 0 and high > price):
+            lanes['selloff'].append((-mean_turnover, code, name,
+                                     f'급락 뒤 회복 대기 · 급락일 고점 {high:,.0f}원'))
+        if (brokers >= 2 and None not in (mean_turnover, week, ma20, ma60, high)
+                and mean_turnover >= MIN_AVERAGE_TURNOVER['KR'] and week >= .03
+                and 0 < ma20 < price < ma60 and high >= price
+                and v.get('compression') is True and v.get('obv_rising') is True):
+            lanes['research_setup'].append((-mean_turnover, code, name,
+                                            f'리포트 집중·가격 압축 · 전일 고점 {high:,.0f}원'))
     selected = {}
-    for lane in ('surge', 'high', 'research'):
+    for lane in (lanes_to_show or ('surge', 'high', *LEAD_LANES, 'research')):
         for _, code, name, tag in sorted(lanes[lane])[:limit]:
-            item = selected.setdefault(code, dict(name=name, tags=[]))
+            item = selected.setdefault(code, dict(name=name, tags=[], lanes=[]))
+            item['lanes'].append(lane)
             item['tags'].append(tag)
     return selected
 
@@ -185,11 +213,13 @@ def live_summary(text, items, ready):
 
 
 
-def broker_shortlist(rows, session, quotas=None):
+def broker_shortlist(rows, session, quotas=None, reserve=None):
     """Larger turnover names, selected without any trend, buy or news filter."""
     if quotas is None:
         quotas = {'KS': 100, 'KQ': 30}
-    groups = defaultdict(list)
+        if reserve is None:
+            reserve = {'KS': 30, 'KQ': 10}
+    groups, stable = defaultdict(list), defaultdict(list)
     for row in rows:
         symbol = row.get('symbol') or ''
         v = row.get('indicators') or {}
@@ -199,9 +229,15 @@ def broker_shortlist(rows, session, quotas=None):
             continue
         price, volume = number(v.get('price')), number(v.get('volume'))
         if price and price > 0 and volume and volume > 0:
-            groups[symbol[-2:]].append((-(price * volume), symbol[:6]))
-    return [code for venue, limit in quotas.items()
-            for _, code in sorted(groups[venue])[:limit]]
+            venue, code = symbol[-2:], symbol[:6]
+            groups[venue].append((-(price * volume), code))
+            avg = number(v.get('average_turnover_20d'))
+            if avg is not None and avg >= MIN_AVERAGE_TURNOVER['KR']:
+                stable[venue].append((-avg, code))
+    active = [code for venue, limit in quotas.items() for _, code in sorted(groups[venue])[:limit]]
+    seen = set(active)
+    return active + [code for venue, limit in (reserve or {}).items()
+                     for _, code in sorted(pair for pair in stable[venue] if pair[1] not in seen)[:limit]]
 
 
 def attach_broker_research(report, session, lookup=None):
@@ -225,3 +261,23 @@ def attach_broker_research(report, session, lookup=None):
     report['trigger_broker_coverage'] = dict(requested=len(codes),
         provider_confirmed=sum(ok is True for _, _, ok in reads),
         reports_present=len(report['trigger_broker_research']), session=session)
+
+
+
+def opening_leads(path, session, day, exclude=()):
+    """Watch at most two early names in spare KRX slots, without promoting to buys."""
+    from json import loads
+    try:
+        report = loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(report, dict):
+        return {}
+    # Exclude before choosing first picks: an existing buy-evaluation symbol keeps its lane.
+    skipped = set(exclude)
+    scoped = {**report, 'results': [r for r in (report.get('results') or [])
+                                    if str(r.get('symbol') or '')[:6] not in skipped]}
+    picked = select(scoped, session, day, limit=1, lanes_to_show=LEAD_LANES)
+    official = {row['symbol'][:6]: row['symbol'] for row in scoped['results'] if row.get('symbol')}
+    return {code: {**item, 'source': LEAD_SOURCE, 'session': session, 'symbol': official[code]}
+            for code, item in list(picked.items())[:2]}
