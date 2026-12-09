@@ -1001,6 +1001,30 @@ def theme_sector_snapshot(market, now, limit=DEFAULT_LIMIT, downloader=None,
     elif mode == "previous" or snapshot["data_date"] != today.isoformat():
         snapshot["mode"] = "previous"
     snapshot["rows"] = ranked
+    if ranked and not focus_symbol and now.utcoffset() is not None and not intraday_now:
+        # Use only exchange-aligned completed sessions and a stable stock cohort.
+        try:
+            from scanner import last_completed_session
+            from theme_rotation import expected_days, build
+            anchor = last_completed_session(market, now).isoformat()
+            if reference == anchor and snapshot["benchmark_aligned"]:
+                dates = expected_days(market, anchor)
+                past = {anchor: metrics}
+                for day in dates[:-1]:
+                    past[day] = {}
+                    for symbol in metrics:
+                        try:
+                            value = member_metric(_frame(prices,symbol), market=market, session=day)
+                        except (ValueError, TypeError, KeyError):
+                            continue
+                        if value["data_date"] == day:
+                            past[day][symbol] = value
+                snapshot["theme_rotation"] = build(market,dates,past,benchmark_moves,themes,now)
+                if downloader is None and market=="KR" and snapshot["theme_rotation"].get("rows"):
+                    from market_timing import attach_theme_supply
+                    attach_theme_supply(snapshot["theme_rotation"], now)
+        except (ValueError, TypeError, KeyError):
+            snapshot["rotation_status"] = "missing_aligned_history"
     if not ranked:
         snapshot["error"] = "테마 구성종목 시세 부족"
     # 동적 이슈 클러스터: 고정 바스켓 밖 거래대금 상위(extra_quotes)까지 같은 헤드라인

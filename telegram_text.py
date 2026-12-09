@@ -102,4 +102,9 @@ def market_reference_lines(regime, snapshots, market=None):
         lines.extend(["", "강세테마 · 집계할 테마 없음", *early])
     if not themes:
         lines.extend(["", "강세테마 · 시세 미확인", "상승 조짐 · 확인 자료 부족"])
+    from theme_rotation import lines as rotation_lines
+    for snap in themes:
+        part=rotation_lines(snap.get("theme_rotation") or {})
+        if part:
+            lines.extend(["", *part])
     return lines

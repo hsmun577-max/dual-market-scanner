@@ -42,8 +42,10 @@ def theme_readings(themes, quotes, exclude=None):
         if len(peers) < max(3, (len(expected) + 1) // 2):
             continue
         moves = [quotes[s]["return_pct"] for s in peers]
+        stamps = [quotes[s].get("observed_at") for s in peers]
         readings.append({"name": name, "return_pct": median(moves), "up": sum(x > 0 for x in moves),
-                         "total": len(peers), "expected": len(expected)})
+                         "total": len(peers), "expected": len(expected),
+                         **({"oldest_observed_at": min(stamps)} if all(stamps) else {})})
     return sorted(readings, key=lambda r: (-r["return_pct"], -r["up"], r["name"]))
 
 
