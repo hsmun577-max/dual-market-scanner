@@ -27,8 +27,9 @@ def floor_order_price(price, *, overseas=False, fund=False):
 
 
 def round_trigger(price):
-    tick=Decimal(krx_tick(float(price)))
-    return float((price/tick).to_integral_value(rounding=ROUND_CEILING)*tick)
+    value = Decimal(str(price))
+    tick = Decimal(krx_tick(float(value)))
+    return float((value / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
 
 def stamp(value):
     try:

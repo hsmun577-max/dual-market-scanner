@@ -200,7 +200,7 @@ NOTIONAL_LIMIT_KRW = 300_000
 COST_RATE = .003
 
 
-def starter_plan(plan, quote, tape, forecast_price):
+def starter_plan(plan, quote, tape, forecast_price, *, stop_slots=None):
     """Size one unleveraged starter ticket; it is an alert, never an order."""
     from tradable_signal import floor_order_price, round_trigger
     if not plan or not quote or not positive(forecast_price) or set(tape) != set(range(5)):
@@ -209,10 +209,15 @@ def starter_plan(plan, quote, tape, forecast_price):
     target = floor_order_price(min(plan["first_resistance"], forecast_price, entry*1.06))
     stop = round_trigger(plan["stop"])
     spread = quote["ask"]-quote["bid"]
-    if (not stop < quote["bid"] <= entry < target
+    # For a recovery, earlier lows existed before its new support was formed.
+    # They cannot disprove the later support, but all five bars must still exist.
+    if stop_slots is None:
+        stop_slots = tape.keys()
+    if (not stop < quote["bid"] <= entry < target or not stop_slots
+            or not set(stop_slots) <= tape.keys()
             or any(not b.get("trade_value") or not positive(b.get("low")) or not positive(b.get("high"))
-                   or b["low"] <= stop or b["high"] >= plan["first_resistance"]
-                   for b in tape.values())):
+                   or (i in stop_slots and b["low"] <= stop) or b["high"] >= plan["first_resistance"]
+                   for i, b in tape.items())):
         return None
     ratio = net_reward_risk(entry, stop-spread, target-spread, COST_RATE)
     if ratio is None or ratio < 2:
