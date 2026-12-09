@@ -42,6 +42,7 @@ import surge_continuation
 import issuer_surge_watch
 import ignition_watch
 import impulse_watch
+import trigger_watch
 from candidate_selection import liquidity_rejection_reason
 from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
 
@@ -2085,7 +2086,8 @@ def late_subscription(rt_cd, received, opens, bars):
 async def collect(approval, market, symbols, opens, on_signal, samples_path, evidence=None,
                   observation_only=False, resistance=None, refresh_context=None, companies=None,
                   sector_snapshot=None, followup_minutes=30, volume_baseline=None,
-                  reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None):
+                  reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
+                  trigger_reference=None):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2149,6 +2151,16 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         for symbol, status in decisions.items():
             print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
         coverage = {}
+        live_observations = {}
+        if market == "KRX" and source == "stream":
+            for code, (name, prior) in (trigger_reference or {}).items():
+                if code in rejected_set or code in incomplete_tape or set(bars[code]) != OPENING_SLOTS:
+                    continue
+                tags = trigger_watch.live_tags(bars[code], prior, (volume_baseline or {}).get(code))
+                if tags:
+                    live_observations[code] = dict(name=name, tags=tags)
+            if live_observations:
+                coverage['trigger_observations'] = live_observations
         if market == "US" and source == "stream":
             # Counts only: acceptance alone does not prove live prices were received.
             coverage = {"stream_coverage": {symbol: {
@@ -2163,7 +2175,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
               "composite_scores": composite_scores, "source": source,
               "theme_observations": theme_observations, **coverage}, indent=2)
         return dict(candidates=candidates, decisions=decisions, counts=counts,
-                    composite_scores=composite_scores, source=source, decision_at=decision_at)
+                    composite_scores=composite_scores, source=source, decision_at=decision_at,
+                    trigger_observations=live_observations)
 
     def publish(rejected_set, source, decision_at=None):
         payload = decide(rejected_set, source, decision_at)
@@ -2710,7 +2723,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
 
 def notify(market, candidates, closes, token, chat_id, companies=None, sectors=None,
            mode="intraday", themes=None, urgent=None, premarket=None, kr_premarket=None,
-           regime=None, counts=None, us_discovery=None):
+           regime=None, counts=None, us_discovery=None, trigger_observations=None):
     """Send a decision alert under the gate that belongs to its own stage.
 
     ``mode='preopen'`` keeps the plan window (ten minutes before an opening ±2 minutes).
@@ -2742,6 +2755,9 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
 
     def rendered(expired=False):
         decision = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
+        if trigger_observations:
+            ready = {row[0] for row in confirmed_intraday_rows(candidates, companies)} if not expired else set()
+            decision = trigger_watch.live_summary(decision, trigger_observations, ready)
         summary = ""
         if us_discovery is not None:
             venues = us_discovery.get("venues") or {}
@@ -3044,11 +3060,13 @@ def main():
                 candidates = filter_us_updates(candidates, today, snapshot)
             # Reference news/quotes must never delay the live signal. Full reasons and company
             # context remain in decision artifacts; this message is deliberately kept short.
-            if diagnostics and (candidates or not args.intraday_leaders):
+            live_observations = diagnostics.get('trigger_observations') or {}
+            if diagnostics and (candidates or live_observations or not args.intraday_leaders):
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
                                   counts=diagnostics.get("counts"), themes=sector_snapshot.get("themes"),
                                   regime=sector_snapshot.get("regime"),
-                                  **({"us_discovery": us_discovery} if us_discovery else {}))
+                                  **({"us_discovery": us_discovery} if us_discovery else {}),
+                                  **({"trigger_observations": live_observations} if live_observations else {}))
             else:
                 delivery = {"market": market, "decision_at": decision_at.isoformat(), "sent": False,
                             "reason": "no_watch_symbols" if not symbols else "no_new_candidate"}
@@ -3107,7 +3125,10 @@ def main():
                     sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS)
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
-            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations))
+            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
+                                trigger_reference=(trigger_watch.reference_rows(
+                                    Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
+                                    if market == "KRX" else None)))
         else:
             print(f"{market} 감시 후보 없음")
             publish([])

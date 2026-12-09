@@ -44,6 +44,9 @@ def naver_consensus(code, timeout=8):
     result = {"target_price": number(consensus.get("priceTargetMean")),
               "recommendation_mean": number(consensus.get("recommMean")),
               "compiled_at": consensus.get("createDate")}
+    result["recent_research"] = [{k: row.get(k) for k in ("id", "cd", "bnm", "tit", "wdt")}
+                                 for row in ((payload or {}).get("researches") or [])[:12]
+                                 if isinstance(row, dict)]
     if os.getenv("SUPPLY_FLOW_CACHE_DISABLED"):
         return result
     _CACHE[code] = result
@@ -63,11 +66,13 @@ def consensus_for(row, company=None, at=None, price=None):
     market = row.get("market")
     symbol = row.get("symbol") or ""
     price = number(price if price is not None else (row.get("indicators") or {}).get("price"))
+    recent_research = []
     if market == "KR":
         reading = naver_consensus(symbol.split(".")[0])
         source = "Naver Finance broker consensus"
         as_of = reading.get("compiled_at")
         target = reading.get("target_price")
+        recent_research = reading.get("recent_research") or []
         recommendation = reading.get("recommendation_mean")
     else:
         target = number(company.get("target_mean_price"))
@@ -76,11 +81,13 @@ def consensus_for(row, company=None, at=None, price=None):
         as_of = (company.get("profile_available_at") or at.isoformat())[:10]
     analysts = number(company.get("analyst_count"))
     if target is None or price is None or price <= 0:
-        return unavailable(market, symbol, at, "no_analyst_target_observed")
+        return {**unavailable(market, symbol, at, "no_analyst_target_observed"),
+                **({"recent_research": recent_research} if recent_research else {})}
     return {"status": "measured", "market": market, "symbol": symbol, "source": source,
             "as_of": as_of, "target_price": target, "price": price,
             "upside_pct": round(100 * (target / price - 1), 2),
             "recommendation_mean": recommendation,
             "recommendation_scale": "1(매도)~5(매수)" if market == "KR" else "1(strong buy)~5(strong sell)",
+            **({"recent_research": recent_research} if recent_research else {}),
             "analyst_count": analysts, "observed_at": at.isoformat(),
             "meaning": "broker mean target against the observed price, not our scenario"}

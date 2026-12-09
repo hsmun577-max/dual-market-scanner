@@ -470,6 +470,8 @@ def calculate_indicators(data, benchmark=None):
         obv.iloc[-1] > obv.iloc[-6]
     )
 
+    from trigger_watch import previous_52w_high
+    prior_52w_high = previous_52w_high(high)
     previous_high = float(high.iloc[-21:-1].max())
     previous_low = float(low.iloc[-21:-1].min())
 
@@ -576,6 +578,7 @@ def calculate_indicators(data, benchmark=None):
         "high": safe_float(last_high),
         "low": safe_float(last_low),
         "prev_close": safe_float(previous_close),
+        "prior_52w_high": safe_float(prior_52w_high),
         "ma5": safe_float(ma5),
         "ma20": safe_float(ma20),
         "ma50": safe_float(ma50),
@@ -1807,6 +1810,21 @@ def brief_preopen_plans(report, market=None):
     return sorted(plans, key=lambda r: (-(r.get("company_forecast", {}).get("composite_score") or 0), r["symbol"]))
 
 
+def domestic_observation_lines(report):
+    from ignition_watch import lines as ignition_lines
+    from impulse_watch import RECOVERY_SOURCE, lines as impulse_lines
+    from issuer_catalyst_discovery import filing_watch_lines
+    from issuer_surge_watch import lines as issuer_surge_lines
+    from trigger_watch import lines as trigger_lines, merge_watch_blocks
+
+    session = (report.get('buy_evaluation_by_market') or {}).get('KR', {}).get('previous_session')
+    return merge_watch_blocks(
+        trigger_lines(report, session), issuer_surge_lines(report.get('issuer_surge_watch')),
+        impulse_lines(report, session), impulse_lines(report, session, source=RECOVERY_SOURCE),
+        ignition_lines(report, session), filing_watch_lines(report.get('results', ())),
+    )
+
+
 def brief_preopen_message(report, market=None):
     """Telegram summary; the full market, research and watch data stays in the report."""
     plans = brief_preopen_plans(report, market)
@@ -1844,28 +1862,8 @@ def brief_preopen_message(report, market=None):
     exit_lines = list(report.get("exit_watch_lines") or [])
     if exit_lines:
         lines.extend(["", *exit_lines])
-    from issuer_surge_watch import lines as issuer_surge_lines
-    issuer_watch = issuer_surge_lines(report.get('issuer_surge_watch')) if market != 'US' else []
-    if issuer_watch:
-        lines.extend(["", *issuer_watch])
     if market != 'US':
-        from impulse_watch import RECOVERY_SOURCE, lines as impulse_lines
-        scan_session = (report.get('buy_evaluation_by_market') or {}).get('KR', {}).get('previous_session')
-        recovery = impulse_lines(report, scan_session, source=RECOVERY_SOURCE)
-        impulse = impulse_lines(report, scan_session)
-        if impulse:
-            lines.extend(["", *impulse])
-        if recovery:
-            lines.extend(["", *recovery])
-        from ignition_watch import lines as ignition_lines
-        ignition = ignition_lines(report, scan_session)
-        if ignition:
-            lines.extend(["", *ignition])
-    if market != 'US':
-        from issuer_catalyst_discovery import filing_watch_lines
-        official_watch = filing_watch_lines(report.get('results', ()))
-        if official_watch:
-            lines.extend(["", *official_watch])
+        lines.extend(domestic_observation_lines(report))
     if market != 'US':
         from thematic_evidence import render
         business = render(report.get('business_theme_links'))
@@ -1976,29 +1974,11 @@ def detailed_telegram_message(report):
     if event_lines:
         context_lines.extend(["", *event_lines])
     from issuer_catalyst_discovery import format_block as format_issuer_catalysts
-    from issuer_surge_watch import lines as issuer_surge_lines
-    new_issuer_watch = issuer_surge_lines(report.get('issuer_surge_watch')) if market != 'US' else []
-    if new_issuer_watch:
-        context_lines.extend(["", *new_issuer_watch])
     issuer_lines = format_issuer_catalysts(report.get('issuer_catalyst_discovery') or {}, market)
-    if market != 'US':
-        from impulse_watch import RECOVERY_SOURCE, lines as impulse_lines
-        scan_session = (report.get('buy_evaluation_by_market') or {}).get('KR', {}).get('previous_session')
-        recovery = impulse_lines(report, scan_session, source=RECOVERY_SOURCE)
-        impulse = impulse_lines(report, scan_session)
-        if impulse:
-            context_lines.extend(["", *impulse])
-        if recovery:
-            context_lines.extend(["", *recovery])
-        from ignition_watch import lines as ignition_lines
-        ignition = ignition_lines(report, scan_session)
-        if ignition:
-            context_lines.extend(["", *ignition])
-    if market != 'US':
-        from issuer_catalyst_discovery import filing_watch_lines
-        issuer_lines.extend(filing_watch_lines(report.get('results', ())))
     if issuer_lines:
         context_lines.extend(['', *issuer_lines])
+    if market != 'US':
+        context_lines.extend(domestic_observation_lines(report))
     if market != 'US':
         from thematic_evidence import render
         business = render(report.get('business_theme_links'))
