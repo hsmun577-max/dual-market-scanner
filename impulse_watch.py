@@ -5,10 +5,11 @@ from candidate_selection import (MIN_EXPANSION_VOLUME_RATIO, MIN_AVERAGE_TURNOVE
                                  instrument_rejection_reason, meets_price_floor)
 from research_asset import is_fund
 from supply_flow import number
+from swing_reclaim import SOURCE as SWING_SOURCE
 
 SOURCE = 'impulse_retest'
 RECOVERY_SOURCE = "recovery_retest"
-RETEST_SOURCES = frozenset({SOURCE, RECOVERY_SOURCE})
+RETEST_SOURCES = frozenset({SOURCE, RECOVERY_SOURCE, SWING_SOURCE})
 SLOTS = 2
 
 

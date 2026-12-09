@@ -42,6 +42,7 @@ import surge_continuation
 import issuer_surge_watch
 import ignition_watch
 import impulse_watch
+import swing_reclaim
 import trigger_watch
 from candidate_selection import liquidity_rejection_reason
 from issuer_catalyst_discovery import FILING_SOURCE, opening_filing_watch
@@ -2069,8 +2070,9 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     label = {"resistance_hold": "초반 고점 돌파 후 지지",
              "vwap_first_pullback": "거래량 가중평균가 회복·첫 눌림 지지"}.get(trigger, "종합평가")
     if impulse_setup:
-        label = ("급락 뒤 회복·고점 돌파 지지" if impulse_setup.get("source") == impulse_watch.RECOVERY_SOURCE
-                 else "첫 급등 뒤 재돌파·지지")
+        label = {impulse_watch.RECOVERY_SOURCE: "급락 뒤 회복·고점 돌파 지지",
+                 swing_reclaim.SOURCE: "거래량 동반 반등·저항 돌파 지지"}.get(
+                     impulse_setup.get("source"), "첫 급등 뒤 재돌파·지지")
     projection = (forecast["base_price"], label)
     return "buy_signal", (symbol, *metrics, limit, stop, projection)
 
@@ -3001,6 +3003,18 @@ def main():
                 theme_observations[code] = item
                 KR_SYMBOL_NAMES[item['symbol']] = item['name']
             print(f"KRX 급락 뒤 회복 감시: {', '.join(recovery_candidates) or '없음'}", flush=True)
+        if market == "KRX" and len(symbols) < 18:
+            reclaim_candidates = swing_reclaim.from_file(
+                Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
+            active = []
+            for code, item in reclaim_candidates.items():
+                if len(symbols) >= 18:
+                    break
+                symbols.append(code)
+                theme_observations[code] = item
+                KR_SYMBOL_NAMES[item['symbol']] = item['name']
+                active.append(code)
+            print(f"KRX 거래량 동반 반등 감시: {', '.join(active) or '없음'}", flush=True)
         if market == "KRX" and len(symbols) < 18:
             ignition_candidates = ignition_watch.from_file(
                 Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
