@@ -189,5 +189,6 @@ def test_rebound_monitor_uses_its_time_exit_contract_and_cannot_read_future_bars
 def test_telegram_workflow_runs_listener_without_pending_gate():
     from pathlib import Path
     workflow = Path('.github/workflows/telegram-symbol-analysis.yml').read_text()
-    assert '--serve --window 600' in workflow
+    assert '--serve --window ${{ github.event.repository.private && 600 || 7200 }}' in workflow
+    assert 'cancel-in-progress: false' in workflow
     assert 'steps.telegram.outputs.pending' not in workflow

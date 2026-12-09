@@ -356,17 +356,22 @@ def market_evidence(market, previous_session, available_at):
     try:
         data = yf_download(list(tickers), period="3mo", auto_adjust=False,
                            group_by="ticker", threads=4, progress=False, timeout=8)
-        if data is None:
+        if data is None and market.startswith("US-"):
             print(f"{market} market context unavailable (provider)")
             return []
+        columns = data.columns.get_level_values(0) if data is not None else ()
         supportive = []
         snapshot = {}
         lagged = {}
         per_index = {}
         for ticker in tickers:
-            if ticker not in data.columns.get_level_values(0):
+            frame = data[ticker] if ticker in columns else None
+            if ticker in local and ticker in MARKET_INDICES["KR"]:
+                from kr_index_prices import recover
+                frame, _ = recover(frame, ticker, previous_session)
+            if frame is None or frame.empty:
                 continue
-            closes = data[ticker]["Close"].dropna()
+            closes = frame["Close"].dropna()
             closes = closes.loc[closes.index.date <= previous_session]
             if len(closes) < 2:
                 continue
@@ -2876,6 +2881,11 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
             levels += f" · 손절 {price(stop)} (−{policy.stop_pct:.0%})"
         lines.extend(["", f"• {instrument['name']} ({ticker})", levels,
                       f"  {reason} · 거래량 {ratio:.1f}배"])
+        if company.get("premarket_context"):
+            from us_premarket_context import symbol_line
+            context_line = symbol_line(company["premarket_context"])
+            if context_line:
+                lines.append(f"  프리장 상대 흐름: {context_line}")
         overnight = company.get("continuation") or {}
         if overnight.get("next_session"):
             lines.append(f"  {surge_continuation.GAIN_CAP}% 초과 예외 · 다음 거래일 강세 지속 근거 확인 ({overnight['next_session'][5:]})")
@@ -3019,17 +3029,26 @@ def filter_us_updates(candidates, today, path):
     ]
 
 
-def start_intraday_theme_request(market, opens, destination):
+def start_intraday_theme_request(market, opens, destination, *, focus=()):
     """Precompute the optional market block off the live signal's critical path."""
     regular = market in {"KRX", "US-open"}
+    premarket = market in {"US-early", "US-late"}
 
     def sample():
-        if regular:
-            # Use an elapsed regular session, not yesterday's data relabeled as live.
-            delay = (opens + timedelta(minutes=5) - datetime.now(opens.tzinfo)).total_seconds()
+        if regular or premarket:
+            # Let the session produce observed bars. Leave time for collection
+            # without blocking the live signal deadline.
+            delay = (opens + timedelta(minutes=12 if premarket else 5)
+                     - datetime.now(opens.tzinfo)).total_seconds()
             if delay > 0:
                 sleep(delay)
         try:
+            if premarket:
+                import us_premarket_context
+                destination["themes"] = us_premarket_context.snapshot(
+                    datetime.now(opens.tzinfo), focus=tuple(code[4:] for code in focus),
+                    venues={code[4:]: code[1:4] for code in focus})
+                return
             business_links = ()
             if market in ('KRX', 'NXT'):
                 try:
@@ -3060,6 +3079,7 @@ def main():
     parser.add_argument("market", choices=OPEN_TIMES)
     parser.add_argument("--context", type=Path, help="JSON array of timestamped evidence records")
     parser.add_argument("--intraday-leaders", action="store_true")
+    parser.add_argument("--afternoon", action="store_true", help="KRX refreshed 13:15 collection")
     args = parser.parse_args()
     evidence = json.loads(args.context.read_text(encoding="utf-8-sig")) if args.context else []
     market = args.market
@@ -3076,10 +3096,16 @@ def main():
         print("개장 시각 변경 거래일은 장중 알림을 건너뜁니다")
         return
     opens = datetime.combine(now.date(), OPEN_TIMES[market], local_zone)
+    if args.afternoon and not (market == "KRX" and args.intraday_leaders):
+        parser.error("--afternoon requires KRX --intraday-leaders")
     if args.intraday_leaders:
         if market != "KRX":
             parser.error("--intraday-leaders requires KRX")
-        opens += timedelta(minutes=65)
+        opens = (datetime.combine(now.date(), time(13, 15), local_zone)
+                 if args.afternoon else opens + timedelta(minutes=65))
+    if opens + timedelta(minutes=DECISION_MINUTES + 20) >= calendar.session_close(today).to_pydatetime():
+        print(f"{market} 데이터 창이 거래소 조기 마감과 겹쳐 건너뜁니다")
+        return
     scheduled_open = opens
     earliest, latest = collection_window(market, opens, args.intraday_leaders)
     if not earliest <= now <= latest:
@@ -3208,7 +3234,7 @@ def main():
                 KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
                 active.append(code)
             print(f"KRX 선행 조건 감시: {', '.join(active) or '없음'}", flush=True)
-        if market == "KRX" and args.intraday_leaders:
+        if market == "KRX" and args.intraday_leaders and not args.afternoon:
             spare = prebreak_watch.spare_candidates(Path("opening-scan/latest.json"),
                 previous_session.isoformat(), set(symbols), min(2,18-len(symbols)))
             for code, item in spare.items():
@@ -3265,6 +3291,12 @@ def main():
             # Reference news/quotes must never delay the live signal. Full reasons and company
             # context remain in decision artifacts; this message is deliberately kept short.
             live_observations = diagnostics.get('trigger_observations') or {}
+            themes = sector_snapshot.get("themes") or {}
+            if market in {"US-early", "US-late"}:
+                for code, company in companies.items():
+                    reading = (themes.get("symbols") or {}).get(code[4:])
+                    if reading:
+                        company["premarket_context"] = reading
             if diagnostics and (candidates or live_observations or not args.intraday_leaders):
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
                                   counts=diagnostics.get("counts"), themes=sector_snapshot.get("themes"),
@@ -3275,6 +3307,10 @@ def main():
                 delivery = {"market": market, "decision_at": decision_at.isoformat(), "sent": False,
                             "reason": "no_watch_symbols" if not symbols else "no_new_candidate"}
                 print(f"{market} 장중 알림 미전송: {delivery['reason']}", flush=True)
+            if args.afternoon:
+                delivery["collection_lane"] = "afternoon"
+            if themes.get("mode") == "premarket":
+                delivery["premarket_context"] = themes
             dump(Path(f"{market}-delivery.json"), delivery)
             if delivery.get("sent") and delivery.get("actionable_buys"):
                 from exit_watch import save_intraday_watch
@@ -3319,7 +3355,8 @@ def main():
                 else:
                     print("EXIT_WATCH=" + json.dumps(delivery, ensure_ascii=False), flush=True)
 
-            start_intraday_theme_request(market, opens, sector_snapshot)
+            start_intraday_theme_request(market, opens, sector_snapshot,
+                                         focus=tuple(symbols) if overseas else ())
             baseline = {}
             if market == "NXT":
                 start_nxt_volume_history(symbols, opens, baseline)
@@ -3330,7 +3367,7 @@ def main():
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             prebreak_hours = None
-            if market == "KRX" and args.intraday_leaders:
+            if market == "KRX" and args.intraday_leaders and not args.afternoon:
                 prebreak_hours = {}
                 hour_at = datetime.now(local_zone)
                 session_open = calendar.session_open(today).to_pydatetime().astimezone(local_zone)

@@ -362,6 +362,29 @@ def scan_batches(market, names, benchmark, inverse_prices=None):
         results.extend(found)
         errors.extend(failed)
         print(f"{market}: {len(results) + len(errors)}/{len(symbols)}")
+    import daily_price_retry
+    expected = last_completed_session(market, selection_now)
+    ranked = {row["symbol"]: row for row in results}
+    stale = [symbol for symbol, row in ranked.items()
+             if row["indicators"].get("data_date") != expected.isoformat()]
+    selected = daily_price_retry.choose(stale, [row["symbol"] for row in errors], expected)
+    replacement = {}
+    if selected:
+        recovered_prices = daily_price_retry.batch(selected, market)
+        found, _ = scan_market(market, list(recovered_prices), benchmark, names=names,
+                               prices=recovered_prices, inverse_prices=inverse_prices,
+                               selection_now=selection_now)
+        for row in found:
+            symbol = row["symbol"]
+            if row["indicators"].get("data_date") != expected.isoformat():
+                continue
+            row["price_source"] = "yahoo_chart_retry"
+            replacement[symbol] = row
+        results = [replacement.get(row["symbol"], row) for row in results]
+        results.extend(row for symbol, row in replacement.items() if symbol not in ranked)
+        errors = [row for row in errors if row["symbol"] not in replacement]
+        print(f"{market} missing/stale day-bar retry: attempted={len(selected)} "
+              f"restored_on_expected_session={len(replacement)} target={expected}", flush=True)
     return results, errors
 
 
@@ -1710,6 +1733,9 @@ def refresh_market_index(report, market=None, at=None, ttl_seconds=MARKET_INDEX_
     were written. Returns what changed, for the run log.
     """
     at = at or datetime.now(timezone.utc)
+    from exchange_calendars import get_calendar
+    import kr_index_prices
+
     markets = [market] if market else [name for name in (report.get('market_regime') or {})
                                        if name in MARKET_INDEX_SYMBOLS]
     records = []
@@ -1719,7 +1745,16 @@ def refresh_market_index(report, market=None, at=None, ttl_seconds=MARKET_INDEX_
                     if isinstance(row.get('indicators'), dict) and row['indicators'].get('data_date')]
         if not sessions:
             continue
-        target = max(sessions)
+        target_day = last_completed_session(name, at)
+        target = target_day.isoformat()
+        calendar = get_calendar("XKRX" if name == "KR" else "XNYS")
+
+        def lag_between(start, end):
+            if start >= end:
+                return 0
+            return int(((calendar.sessions > pd.Timestamp(start)) &
+                        (calendar.sessions <= pd.Timestamp(end))).sum())
+
         registry = report.setdefault('market_regime', {}).setdefault(
             name, {'index_symbol': BENCHMARKS.get(name), 'indices': {}})
         indices = registry.setdefault('indices', {})
@@ -1734,48 +1769,59 @@ def refresh_market_index(report, market=None, at=None, ttl_seconds=MARKET_INDEX_
                 continue
             key = (symbol, target)
             cached = _market_index_refresh_cache.get(key)
-            if cached and (at - cached[0]).total_seconds() < ttl_seconds:
-                values = cached[1]
+            if cached and 0 <= (at - cached[0]).total_seconds() < ttl_seconds:
+                closes, source = cached[1]
             else:
+                frame = None
+                error = None
                 try:
                     frame = download_prices(symbol, period='6mo')
-                    closes = frame['Close'].astype(float).replace([np.inf, -np.inf], np.nan).dropna()
-                    closes = closes.loc[~closes.index.duplicated(keep='last')].sort_index()
-                    closes = closes.loc[closes > 0]
                 except Exception as exc:
+                    error = type(exc).__name__
+                frame, source = kr_index_prices.recover(frame, symbol, target_day)
+                if frame is None or frame.empty or "Close" not in frame:
                     records.append({'market': name, 'index_symbol': symbol,
-                                    'status': 'unavailable', 'error': type(exc).__name__})
+                                    'status': 'unavailable', 'error': error})
                     continue
-                days = [moment.date() if hasattr(moment, 'date') else moment for moment in closes.index]
-                target_day = datetime.fromisoformat(target).date()
-                upto = closes.loc[[day <= target_day for day in days]]
+                closes = frame['Close'].astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+                closes.index = pd.DatetimeIndex(pd.DatetimeIndex(closes.index).date)
+                closes = closes.loc[~closes.index.duplicated(keep='last')].sort_index()
+                closes = closes.loc[(closes > 0) & (closes.index <= target)]
+                _market_index_refresh_cache[key] = (at, (closes, source))
+
+            def read_regime(day):
+                upto = closes.loc[:day]
                 if len(upto) < 20:
-                    records.append({'market': name, 'index_symbol': symbol,
-                                    'status': 'insufficient_history', 'bars': len(upto)})
-                    continue
-                last_day = days[len(upto) - 1].isoformat()
-                lag = sum(1 for session in symbol_sessions if session > last_day)
-                values = {'above_ma20': bool(float(upto.iloc[-1]) > float(upto.tail(20).mean())),
-                          'index_ma20': float(upto.tail(20).mean()),
-                          'index_date': last_day, 'lag_sessions': lag,
-                          'observed': True, 'status': 'refreshed'}
-                _market_index_refresh_cache[key] = (at, values)
+                    return None
+                last_day = upto.index[-1].date().isoformat()
+                average = float(upto.tail(20).mean())
+                return {'above_ma20': bool(float(upto.iloc[-1]) > average),
+                        'index_ma20': average, 'index_date': last_day,
+                        'lag_sessions': lag_between(last_day, day),
+                        'observed': True, 'status': 'refreshed', 'source': source}
+
+            values = read_regime(target)
+            if values is None:
+                records.append({'market': name, 'index_symbol': symbol,
+                                'status': 'insufficient_history', 'bars': len(closes)})
+                continue
             before = (indices.get(symbol) or {}).get('index_date')
             indices[symbol] = dict(values)
-            changed = sum(1 for row in symbol_rows
-                          if isinstance(row.get('indicators'), dict)
-                          and row['indicators'].get('market_above_ma20') is not values['above_ma20'])
+            by_session = {day: read_regime(day) for day in set(symbol_sessions) if day <= target}
+            changed = 0
             for row in symbol_rows:
-                values_of_row = row.get('indicators')
-                if not isinstance(values_of_row, dict):
+                indicators = row.get('indicators')
+                reading = by_session.get(indicators.get('data_date')) if isinstance(indicators, dict) else None
+                if reading is None:
                     continue
-                values_of_row['market_above_ma20'] = values['above_ma20']
-                values_of_row['market_ma20'] = values['index_ma20']
-                values_of_row['market_ma20_date'] = values['index_date']
-                values_of_row['market_lag_sessions'] = values['lag_sessions']
+                changed += indicators.get('market_above_ma20') is not reading['above_ma20']
+                indicators.update(market_above_ma20=reading['above_ma20'],
+                                  market_ma20=reading['index_ma20'],
+                                  market_ma20_date=reading['index_date'],
+                                  market_lag_sessions=reading['lag_sessions'])
             records.append({'market': name, 'index_symbol': symbol, 'status': 'refreshed',
                             'scan_index_date': before, 'index_date': values['index_date'],
-                            'lag_sessions': values['lag_sessions'],
+                            'lag_sessions': values['lag_sessions'], 'source': source,
                             'above_ma20': values['above_ma20'],
                             'rows_regime_changed': changed, 'refreshed_at': at.isoformat()})
             if symbol == BENCHMARKS.get(name):
@@ -2082,6 +2128,10 @@ def detailed_telegram_message(report):
             lines.extend(['', telegram_rebound_line(item)])
         if len(rebound) > 5:
             lines.append(f"   {rest_note(len(rebound), 5)} (분석자료 참고)")
+    data = (report.get("price_freshness") or {}).get(market) if market else None
+    if data and data.get("stale"):
+        lines.append(f"일봉 기준일 {data['expected_session'][5:]} · 확인 {data['fresh']:,}종목"
+                     f" · 이전 일봉만 {data['stale']:,}종목")
     if context_lines:
         lines.extend(['', '시장·테마 참고', *context_lines])
     # 보유·매도 감시: 직전 세션 계획의 진입가를 기준으로 +6% · 트레일링 · 손절 · 5거래일
@@ -2213,12 +2263,16 @@ def main():
             continue
         # 국내는 코스피·코스닥을 모두 받는다. 코스닥 종목을 코스피 하나로 판정하지 않게.
         frames = {}
+        from kr_index_prices import recover
+        target = last_completed_session(market, datetime.now(timezone.utc))
         for symbol in symbols:
+            frame = None
             try:
-                frames[symbol] = download_prices(symbol)
+                frame = download_prices(symbol)
             except Exception as exc:
-                frames[symbol] = None
                 benchmark_errors.append({"market": market, "symbol": symbol, "error": str(exc)})
+            frames[symbol], source = recover(frame, symbol, target)
+            print(f"{symbol} index daily source: {source} (expected {target})", flush=True)
         benchmarks[market] = frames
 
     inverse_prices = {"KR": {}, "US": {}}
@@ -2254,16 +2308,14 @@ def main():
         indices = {}
         for symbol in MARKET_INDEX_SYMBOLS[market]:
             same = [item for item in rows if index_symbol_for(item["symbol"], market) == symbol]
-            above = next((item["indicators"].get("market_above_ma20") for item in same
-                          if item["indicators"].get("market_above_ma20") is not None), None)
-            ma20 = next((item["indicators"].get("market_ma20") for item in same
-                         if item["indicators"].get("market_ma20") is not None), None)
-            date = next((item["indicators"].get("market_ma20_date") for item in same
-                         if item["indicators"].get("market_ma20_date")), None)
-            lag = next((item["indicators"].get("market_lag_sessions") for item in same
-                        if item["indicators"].get("market_lag_sessions") is not None), None)
-            indices[symbol] = {"above_ma20": above, "index_ma20": ma20,
-                               "index_date": date, "lag_sessions": lag,
+            recent = max((item["indicators"] for item in same if
+                          item["indicators"].get("market_ma20_date")),
+                         key=lambda v: (v["market_ma20_date"], v.get("data_date") or ""),
+                         default={})
+            above = recent.get("market_above_ma20")
+            indices[symbol] = {"above_ma20": above, "index_ma20": recent.get("market_ma20"),
+                               "index_date": recent.get("market_ma20_date"),
+                               "lag_sessions": recent.get("market_lag_sessions"),
                                "observed": above is not None}
         head = indices.get(BENCHMARKS[market], {})
         headwind_skipped = sum(1 for item in rows if item.get("selection_filter") == "market_headwind")
@@ -2281,7 +2333,16 @@ def main():
             print(f"{market} market regime is {head['lag_sessions']} session(s) behind the stock "
                   f"data (index {head.get('index_date')}); preopen re-reads the index", flush=True)
 
+    freshness = {}
+    freshness_at = datetime.now(timezone.utc)
+    for market, tickers in watchlist.items():
+        day = last_completed_session(market, freshness_at).isoformat()
+        rows = [r for r in all_results if r["market"] == market]
+        aligned = sum(r["indicators"].get("data_date") == day for r in rows)
+        freshness[market] = dict(expected_session=day, fresh=aligned, stale=len(rows)-aligned,
+                                 restored=sum(r.get("price_source") == "yahoo_chart_retry" for r in rows))
     report = {
+        "price_freshness": freshness,
         "generated_at": datetime.now(
             timezone.utc
         ).isoformat(),
@@ -2291,7 +2352,8 @@ def main():
         "attempted": attempted,
         "successful": len(all_results),
         "failed": len(all_errors),
-        "status": "partial" if all_errors or benchmark_errors or sector_errors else "complete",
+        "status": "partial" if (all_errors or benchmark_errors or sector_errors
+                                or any(r["stale"] for r in freshness.values())) else "complete",
         "error_summary": summarize_scan_errors(all_errors),
         "benchmark_errors": benchmark_errors,
         "market_regime": market_regime,

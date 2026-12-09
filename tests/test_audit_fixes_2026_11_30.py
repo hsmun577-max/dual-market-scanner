@@ -330,7 +330,8 @@ class MarketIndexRefreshTests(unittest.TestCase):
 
     def test_an_unavailable_index_leaves_the_scan_reading_alone(self):
         report = self.report()
-        with patch("scanner.download_prices", side_effect=RuntimeError("no data")):
+        with (patch("scanner.download_prices", side_effect=RuntimeError("no data")),
+              patch("kr_index_prices.naver_closes", return_value=pd.DataFrame())):
             record = refresh_market_index(report, "KR", at=AT)
         self.assertTrue(record)
         self.assertTrue(all(row["status"] == "unavailable" for row in record))
