@@ -572,7 +572,12 @@ def calculate_indicators(data, benchmark=None):
         price > ma20 * 1.15
     )
 
+    from prebreak_watch import SOURCE as prebreak_key, daily_structure
+    prebreak = (daily_structure(list(data[["Open", "High", "Low", "Close", "Volume"]]
+                                     .tail(20).itertuples(index=False, name=None)))
+                if "Open" in data.columns else None)
     return {
+        prebreak_key: prebreak,
         "price": safe_float(price),
         "open": safe_float(opening),
         "high": safe_float(last_high),
@@ -1813,6 +1818,7 @@ def brief_preopen_plans(report, market=None):
 def domestic_observation_lines(report):
     from ignition_watch import lines as ignition_lines
     from swing_reclaim import lines as swing_lines
+    from prebreak_watch import lines as prebreak_lines
     from impulse_watch import RECOVERY_SOURCE, lines as impulse_lines
     from issuer_catalyst_discovery import filing_watch_lines
     from issuer_surge_watch import lines as issuer_surge_lines
@@ -1822,7 +1828,7 @@ def domestic_observation_lines(report):
     return merge_watch_blocks(
         trigger_lines(report, session), issuer_surge_lines(report.get('issuer_surge_watch')),
         impulse_lines(report, session), impulse_lines(report, session, source=RECOVERY_SOURCE),
-        ignition_lines(report, session), swing_lines(report, session),
+        ignition_lines(report, session), swing_lines(report, session), prebreak_lines(report, session),
         filing_watch_lines(report.get('results', ())),
     )
 
