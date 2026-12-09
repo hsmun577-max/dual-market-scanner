@@ -951,6 +951,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
     report["issuer_catalyst_discovery"] = issuer_discovery
     from theme_priority import prioritize as prioritize_theme_research
     report["theme_research_priority"] = {}
+    report["timing_company_evidence"] = {}
     for item in report["results"]:
         item.pop("official_filing_watch", None)
         item.pop("issuer_catalyst_watch", None)
@@ -968,6 +969,13 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             reference = (kr_reference if market == "KR" else last_completed_session("US", event_at).isoformat())
             selected = prioritize_theme_research(report, pool, selected, market, reference)
         theme_evidence = {item["symbol"]: item for item in report["theme_research_priority"].get(market, ())}
+        from theme_rotation import from_snapshots, reading, score_delta
+        rotation = from_snapshots(report.get("theme_sectors"), market)
+        ranked = sorted((r for r in pool if not is_fund(r) and r.get("selection_filter")=="eligible"
+                         and score_delta(reading(rotation,r["symbol"]),r.get("indicators") or {},market,event_at)>0),
+                        key=lambda r:(-(r["indicators"].get("average_turnover_20d") or 0),r["symbol"]))
+        included = {r["symbol"] for r in selected}
+        selected = [*selected, *(r for r in ranked if r["symbol"] not in included)][:len(selected)+2]
         watched=[item['symbol'] for item in selected if item.get('selection_reason')=='catalyst_watch']
         if watched:
             # Research budget spent before any news is read; the promotion itself only
@@ -990,8 +998,12 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         except Exception as exc:
             companies, risks = {}, []
             print(f"{market} daily company analysis failed ({type(exc).__name__})")
+        timing_research = report["timing_company_evidence"].setdefault(market,{})
+        revision_budget = 3
         for symbol, item in keys.items():
             company = companies.get(symbol, {})
+            if report.get("asset_regime"):
+                company.setdefault("strategy_market_context",report["asset_regime"])
             observed_prices = company.get('price_indicators', {})
             if (observed_prices.get('price') and observed_prices.get('data_date')
                     and observed_prices['data_date'] >= item['indicators'].get('data_date', '')):
@@ -1029,11 +1041,18 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             item["institutional_flows"] = supply
             item["supply_line"] = share_line(supply)
             consensus = consensus_for(item, company, at=checked, price=item["indicators"]["price"])
+            if (market=="US" and revision_budget>0 and company and not is_fund(item)
+                    and reading(rotation,item["symbol"]).get("side")=="incoming"):
+                from market_timing import eps_revision
+                revision_budget -= 1
+                company["eps_revision"] = eps_revision(yf.Ticker(item["symbol"]),checked)
+            timing_research[item["symbol"]] = dict(issuer_flow=supply,eps_revision=company.get("eps_revision"))
             item["company_forecast"] = build_company_forecast(company, item["indicators"],
                 item["indicators"]["price"], datetime.now(timezone.utc),
                 [row for row in risks if row.get("symbol") == symbol], report.get("sectors", []),
                 supply=supply, consensus=consensus,
-                theme_strength=theme_evidence.get(item["symbol"]))
+                theme_strength=theme_evidence.get(item["symbol"]),
+                theme_rotation=reading(rotation,item["symbol"]))
             item["risk_headlines"] = list(dict.fromkeys(
                 row.get("headline", "") for row in risks if row.get("symbol") == symbol))[:2]
             item['risk_evidence']=[row for row in risks if row.get('symbol')==symbol]

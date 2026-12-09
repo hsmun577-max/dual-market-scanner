@@ -1917,7 +1917,7 @@ def intraday_asset_class(symbol, overseas, company=None):
 
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
                        require_pullback=False, allow_resistance_hold=False, theme_observation=False,
-                       continuation_watch=False, enforce_gain_cap=False, impulse_setup=None):
+                       continuation_watch=False, enforce_gain_cap=False, impulse_setup=None, rotation_allowed=True):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -2048,7 +2048,9 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     applicable = [row for row in evidence if row.get("symbol") in (symbol, "*")
                   and row.get("market") in (window, "*")]
     forecast = build_company_forecast(company, company.get("price_indicators", {}),
-                                      limit, closes, applicable, sectors)
+                                      limit, closes, applicable, sectors,
+                                      **({"theme_rotation": company["theme_rotation"],
+                                          "live_volume_ratio": metrics[0]} if rotation_allowed and company.get("theme_rotation") else {}))
     company["forecast"] = forecast
     # Apply the same market/asset permission layer used by swing plans. Intraday
     # VWAP confirmation remains an execution trigger, not a replacement for context.
@@ -2166,6 +2168,12 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if symbol in incomplete_tape:
                 observed_bars = {slot: {**bar, "trade_value": None}
                                  for slot, bar in observed_bars.items()}
+            rotation_allowed = True
+            if samples_path.stem in {"US-early","US-late"}:
+                from theme_rotation import confirm_us_premarket
+                rotation_allowed = confirm_us_premarket(
+                    ((companies or {}).get(symbol) or {}).get("theme_rotation"),
+                    (sector_snapshot or {}).get("themes"), symbol[4:], decision_at)
             status, candidate = evaluate_candidate(
                 observed_bars, quotes.get(symbol), decision_at, samples_path.stem, symbol,
                 evidence, market == "US", observation_only, resistance.get(symbol, ()),
@@ -2180,12 +2188,21 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 continuation_watch=theme_observations.get(symbol, {}).get("source")
                                    in {"rank_continuation", "intraday_theme"},
                 enforce_gain_cap=True,
+                **({"rotation_allowed": False} if not rotation_allowed else {}),
             )
             decisions[symbol] = status
             composite_scores[symbol] = (companies or {}).get(symbol, {}).get("forecast", {}).get("composite_score")
             if candidate is not None:
                 candidates.append(candidate)
         coverage = {}
+        used_rotation = {code: data for code in decisions
+            if (data := ((companies or {}).get(code, {}).get("forecast") or {}).get("evidence", {}).get("theme_rotation"))}
+        if used_rotation:
+            coverage["theme_rotation_decisions"] = used_rotation
+        timing = {code: data for code in decisions
+            if (data := ((companies or {}).get(code, {}).get("forecast") or {}).get("evidence", {}).get("market_timing"))}
+        if timing:
+            coverage["market_timing"] = timing
         live_observations = {}
         if market == "KRX" and source == "stream":
             for code, (name, prior) in (trigger_reference or {}).items():
@@ -2272,7 +2289,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 applicable = [r for r in evidence if r.get("symbol") in (code,"*")
                               and r.get("market") in (samples_path.stem,"*")]
                 forecast = build_company_forecast(company,v,plan["entry"],decision_at,
-                    applicable,(sector_snapshot or {}).get("rows",[]))
+                    applicable,(sector_snapshot or {}).get("rows",[]),
+                    **({"theme_rotation": company["theme_rotation"], "live_volume_ratio": plan["volume_ratio"]}
+                       if company.get("theme_rotation") else {}))
                 score = forecast.get("composite_score")
                 strategy = ("earnings_catalyst" if catalyst.get("kind") == "earnings_surprise"
                             else "bottom_rebound" if early else "trend")
@@ -2297,20 +2316,24 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 candidates.append((code,plan["volume_ratio"],quotes[code]["spread_pct"],plan["entry"],
                                    plan["entry"],plan["exit_stop"],(plan["target"],"돌파 전 소액 매수")))
                 composite_scores[code] = forecast["composite_score"]
+                if (result := forecast.get("evidence", {}).get("theme_rotation")):
+                    coverage.setdefault("theme_rotation_decisions", {})[code] = result
+                if (result := forecast.get("evidence", {}).get("market_timing")):
+                    coverage.setdefault("market_timing", {})[code] = result
                 decisions[code] = "prebreak_starter"
             coverage["prebreak_shadow"] = shadow
             if early_shadow:
                 coverage["early_recovery_shadow"] = early_shadow
         if market == "US" and source == "stream":
             # Counts only: acceptance alone does not prove live prices were received.
-            coverage = {"stream_coverage": {symbol: {
+            coverage["stream_coverage"] = {symbol: {
                 "accepted": symbol not in rejected_set,
                 "completed_trade_bars": sorted(set(bars[symbol]) & OPENING_SLOTS),
                 "complete_tape": symbol not in incomplete_tape and set(bars[symbol]) == OPENING_SLOTS,
                 "quote_seen": symbol in quotes,
                 "quote_source": (quotes.get(symbol) or {}).get("source","stream") if symbol in quotes else None,
                 "historical_volume": valid_volume_baseline((volume_baseline or {}).get(symbol)),
-            } for symbol in symbols}}
+            } for symbol in symbols}
         counts = {status: sum(value == status for value in decisions.values())
                   for status in sorted(set(decisions.values()))}
         print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
@@ -2916,6 +2939,17 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
             context_line = symbol_line(company["premarket_context"])
             if context_line:
                 lines.append(f"  프리장 상대 흐름: {context_line}")
+        timing = (company.get("forecast") or {}).get("evidence",{}).get("market_timing") or {}
+        if (timing.get("score_adjustment") or 0) > 0:
+            reasons = []
+            if timing.get("peer_flow")=="inflow" or timing.get("industry_flow")=="inflow":
+                reasons.append("순매수 확인")
+            if timing.get("earnings_revision")=="up":
+                reasons.append("실적 전망 상향")
+            elif timing.get("confirmed_business_catalyst"):
+                reasons.append("실적·수주 확인")
+            if reasons:
+                lines.append("  시황·수급: " + " · ".join(reasons))
         overnight = company.get("continuation") or {}
         if overnight.get("next_session"):
             lines.append(f"  {surge_continuation.GAIN_CAP}% 초과 예외 · 다음 거래일 강세 지속 근거 확인 ({overnight['next_session'][5:]})")
@@ -3068,7 +3102,7 @@ def start_intraday_theme_request(market, opens, destination, *, focus=()):
         if regular or premarket:
             # Let the session produce observed bars. Leave time for collection
             # without blocking the live signal deadline.
-            delay = (opens + timedelta(minutes=12 if premarket else 5)
+            delay = (opens + timedelta(minutes=18 if premarket else 5)
                      - datetime.now(opens.tzinfo)).total_seconds()
             if delay > 0:
                 sleep(delay)
@@ -3301,7 +3335,25 @@ def main():
         entry_symbols = [code for code in symbols if
                          theme_observations.get(code, {}).get('source') not in OBSERVATION_ONLY_SOURCES]
         companies = {}
+        from theme_rotation import load_context
         sector_snapshot = {"rows": sector_flow_snapshot("US" if overseas else "KR", datetime.now(local_zone))}
+        rotation = load_context(Path("opening-scan/latest.json"), "US" if overseas else "KR",
+                                previous_session.isoformat())
+        if rotation.get("status")=="checked":
+            sector_snapshot["rotation"] = rotation
+        sector_snapshot["rows"].extend(rotation.get("official_industry") or [])
+
+        def attach_rotation(code, company):
+            # Exact listing or venue mapping only; do not guess Korean suffix.
+            source = company.get("source_symbol") or (code[4:] if overseas else "")
+            context = (rotation.get("by_symbol") or {}).get(source)
+            if context:
+                company["theme_rotation"] = context
+            prior = (rotation.get("issuer_research") or {}).get(source) or {}
+            if prior.get("issuer_flow"):
+                company["timing_issuer_flow"] = prior["issuer_flow"]
+            if prior.get("eps_revision"):
+                company["eps_revision"] = prior["eps_revision"]
         if entry_symbols:
             observed_market = market_evidence(market, previous_session, datetime.now(local_zone))
             evidence.extend(observed_market)
@@ -3309,8 +3361,9 @@ def main():
             companies, company_risks = company_context(market, entry_symbols, datetime.now(local_zone))
             routing_macro = asset_regime.cached_block(datetime.now(local_zone))
             sector_snapshot["regime"] = routing_macro
-            for company in companies.values():
+            for code, company in companies.items():
                 company['strategy_market_context'] = routing_macro
+                attach_rotation(code,company)
             evidence.extend(company_risks)
             evidence.extend(confirmed_contract_events(companies, market, datetime.now(local_zone)))
             evidence.extend(scheduled_event_evidence(
@@ -3334,6 +3387,8 @@ def main():
             # context remain in decision artifacts; this message is deliberately kept short.
             live_observations = diagnostics.get('trigger_observations') or {}
             themes = sector_snapshot.get("themes") or {}
+            if rotation.get("status")=="checked":
+                themes = dict(themes, market="US" if overseas else "KR",theme_rotation=rotation)
             if market in {"US-early", "US-late"}:
                 for code, company in companies.items():
                     reading = (themes.get("symbols") or {}).get(code[4:])
@@ -3341,7 +3396,7 @@ def main():
                         company["premarket_context"] = reading
             if diagnostics and (candidates or live_observations or not args.intraday_leaders):
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
-                                  counts=diagnostics.get("counts"), themes=sector_snapshot.get("themes"),
+                                  counts=diagnostics.get("counts"), themes=themes or None,
                                   regime=sector_snapshot.get("regime"),
                                   **({"us_discovery": us_discovery} if us_discovery else {}),
                                   **({"trigger_observations": live_observations} if live_observations else {}))
@@ -3349,6 +3404,9 @@ def main():
                 delivery = {"market": market, "decision_at": decision_at.isoformat(), "sent": False,
                             "reason": "no_watch_symbols" if not symbols else "no_new_candidate"}
                 print(f"{market} 장중 알림 미전송: {delivery['reason']}", flush=True)
+            if rotation.get("status")=="checked":
+                delivery["rotation_session"] = rotation["session"]
+                delivery["rotation_checked_companies"] = sum(bool(c.get("theme_rotation")) for c in companies.values())
             if args.afternoon:
                 delivery["collection_lane"] = "afternoon"
             if themes.get("mode") == "premarket":
@@ -3367,12 +3425,14 @@ def main():
                        if entry_symbols and market != "NXT" and not premarket_volume else None)
             def refresh_companies():
                 checked_at = datetime.now(local_zone)
-                sector_snapshot["rows"] = sector_flow_snapshot("US" if overseas else "KR", checked_at)
+                sector_snapshot["rows"] = [*sector_flow_snapshot("US" if overseas else "KR", checked_at),
+                                           *(rotation.get("official_industry") or [])]
                 refreshed, events = company_context(market, entry_symbols, checked_at) if entry_symbols else ({}, [])
                 routing_macro = asset_regime.cached_block(checked_at)
                 sector_snapshot["regime"] = routing_macro
-                for company in refreshed.values():
+                for code, company in refreshed.items():
                     company['strategy_market_context'] = routing_macro
+                    attach_rotation(code,company)
                 events.extend(confirmed_contract_events(refreshed, market, checked_at))
                 return refreshed, events
 

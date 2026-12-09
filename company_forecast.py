@@ -210,7 +210,7 @@ def financial_period_missing(company):
 
 
 def build_company_forecast(company, indicators, price, at, events=(), sectors=(),
-                           supply=None, consensus=None, theme_strength=None):
+                           supply=None, consensus=None, theme_strength=None, theme_rotation=None, live_volume_ratio=None):
     """Combine available evidence without treating missing observations as neutral.
 
     A listed fund is read on the fund model (:data:`FUND_WEIGHTS`) instead of the issuer
@@ -462,6 +462,21 @@ def build_company_forecast(company, indicators, price, at, events=(), sectors=()
         volatility_source = "ATR_proxy" if atr is not None and atr>0 else "assumed_2.5pct_daily"
     scale = max(.003,daily_volatility)*math.sqrt(5)
     after_pricing = composite*(1-priced_in)-.15*priced_in-.1*uncertainty
+    from theme_rotation import score_delta
+    import market_timing
+    rotation_delta = score_delta(theme_rotation, indicators, company.get("market"), at,
+                                 fund=fund, live_ratio=live_volume_ratio)
+    if not fund and company.get("market") in {"KR","US"}:
+        timing = market_timing.evidence(company,indicators,sectors,at,
+                    rotation=theme_rotation,supply=supply,catalyst=verified)
+        own_volume = market_timing.number(live_volume_ratio if live_volume_ratio is not None
+                                          else indicators.get("volume_ratio"))
+        timing_delta = market_timing.adjust(rotation_delta,timing,
+            own_demand=bool(own_volume is not None and own_volume>=1.2 and strength is not None and strength>0))
+        evidence["market_timing"] = dict(timing,score_adjustment=timing_delta)
+        if rotation_delta and timing_delta:
+            evidence["theme_rotation"] = dict(theme_rotation, score_adjustment=timing_delta)
+        after_pricing += timing_delta / 50
     bias = after_pricing/SCENARIO_EVIDENCE_BIAS
     sigma_multiple = math.copysign(min(SCENARIO_SIGMA_CAP, math.sqrt(abs(bias))), bias)
     drift = scale*sigma_multiple
