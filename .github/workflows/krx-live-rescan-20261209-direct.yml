@@ -1,0 +1,49 @@
+name: Requested December 9 Live KRX Rescan
+on:
+  push:
+    branches: ['ops/krx-live-rescan-20261209-direct']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: krx-live-rescan-20261209-0fc8df
+  cancel-in-progress: false
+jobs:
+  scan:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install scanner dependencies
+        run: pip install -r requirements.txt 'exchange-calendars>=4.8,<5' 'websockets>=14,<18'
+      - name: Load archived issuer profiles and previous completed scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p opening-scan
+          gh run download 48169661809 --name scan-results --dir opening-scan
+          python profile_universe.py --restore || true
+      - name: Read current regulated-market data and send one scanner result
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SIGNAL_CONTEXT_JSON: ${{ vars.SIGNAL_CONTEXT_JSON }}
+        run: |
+          python -c 'from datetime import datetime, timezone; import time; time.sleep(max(0,(datetime(2026,12,9,4,56,15,tzinfo=timezone.utc)-datetime.now(timezone.utc)).total_seconds()))'
+          python -u live_rescan_dec9.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: requested-live-rescan
+          path: |
+            requested-scan-result.json
+            *-intraday-entry-watch.json
+          if-no-files-found: ignore
