@@ -50,6 +50,7 @@ OBSERVATION_STATUSES = {
     FILING_SOURCE: "official_filing_observation_only",
     issuer_surge_watch.SOURCE: "issuer_surge_observation_only",
     ignition_watch.SOURCE: "early_momentum_observation_only",
+    trigger_watch.LEAD_SOURCE: "early_trigger_observation_only",
 }
 OBSERVATION_ONLY_SOURCES = frozenset(OBSERVATION_STATUSES)
 from tradable_signal import floor_order_price, support_stop_reason
@@ -2644,6 +2645,7 @@ NO_SIGNAL_REASONS = {
     "no_price_breakout": "고점 돌파 미확인",
     "issuer_surge_observation_only": "새 호재·거래량 급증 관찰",
     "early_momentum_observation_only": "초기 상승 감시 · 매수 아님",
+    "early_trigger_observation_only": "선행 조건 감시 · 매수 아님",
     "vwap_not_recovered": "거래량 가중평균가 회복 미확인",
     "first_pullback_not_supported": "첫 눌림 지지 미확인",
     "pullback_entry_not_confirmed": "눌림 뒤 재상승 미확인",
@@ -3011,6 +3013,19 @@ def main():
                 KR_SYMBOL_NAMES[item['symbol']] = item['name']
                 active.append(code)
             print(f"KRX 초기 상승 감시: {', '.join(active) or '없음'}", flush=True)
+        if market == "KRX" and len(symbols) < 18:
+            lead_items = trigger_watch.opening_leads(
+                Path("opening-scan/latest.json"), previous_session.isoformat(),
+                datetime.now(KST).date(), symbols)
+            active = []
+            for code, item in lead_items.items():
+                if len(symbols) >= 18:
+                    break
+                symbols.append(code)
+                theme_observations[code] = item
+                KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
+                active.append(code)
+            print(f"KRX 선행 조건 감시: {', '.join(active) or '없음'}", flush=True)
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]
