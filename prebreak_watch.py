@@ -132,7 +132,7 @@ def completed_hour(frame, opens, at):
 
 
 def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalyst=False,
-           context_ok=False, spread_limit=.005, quote_age_limit=30):
+           context_ok=False, spread_limit=.5, quote_age_limit=30):
     """Record a candidate without producing any buy row, hold, exit, or order."""
     from datetime import datetime, timedelta
     from surge_continuation import above_gain_cap
@@ -160,9 +160,9 @@ def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalys
         return "missing_quote", None
     ask, bid = quote.get("ask"), quote.get("bid")
     if (not 0 <= age <= quote_age_limit or not all(map(positive,(ask,bid)))
-            or not 0 < bid <= ask or (ask-bid) / bid > spread_limit):
+            or not 0 < bid <= ask or (ask-bid) / ((bid+ask)/2) * 100 > spread_limit):
         return "unusable_quote", None
-    if not trigger < bid <= ask < pivot or above_gain_cap(ask, previous_close):
+    if not trigger < bid <= ask < pivot or bid < hour["open"] or above_gain_cap(ask, previous_close):
         return "price_not_in_prebreak_window", None
     if not relative_ok or not context_ok or not catalyst:
         return "context_unverified", None

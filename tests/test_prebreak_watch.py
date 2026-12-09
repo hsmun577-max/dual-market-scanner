@@ -44,7 +44,7 @@ def test_same_hour_uses_complete_market_aligned_windows():
 
 
 def test_shadow_respects_quote_volume_and_resistance():
-    hour=dict(low=9770,high=9990,close=9840,volume_ratio=2,end=AT.replace(minute=0).isoformat())
+    hour=dict(open=9810,low=9770,high=9990,close=9840,volume_ratio=2,end=AT.replace(minute=0).isoformat())
     quote=dict(bid=9830,ask=9840,event_time=AT.isoformat())
     options=dict(relative_ok=True,catalyst=True,context_ok=True)
     status, plan=assess(SETUP,hour,quote,AT,9680,**options)
@@ -56,4 +56,5 @@ def test_shadow_respects_quote_volume_and_resistance():
     assert assess(dict(SETUP,pivot=10000),hour,quote,AT,9680,**options)[0] == "insufficient_reward_to_first_resistance"
     assert assess(SETUP,dict(hour,high=10351),quote,AT,9680,**options)[0] == "no_prebreak_reclaim"
     assert assess(SETUP,hour,dict(quote,event_time=(AT-timedelta(seconds=31)).isoformat()),AT,9680,**options)[0] == "unusable_quote"
+    assert assess(SETUP,hour,dict(quote,ask=9890),AT,9680,**options)[0] == "unusable_quote"
     assert net_reward_risk(9900,9700,10300,.003) < 2

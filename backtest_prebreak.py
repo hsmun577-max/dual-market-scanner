@@ -14,7 +14,7 @@ from surge_continuation import above_gain_cap
 CUT = "20260701"
 
 
-def trade(rows, i, support, pivot, cap, cost):
+def trade(rows, i, support, cap, cost):
     day = rows[i:i+3]
     if len(day) != 3:
         return None
@@ -40,6 +40,8 @@ def trade(rows, i, support, pivot, cap, cost):
 def replay(dataset, cost):
     arms = defaultdict(list)
     population = defaultdict(int)
+    pre_reclaims = defaultdict(int)
+    pre_reward_pass = defaultdict(int)
     n = 0
     for ticker, rows in dataset.items():
         if not ticker.endswith((".KS", ".KQ")) or len(rows) < 120:
@@ -82,21 +84,25 @@ def replay(dataset, cost):
                 if high >= pivot:
                     if close >= pivot and volume/volume_ref >= 1.8 and not above_gain_cap(close, previous):
                         # Gap at next open is allowed only within a 0.6% price band.
-                        result = trade(rows, j+1, support, pivot, close*1.006, cost)
+                        result = trade(rows, j+1, support, close*1.006, cost)
                         if result is not None and rows[j+1][1] >= pivot:
                             arms[(split,"breakout")].append(result)
                     break
                 if ("pre" not in used and volume/volume_ref >= 1.8 and local < close < pivot
                         and not above_gain_cap(close, previous)):
                     used.add("pre")
+                    pre_reclaims[split] += 1
                     entry = rows[j+1][1]
                     rr = net_reward_risk(entry, max(support,entry*.97), pivot, cost)
                     if rr is not None and rr >= 2 and local <= entry < pivot:
-                        result = trade(rows, j+1, support, pivot, close*1.006, cost)
+                        pre_reward_pass[split] += 1
+                        result = trade(rows, j+1, support, close*1.006, cost)
                         if result is not None:
                             arms[(split,"pre")].append(result)
                 previous = close
-    return dict(symbols=n, setups=dict(population), outcomes={split:{
+    return dict(symbols=n, setups=dict(population),
+                daily_reclaims={k: pre_reclaims[k] for k in population},
+                next_open_reward_pass={k: pre_reward_pass[k] for k in population}, outcomes={split:{
         arm: report(arms[(split,arm)]) for arm in ("pre","breakout")} for split in ("earlier","later")})
 
 
