@@ -1,5 +1,6 @@
 """Domestic pre-breakout research/watch; deliberately not an executable entry."""
 import math
+import json
 import re
 
 from candidate_selection import (MIN_AVERAGE_TURNOVER, instrument_rejection_reason,
@@ -74,8 +75,10 @@ def ranked(report, session):
             continue
         picks[symbol] = dict(kind=setup.get("kind"), pivot=pivot, local_trigger=trigger, support=support,
                              base_range=setup.get("base_range") or 0, symbol=symbol,
-                             name=row.get("name") or symbol, average_turnover=avg)
-    return sorted(picks.values(), key=lambda r: (r["base_range"], -r["average_turnover"],r["symbol"]))
+                             name=row.get("name") or symbol, average_turnover=avg,
+                             high_surge=(v.get("early_surge") or {}).get("high") is True)
+    return sorted(picks.values(), key=lambda r: (not r["high_surge"],r["base_range"],
+                                                 -r["average_turnover"],r["symbol"]))
 
 
 def lines(report, session):
@@ -85,8 +88,9 @@ def lines(report, session):
     result = ["🔎 돌파 전 선행 관찰 · 매수 아님"]
     for r in rows[:MAX_ROWS]:
         label = "반등형" if r["kind"] == "rebound" else "가격 압축형"
+        model = " · 3일 내 +10% 모델 상위군(참고)" if r["high_surge"] else ""
         result.append(f"• {r['name']} ({r['symbol'][:6]}) · {label} · 눌림 회복 기준 {r['local_trigger']:,.0f}원"
-                      f" / 주요 저항 {r['pivot']:,.0f}원")
+                      f" / 주요 저항 {r['pivot']:,.0f}원{model}")
     return result
 
 
@@ -174,3 +178,46 @@ def assess(setup, hour, quote, at, previous_close, *, relative_ok=False, catalys
     return "shadow_only", dict(entry=ask, stop=stop, first_resistance=pivot,
                                volume_ratio=hour["volume_ratio"], reward_risk=ratio,
                                hour_end=hour["end"])
+
+
+ENTRY_SOURCE = "prebreak_starter"
+RISK_BUDGET_KRW = 10_000
+NOTIONAL_LIMIT_KRW = 300_000
+COST_RATE = .003
+
+
+def starter_plan(plan, quote, tape, forecast_price):
+    """Size one unleveraged starter ticket; it is an alert, never an order."""
+    from tradable_signal import floor_order_price, round_trigger
+    if not plan or not quote or not positive(forecast_price) or set(tape) != set(range(5)):
+        return None
+    entry = plan["entry"]
+    target = floor_order_price(min(plan["first_resistance"], forecast_price, entry*1.06))
+    stop = round_trigger(plan["stop"])
+    spread = quote["ask"]-quote["bid"]
+    if (not stop < quote["bid"] <= entry < target
+            or any(not b.get("trade_value") or not positive(b.get("low")) or not positive(b.get("high"))
+                   or b["low"] <= stop or b["high"] >= plan["first_resistance"]
+                   for b in tape.values())):
+        return None
+    ratio = net_reward_risk(entry, stop-spread, target-spread, COST_RATE)
+    if ratio is None or ratio < 2:
+        return None
+    risk_per_share = entry-stop+spread+entry*COST_RATE
+    shares = min(int(RISK_BUDGET_KRW//risk_per_share),int(NOTIONAL_LIMIT_KRW//(entry*(1+COST_RATE))))
+    if shares < 1:
+        return None
+    return dict(**plan, target=target, exit_stop=stop, shares=shares, actual_reward_risk=ratio)
+
+
+def spare_candidates(path, session, exclude, limit):
+    if limit <= 0:
+        return {}
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(report,dict):
+        return {}
+    rows = [r for r in ranked(report,session) if r["symbol"][:6] not in exclude]
+    return {r["symbol"][:6]:dict(**r, source=ENTRY_SOURCE) for r in rows[:limit]}

@@ -162,6 +162,17 @@ def stop_basis(row):
                 stop_pct_label=f"−{policy.stop_pct:.0%}", stop_evidence=evidence)
 
 
+def starter_exit_policy(entry, stop, target):
+    """First-resistance fixed target and a structural stop for the starter lane."""
+    if not all(_finite(v) for v in (entry,stop,target)) or not 0 < stop < entry < target:
+        return None
+    stop_pct, target_pct = 1-stop/entry, target/entry-1
+    if stop_pct > STOCK_STOP_PCT+1e-9 or target_pct > DEFAULT_TAKE_PROFIT_PCT+1e-9:
+        return None
+    return ExitPolicy(stop_pct=stop_pct,take_profit_pct=target_pct,
+                      hold_floor_pct=target_pct,take_profit_mode="fixed")
+
+
 def policy_snapshot(policy=DEFAULT_EXIT_POLICY):
     return policy.snapshot()
 
@@ -241,6 +252,8 @@ class ExitTracker:
 
     def _surge_confirmed(self, at, volume):
         """A short-term surge: fast move to the target on expanded volume."""
+        if self.policy.take_profit_mode == "fixed":
+            return False, "fixed_target"
         if not _finite(volume) or volume <= 0:
             return False, "volume_missing"
         if self.entry_at is None:

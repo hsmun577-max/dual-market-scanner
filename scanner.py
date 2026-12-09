@@ -576,8 +576,19 @@ def calculate_indicators(data, benchmark=None):
     prebreak = (daily_structure(list(data[["Open", "High", "Low", "Close", "Volume"]]
                                      .tail(20).itertuples(index=False, name=None)))
                 if "Open" in data.columns else None)
+    from early_surge_model import features as surge_features, score as surge_score
+    surge = None
+    if prebreak and benchmark is not None and market_lag_sessions == 0:
+        try:
+            matches = benchmark["Close"].loc[~benchmark.index.duplicated(keep="last")].reindex(data.index[-6:])
+            vector = surge_features(list(data[["Open","High","Low","Close","Volume"]]
+                                         .tail(21).itertuples(index=False,name=None)), matches.tolist())
+            surge = surge_score(vector, data.index[-1].date().isoformat())
+        except (TypeError,ValueError,KeyError):
+            pass
     return {
         prebreak_key: prebreak,
+        "early_surge": surge,
         "price": safe_float(price),
         "open": safe_float(opening),
         "high": safe_float(last_high),
