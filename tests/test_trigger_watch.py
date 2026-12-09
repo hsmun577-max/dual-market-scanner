@@ -73,3 +73,23 @@ def test_reports_without_consensus_target_are_preserved(monkeypatch):
                         lambda symbol: dict(recent_research=reports))
     result = issuer_consensus.consensus_for(row('047050', '포스코인터내셔널'))
     assert result['status']=='unavailable' and result['recent_research'] == reports
+
+
+
+def test_broker_attention_does_not_require_chart_candidate():
+    weak_chart = row('047050', '포스코인터내셔널', volume=200000, return_1d=-.01, volume_ratio=.8)
+    weak_chart['selection_filter'] = 'unconfirmed_uptrend'
+    low_turnover = row('111110', '다른종목', volume=100)
+    stale = row('111111', '과거종목', volume=200001)
+    stale['indicators']['data_date'] = '2026-12-07'
+    r = {'results': [weak_chart, low_turnover, stale]}
+    session = '2026-12-08'
+    assert w.broker_shortlist(r['results'], session, {'KS':1}) == ['047050']
+    lookup = lambda code, timeout: dict(recent_research=[
+        dated_report(code, '하나증권', '20261208', 1),
+        dated_report(code, '유안타증권', '20261208', 2),
+    ] if code=='047050' else [], research_source_available=True)
+    w.attach_broker_research(r, session, lookup=lookup)
+    assert r['trigger_broker_coverage'] == dict(requested=2,provider_confirmed=2,
+                                             reports_present=1,session=session)
+    assert w.select(r, session, date(2026,12,9))['047050']['tags'] == ['증권사 2곳 최근 10일 리포트']

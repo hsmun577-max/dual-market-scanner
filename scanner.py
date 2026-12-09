@@ -2329,6 +2329,9 @@ def main():
             except Exception as exc:  # 테마 집계 실패가 전체 리포트를 막지 않는다
                 print(f"{market} theme sectors unavailable ({type(exc).__name__})")
         prepare_selected_analysis(report, persist_business_themes=True)
+        if full_scan:
+            from trigger_watch import attach_broker_research
+            attach_broker_research(report, last_completed_session("KR", checked).isoformat())
 
     import bearish_watch
     bearish_watch.attach(report, last_completed_session("US", datetime.now(timezone.utc)).isoformat())

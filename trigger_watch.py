@@ -65,7 +65,8 @@ def select(report, session, at_day, *, limit=2):
             held = '' if price >= ref else ' · 종가는 돌파선 아래'
             lanes['high'].append((-(high / ref - 1), code, name, f'52주 신고가 {high:,.0f}원{held}'))
         consensus = (row.get('company_forecast') or {}).get('analyst_consensus') or {}
-        brokers = broker_focus(consensus.get('recent_research'), code, at_day)
+        research = (report.get('trigger_broker_research') or {}).get(code) or []
+        brokers = broker_focus([*(consensus.get('recent_research') or []), *research], code, at_day)
         if brokers >= 2:
             lanes['research'].append((-brokers, code, name, f'증권사 {brokers}곳 최근 10일 리포트'))
     selected = {}
@@ -181,3 +182,46 @@ def live_summary(text, items, ready):
     if separate:
         lines.extend(['', '🔎 종목 포착 · 이번 감시 구간 · 매수 아님', *separate])
     return '\n'.join(lines)
+
+
+
+def broker_shortlist(rows, session, quotas=None):
+    """Larger turnover names, selected without any trend, buy or news filter."""
+    if quotas is None:
+        quotas = {'KS': 100, 'KQ': 30}
+    groups = defaultdict(list)
+    for row in rows:
+        symbol = row.get('symbol') or ''
+        v = row.get('indicators') or {}
+        if (row.get('market') != 'KR' or not re.fullmatch(r'[0-9]{6}\.(?:KS|KQ)', symbol)
+                or v.get('data_date') != session or is_fund(row)
+                or instrument_rejection_reason(symbol, row.get('name'), row.get('asset_type'))):
+            continue
+        price, volume = number(v.get('price')), number(v.get('volume'))
+        if price and price > 0 and volume and volume > 0:
+            groups[symbol[-2:]].append((-(price * volume), symbol[:6]))
+    return [code for venue, limit in quotas.items()
+            for _, code in sorted(groups[venue])[:limit]]
+
+
+def attach_broker_research(report, session, lookup=None):
+    """Bounded extra research reads once during the background full scan only."""
+    from concurrent.futures import ThreadPoolExecutor
+    if lookup is None:
+        from issuer_consensus import naver_consensus
+        lookup = naver_consensus
+    codes = broker_shortlist(report.get('results') or [], session)
+
+    def fetch(code):
+        try:
+            reading = lookup(code, timeout=3) or {}
+            return code, reading.get('recent_research') or [], reading.get('research_source_available')
+        except Exception:
+            return code, [], False
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        reads = list(pool.map(fetch, codes))
+    report['trigger_broker_research'] = {code: items for code, items, _ in reads if items}
+    report['trigger_broker_coverage'] = dict(requested=len(codes),
+        provider_confirmed=sum(ok is True for _, _, ok in reads),
+        reports_present=len(report['trigger_broker_research']), session=session)

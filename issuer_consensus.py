@@ -44,6 +44,7 @@ def naver_consensus(code, timeout=8):
     result = {"target_price": number(consensus.get("priceTargetMean")),
               "recommendation_mean": number(consensus.get("recommMean")),
               "compiled_at": consensus.get("createDate")}
+    result["research_source_available"] = isinstance(payload, dict) and isinstance(payload.get("researches"), list)
     result["recent_research"] = [{k: row.get(k) for k in ("id", "cd", "bnm", "tit", "wdt")}
                                  for row in ((payload or {}).get("researches") or [])[:12]
                                  if isinstance(row, dict)]
