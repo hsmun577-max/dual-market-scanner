@@ -148,6 +148,20 @@ def collection_window(market, scheduled, intraday_leaders=False):
     return scheduled - timedelta(minutes=lead), scheduled + timedelta(minutes=late)
 
 
+
+def record_us_open_status(state, at, scheduled, *, collection_at=None, **extra):
+    """Audit the opening clock, without prices or broker credentials."""
+    result = dict(status=state, checked_at=at.isoformat(), scheduled_open=scheduled.isoformat(),
+                  session=scheduled.date().isoformat(), **extra)
+    if collection_at is not None:
+        result.update(collection_start=collection_at.isoformat(),
+                      window='opening' if collection_at == scheduled else 'shifted',
+                      decision_at=(collection_at+timedelta(minutes=DECISION_MINUTES)).isoformat())
+    dump(Path("US-open-scan-status.json"), result)
+    print("US_OPEN_STATUS=" + json.dumps(result, ensure_ascii=False), flush=True)
+    return result
+
+
 def collection_open(scheduled, ready_at, late_minutes=MAX_COLLECTION_DELAY_MINUTES):
     """Keep the scheduled window or use the next complete five-minute boundary."""
     for minutes in range(0, late_minutes + 1, 5):
@@ -3173,14 +3187,21 @@ def main():
     scheduled_open = opens
     earliest, latest = collection_window(market, opens, args.intraday_leaders)
     if not earliest <= now <= latest:
+        if market == 'US-open':
+            record_us_open_status('not_evaluated', now, scheduled_open,
+                                  reason='late_start' if now > latest else 'early_start')
         raise SystemExit(f"수집 창을 놓쳤거나 너무 이릅니다. 현재 {now.isoformat()}, 목표 {opens.isoformat()}")
 
     keys = [os.getenv(name, "").strip() for name in (
         "KIS_APP_KEY", "KIS_APP_SECRET", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
     )]
     if not all(keys):
+        if market == 'US-open':
+            record_us_open_status('not_evaluated', now, scheduled_open, reason='configuration_unavailable')
         raise SystemExit("KIS 및 Telegram 비밀값 4개를 설정하세요")
     app_key, app_secret, token, chat_id = keys
+    if market == 'US-open':
+        record_us_open_status('preparing', now, scheduled_open)
     snapshot = Path("us-early-candidates.json")
     try:
         if overseas:
@@ -3492,6 +3513,9 @@ def main():
                                  prebreak_hours),
                            kwargs={"now":lambda: datetime.now(local_zone),"wait":sleep},
                            daemon=True,name="prebreak-hour-recovery").start()
+            if market == 'US-open':
+                record_us_open_status('collector_started', datetime.now(local_zone), scheduled_open,
+                                      collection_at=opens, subscribed=len(symbols))
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
@@ -3499,6 +3523,9 @@ def main():
         else:
             print(f"{market} 감시 후보 없음")
             if overseas:
+                if market == 'US-open':
+                    record_us_open_status('not_evaluated', datetime.now(local_zone), scheduled_open,
+                                          reason=(us_discovery or {}).get('stream_status', 'no_subscriptions'))
                 publish([], {"decision_at": datetime.now(local_zone), "counts": {}})
             else:
                 publish([])

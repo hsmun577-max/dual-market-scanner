@@ -7,7 +7,8 @@ on:
       timezone: America/New_York
     - cron: '50 4 * * 1-5'
       timezone: America/New_York
-    - cron: '5 8 * * 1-5'
+    # Start the runner well before the open; the collector keeps the 09:30 ET market clock.
+    - cron: '18 6 * * 1-5'
       timezone: America/New_York
   workflow_dispatch:
     inputs:
@@ -126,6 +127,7 @@ jobs:
             *-replay.json
             *-delivery.json
             *-discovery.json
+            *-scan-status.json
             *-intraday-entry-watch.json
             intraday-status.log
           if-no-files-found: ignore
