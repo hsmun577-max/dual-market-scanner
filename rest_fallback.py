@@ -202,15 +202,16 @@ def market_snapshot(market, symbols, opens, closes, client=None):
                 quote = overseas_quote(client, code, venue)
             else:
                 found = domestic_bars(client, code, opens, closes, market=market)
-                quote = domestic_quote(client, code, market=market)
+                try:
+                    from execution_quotes import read_domestic_book
+                    quote = read_domestic_book(client, code, market=market)
+                except (RuntimeError, requests.RequestException, ValueError, TypeError, KeyError):
+                    quote = None
         except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
             print(f"{market} {symbol} REST fallback unavailable ({type(exc).__name__})")
             continue
         if found:
             bars[symbol] = found
-        if overseas:
-            if fresh_quote(quote,datetime.now(KST)):
-                quotes[symbol] = quote
-        elif quote:
-            quotes[symbol] = dict(quote,event_time=datetime.now(KST).isoformat())
+        if fresh_quote(quote, datetime.now(KST)):
+            quotes[symbol] = quote
     return bars, quotes

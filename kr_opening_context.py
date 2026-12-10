@@ -72,7 +72,7 @@ def overnight_sox(at, download=None):
     """Only the exact latest completed XNYS date, not a stale US basket."""
     from scanner import last_completed_session
     if download is None:
-        from yfinance import download
+        from scanner import yf_download as download
     import pandas as pd
     from exchange_calendars import get_calendar
     end = last_completed_session('US', at)
