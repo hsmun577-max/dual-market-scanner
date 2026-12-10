@@ -2038,6 +2038,9 @@ def detailed_telegram_message(report):
     # 국내 핵심 대표주의 NXT 장전 움직임·촉매·간밤 미국 연동도 같은 참고 블록으로 붙인다.
     # 장전 실행에서 모은 감시만 싣는다(정규장 장중 스캔에는 이미 지난 창문이다).
     kr_watch = report.get('kr_premarket_watch') or {}
+    if market != 'US':
+        from kr_opening_context import message_lines as opening_lines
+        context_lines.extend(opening_lines(report))
     if kr_watch.get('items'):
         from kr_premarket import format_block as format_kr_premarket_block
         from kr_premarket import include_block as include_kr_premarket

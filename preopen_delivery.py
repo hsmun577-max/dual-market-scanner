@@ -91,6 +91,13 @@ def main():
     import bearish_watch
     bearish_watch.attach(report, previous_session if market == "US" else None)
     report['preopen_session']=window['session_date']
+    if args.market == 'KRX':
+        try:
+            from kr_opening_context import collect
+            report['kr_opening_context'] = collect(report, previous_session, datetime.now(timezone.utc))
+        except Exception as exc:
+            report['kr_opening_context'] = dict(error=type(exc).__name__)
+            print('NXT opening context unavailable: ' + type(exc).__name__, flush=True)
     evaluate_preopen(report,previous_session,datetime.now(timezone.utc))
     # 미국 장전 요약: 차트 게이트와 무관한 장전 사전 시그널을 발송 전에 준비한다.
     # 발송 창(개장 10분 전 ±2분) 안에서 외부 조회를 하지 않도록 미리 만들어 둔다.

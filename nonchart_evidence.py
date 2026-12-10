@@ -164,6 +164,11 @@ def classify(title):
     # 신용 리스크로 잘못 읽혔다). 상품의 만기·조기청산은 회사 사건이 아니므로 '기타'로 둔다.
     if "상장폐지" in text and ("상장지수증권" in text or "ETN" in text.upper()):
         return dict(bucket="other", kind=None, label=None)
+    # The headline establishes scope, not the terms. Keep the risk block until the
+    # financing structure is verified; do not call subsidiary financing parent dilution.
+    if _is_dilution(text) and "종속회사의주요경영사항" in text:
+        return dict(bucket="risk", kind="subsidiary_financing",
+                    label="종속회사 자본변동 · 모회사 희석 미확인")
     if _is_dilution(text):
         return dict(bucket="risk", kind="dilution", label=RISK_DILUTION_LABEL)
     for kind, label, keys in RISK_CATEGORIES:
