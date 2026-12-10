@@ -44,14 +44,25 @@ jobs:
       - name: Load previous full scan and confirmed listing venues
         env:
           GH_TOKEN: ${{ github.token }}
+          RESTORE_KR_ROTATION: ${{ inputs.market != 'NXT' && github.event.schedule != '30 21 * * 0-4' }}
         run: |
           runs=$(gh run list --workflow scanner.yml --branch main --status success --limit 3 --json databaseId --jq '.[].databaseId') || exit 0
+          mkdir -p opening-scan
           for run in $runs; do
-            if gh run download "$run" --name scan-results --dir opening-download; then
-              mkdir -p opening-scan
-              report=$(find opening-download -name latest.json -print -quit)
-              if [[ -n "$report" ]]; then
+            dir="opening-download/$run"
+            if gh run download "$run" --name scan-results --dir "$dir"; then
+              report="$dir/latest.json"
+              if [[ ! -s "$report" ]]; then
+                continue
+              fi
+              if [[ ! -s opening-scan/latest.json ]]; then
                 cp "$report" opening-scan/latest.json
+              fi
+              if [[ "$RESTORE_KR_ROTATION" != true ]]; then
+                break
+              fi
+              if python theme_rotation.py "$report" opening-scan/kr-rotation.json; then
+                echo "KRX completed-session rotation source run: $run"
                 break
               fi
             fi
