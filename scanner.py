@@ -257,6 +257,13 @@ def yf_download(tickers, **options):
     Returns None when the provider stays unavailable; the caller then records a data
     reason instead of silently scoring a company without prices.
     """
+    if os.getenv("SCANNER_MARKET_DATA") == "kis_only":
+        from kis_daily_prices import download
+        try:
+            return download(tickers, **options)
+        except (RuntimeError, ValueError, requests.RequestException) as exc:
+            print(f"KIS market data unavailable ({type(exc).__name__})", flush=True)
+            return None
     last = None
     for attempt in range(YF_ATTEMPTS):
         try:
@@ -2293,7 +2300,10 @@ def main():
                 frame = download_prices(symbol)
             except Exception as exc:
                 benchmark_errors.append({"market": market, "symbol": symbol, "error": str(exc)})
-            frames[symbol], source = recover(frame, symbol, target)
+            if os.getenv("SCANNER_MARKET_DATA") == "kis_only":
+                frames[symbol], source = frame, "KIS" if frame is not None else "unavailable"
+            else:
+                frames[symbol], source = recover(frame, symbol, target)
             print(f"{symbol} index daily source: {source} (expected {target})", flush=True)
         benchmarks[market] = frames
 

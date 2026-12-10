@@ -192,22 +192,21 @@ def load_states(at, runner=subprocess.run):
 
 def quote_for(market, symbol, at, client=None):
     from live_quote import fetch, session_state
-    if session_state(market, at) == "open" and client is not None:
+    if client is None:
+        return None
+    if session_state(market, at) in ("open", "preopen"):
         tick = fetch(market, symbol, at, client=client)
         value = positive(tick.get("price")) if tick.get("status") == "observed" else None
         if value is not None:
-            return value, f"{at.astimezone(KR_ZONE):%m/%d %H:%M} 장중 조회", at
+            observed = datetime.fromisoformat(tick["event_time"])
+            return value, f"{observed.astimezone(KR_ZONE):%m/%d %H:%M} 장중 조회", observed
 
     # Without a verified current quote, use only the most recent completed close.
     # A suspended name or a stale data provider is not advertised as current.
-    from scanner import completed_daily_prices, last_completed_session, yf_download
-    data = yf_download(symbol, period="10d", interval="1d", auto_adjust=False,
-                       group_by="ticker", multi_level_index=True, progress=False,
-                       threads=False, timeout=6)
-    if data is None or data.empty:
-        return None
+    from kis_daily_prices import daily
+    from scanner import last_completed_session
     session = last_completed_session(market, at)
-    data = completed_daily_prices(data[symbol], market, through=session)
+    data = daily(symbol, session, session, client)
     if data.empty or data.index[-1].date() != session:
         return None
     value = positive(data["Close"].iloc[-1])
@@ -220,10 +219,8 @@ def quote_for(market, symbol, at, client=None):
 
 
 def quotes_for(rows, at):
-    from live_quote import _client, session_state
-    client = None
-    if any(session_state(row["market"], at) == "open" for row in rows):
-        client, _ = _client()
+    from live_quote import _client
+    client, _ = _client() if rows else (None, None)
 
     def worker(row):
         try:

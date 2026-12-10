@@ -438,6 +438,10 @@ def changes(groups, previous=None):
 
 
 def _download(symbols, period='1y', attempts=2):
+    import os
+    if os.getenv("SCANNER_MARKET_DATA") == "kis_only":
+        from kis_daily_prices import download
+        return download(symbols, period=period, auto_adjust=True)
     import yfinance as yf
     from provider_retry import isolate_yfinance_cache
     isolate_yfinance_cache()

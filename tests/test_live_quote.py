@@ -44,7 +44,7 @@ class QuoteFetchTests(unittest.TestCase):
             def __getattr__(self, item):
                 raise AssertionError("a closed market must not call the provider")
 
-        with patch("rest_fallback.domestic_quote") as domestic:
+        with patch("execution_quotes.read_domestic_book") as domestic:
             record = live_quote.fetch("KR", "095610.KQ", CLOSED_AT, Client())
         domestic.assert_not_called()
         self.assertEqual(record["status"], "market_closed")
@@ -52,8 +52,8 @@ class QuoteFetchTests(unittest.TestCase):
 
     def test_an_open_session_returns_the_order_book_with_its_own_time(self):
         quote = dict(bid=81_900, ask=82_000, spread_pct=0.12, price=81_950,
-                     source="KIS REST inquire-price")
-        with patch("rest_fallback.domestic_quote", return_value=quote):
+                     source="KIS domestic order book", event_time=OPEN_AT.isoformat())
+        with patch("execution_quotes.read_domestic_book", return_value=quote):
             record = live_quote.fetch("KR", "095610.KQ", OPEN_AT, object())
         self.assertEqual(record["status"], "observed")
         self.assertEqual((record["bid"], record["ask"], record["price"]), (81_900, 82_000, 81_950))
@@ -61,10 +61,10 @@ class QuoteFetchTests(unittest.TestCase):
         self.assertEqual(record["meaning"], live_quote.MEANING)
 
     def test_a_provider_failure_or_a_missing_book_is_not_raised(self):
-        with patch("rest_fallback.domestic_quote", return_value=None):
+        with patch("execution_quotes.read_domestic_book", return_value=None):
             self.assertEqual(live_quote.fetch("KR", "095610.KQ", OPEN_AT, object())["status"],
                              "unavailable")
-        with patch("rest_fallback.domestic_quote", side_effect=ValueError("bad")):
+        with patch("execution_quotes.read_domestic_book", side_effect=ValueError("bad")):
             record = live_quote.fetch("KR", "095610.KQ", OPEN_AT, object())
         self.assertEqual((record["status"], record["reason"]), ("unavailable", "ValueError"))
 
@@ -80,8 +80,8 @@ class AttachTests(unittest.TestCase):
             "완료된 거래일 일봉 기준이며 일중 VWAP·실시간 호가 미포함"],
             quality_watch=[dict(market="KR", symbol="377300.KS", name="카카오페이",
                                 grade="supply_inflow_quality", fundamental_score=80.3)])
-        quote = dict(bid=81_900, ask=82_000, spread_pct=0.12, price=81_950, source="KIS")
-        with patch("rest_fallback.domestic_quote", return_value=quote):
+        quote = dict(bid=81_900, ask=82_000, spread_pct=0.12, price=81_950, source="KIS", event_time=OPEN_AT.isoformat())
+        with patch("execution_quotes.read_domestic_book", return_value=quote):
             summary = live_quote.attach(report, OPEN_AT, client=object())
         self.assertEqual(summary["observed"], 2)
         self.assertEqual(report["results"][0]["live_quote"]["status"], "observed")
@@ -113,8 +113,8 @@ class AttachTests(unittest.TestCase):
     def test_the_call_count_is_bounded_per_market(self):
         rows = [plan_row(symbol=f"{100000 + index}.KS", name=f"종목{index}") for index in range(20)]
         report = dict(results=rows, limitations=[])
-        quote = dict(bid=10_000, ask=10_010, spread_pct=0.1, price=10_005)
-        with patch("rest_fallback.domestic_quote", return_value=quote) as domestic:
+        quote = dict(bid=10_000, ask=10_010, spread_pct=0.1, price=10_005, event_time=OPEN_AT.isoformat())
+        with patch("execution_quotes.read_domestic_book", return_value=quote) as domestic:
             summary = live_quote.attach(report, OPEN_AT, limit=3, client=object())
         self.assertEqual(summary["observed"], 3)
         self.assertEqual(domestic.call_count, 3)

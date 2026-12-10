@@ -6,8 +6,7 @@ never confirms a live quote while the intraday watch does (2026-11-24:
 "스캐너 실시간호가 왜확인안돼?"), and approved reading it on the manual and scheduled scans
 too ("그렇게해").
 
-This module reads the same KIS REST quote the intraday fallback already uses
-(``rest_fallback.domestic_quote`` / ``overseas_quote``) — one call per named instrument —
+This module reads the same time-verified KIS REST order book the intraday fallback uses — one call per named instrument —
 and attaches it to the rows the message actually prints: the conditional plans, the
 quality-watch block and the urgent-issue block. The number of calls is capped per market,
 so a scan that names fifty issuers does not turn into fifty quote requests.
@@ -112,11 +111,12 @@ def fetch(market, symbol, at, client=None):
         return {**record, "status": "credentials_missing",
                 "reason": "KIS_APP_KEY_OR_SECRET_not_set"}
     import rest_fallback
+    from execution_quotes import read_domestic_book
     code = str(symbol or "").split(".")[0] if str(market).upper() == "KR" else str(symbol)
     try:
         quote = (rest_fallback.overseas_quote(client, code) if str(market).upper() != "KR"
-                 else rest_fallback.domestic_quote(client, code))
-    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+                 else read_domestic_book(client, code))
+    except (RuntimeError, requests.RequestException, ValueError, TypeError, KeyError) as exc:
         return {**record, "status": "unavailable", "reason": type(exc).__name__}
     if not quote:
         return {**record, "status": "unavailable", "reason": "no_order_book_returned"}
@@ -129,7 +129,7 @@ def fetch(market, symbol, at, client=None):
     return {**record, "status": "observed", "price": _number(quote.get("price")),
             "bid": bid, "ask": ask, "spread_pct": _number(quote.get("spread_pct")),
             "source": quote.get("source"), "exchange": quote.get("exchange"),
-            "session": state, **({"event_time": quote["event_time"]} if us else {})}
+            "session": state, "event_time": quote["event_time"]}
 
 
 def _targets(report, limit):

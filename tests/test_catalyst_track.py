@@ -523,7 +523,7 @@ class ExecutionCheckTests(unittest.TestCase):
 class QuoteEvidenceTests(unittest.TestCase):
     def test_the_quote_carries_the_open_last_price_and_same_time_volume(self):
         at = datetime(2026, 11, 12, 9, 10, tzinfo=KST)
-        book = dict(output1=dict(new_mkop_cls_code="20", aspr_acpt_hour="091005",
+        book = dict(output1=dict(new_mkop_cls_code="20", aspr_acpt_hour="091000",
                                  askp1="25900", bidp1="25890",
                                  askp_rsqn1="100", bidp_rsqn1="100"),
                     output2=dict(vi_cls_code="N"))

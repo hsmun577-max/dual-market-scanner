@@ -219,6 +219,11 @@ RISK_HEADLINE = re.compile(
     r"trading halt|recall|bankruptcy|guidance cut)\b|관세|수출\s*규제|제재|공습|거래정지|리콜|실적\s*하향",
     re.IGNORECASE,
 )
+CLINICAL_FAILURE_HEADLINE = re.compile(
+    r"(?:임상|clinical trial|phase [23]).{0,85}"
+    r"(?:평가\s*변수.{0,24}(?:미충족|미달|달성\s*실패|달성하지\s*못|충족하지\s*못)"
+    r"|(?:[123]차\s*)?(?:유효성|통계적\s*유의성).{0,22}(?:미확보|미입증|입증\s*실패)"
+    r"|failed to meet.{0,30}(?:primary endpoint|endpoints?))", re.IGNORECASE)
 
 
 def price_projection(bars, entry_limit, prior_highs, overseas):
@@ -319,11 +324,11 @@ def volume_baselines(prices, symbols, overseas, opens, sessions=VOLUME_BASELINE_
     return baselines
 
 
-def start_nxt_volume_history(symbols, opens, destination):
+def start_nxt_volume_history(symbols, opens, destination, *, market="NXT"):
     """Load matched NXT bars without delaying the live subscription window."""
     def load():
         from exchange_calendars import get_calendar
-        from execution_quotes import historical_nxt_slot_volume
+        from execution_quotes import historical_domestic_slot_volume
         from industry_flow import Client
         try:
             client = Client()
@@ -334,15 +339,15 @@ def start_nxt_volume_history(symbols, opens, destination):
                 session = calendar.previous_session(session)
                 dates.append(session.date())
         except (ValueError, RuntimeError, requests.RequestException) as exc:
-            print(f"NXT 동시간 거래량 자료 미확인 ({type(exc).__name__})", flush=True)
+            print(f"{market} 동시간 거래량 자료 미확인 ({type(exc).__name__})", flush=True)
             return
         slot = (opens + timedelta(minutes=10)).time()
         for symbol in symbols:
             volumes = []
             for day in dates:
                 try:
-                    volume = historical_nxt_slot_volume(
-                        client, symbol, datetime.combine(day, slot, tzinfo=opens.tzinfo))
+                    volume = historical_domestic_slot_volume(
+                        client, symbol, datetime.combine(day, slot, tzinfo=opens.tzinfo), market)
                 except (ValueError, RuntimeError, requests.RequestException):
                     break
                 if volume is None:
@@ -350,7 +355,7 @@ def start_nxt_volume_history(symbols, opens, destination):
                 volumes.append(volume)
             if len(volumes) == MIN_VOLUME_BASELINE_SESSIONS:
                 destination[symbol] = sum(volumes) / len(volumes)
-        print(f"NXT 동시간 거래량 기준 확인: {len(destination)}/{len(symbols)}", flush=True)
+        print(f"{market} 동시간 거래량 기준 확인: {len(destination)}/{len(symbols)}", flush=True)
 
     worker = Thread(target=load, name="nxt-same-slot-volume", daemon=True)
     worker.start()
@@ -747,7 +752,7 @@ def supply_contract_metrics(document):
     return metrics
 
 
-def dart_contract_details(api_key, receipt):
+def dart_document(api_key, receipt):
     from io import BytesIO
     from xml.etree import ElementTree
     from zipfile import BadZipFile, ZipFile
@@ -760,9 +765,32 @@ def dart_contract_details(api_key, receipt):
             document = next((item for item in archive.infolist()
                              if item.filename.rsplit("/", 1)[-1] == f"{receipt}.xml"
                              and item.file_size <= 4_000_000), None)
-            return supply_contract_metrics(archive.read(document)) if document else {}
+            return archive.read(document) if document else b""
     except (BadZipFile, ElementTree.ParseError):
-        return {}
+        return b""
+
+
+def dart_contract_details(api_key, receipt):
+    return supply_contract_metrics(dart_document(api_key, receipt))
+
+
+CLINICAL_PRIMARY_FAILURE = re.compile(
+    r"(?:1차|일차|primary).{0,35}(?:평가\s*변수|평가\s*지표|endpoints?)"
+    r".{0,75}(?:미충족|미달성|미도달|실패|충족하지\s*못|달성하지\s*못|도달하지\s*못)",
+    re.IGNORECASE,
+)
+
+
+def dart_clinical_failure(document):
+    # Restrict the conclusion to the report's results table, not legal boilerplate,
+    # future plans, historical studies or safety-only commentary.
+    for cells in DartTableParser().rows(document):
+        if not cells or not re.search(r"시험\s*결과|임상시험\s*결과|주요\s*결과|결과\s*요약", cells[0]):
+            continue
+        text = " ".join(" ".join(cells[1:]).split())
+        if CLINICAL_PRIMARY_FAILURE.search(text):
+            return True
+    return False
 
 
 def dart_contract_candidates(api_key, ranked, now):
@@ -863,6 +891,20 @@ def dart_disclosures(api_key, corp_code, now):
         if filing not in shown and DART_PERIODIC_REPORT_TITLE.search(filing["form"]):
             shown.append(filing)
     shown.sort(key=lambda record: record["filing_date"], reverse=True)
+    # Explicit adverse endpoint results are risks even when the neutral title only
+    # says "trial results". Never infer success from a title or an unavailable body.
+    live_list = abs(now-datetime.now(now.tzinfo)) <= timedelta(minutes=10) if now.utcoffset() else False
+    clinical = [f for f in filings
+                if (f["filing_date"] != now.date().isoformat() or live_list)
+                and re.search(r"임상\s*시험.{0,5}결과|임상.{0,12}(?:탑라인|톱라인)", f["form"])
+                and datetime.fromisoformat(f["filing_date"]).date() >= now.date()-timedelta(days=7)]
+    for filing in clinical[:2]:
+        try:
+            if dart_clinical_failure(dart_document(api_key,filing["url"].rsplit("=",1)[-1])):
+                risks.append({**filing,"available_at":now.isoformat(),
+                              "headline":"임상 1차 유효성 평가 목표 미충족"})
+        except (requests.RequestException, ValueError) as exc:
+            print(f"DART clinical outcome unavailable ({type(exc).__name__})")
     for filing in shown:
         if "단일판매" in filing["form"] and "공급계약" in filing["form"]:
             try:
@@ -1334,7 +1376,8 @@ def company_context(market, symbols, now):
             None if overseas else lambda: korean_company_news(symbol, now)))
         risks.extend({**item, "kind": "event", "market": market, "symbol": symbol,
                       "assessment": "risk"} for item in snapshot["news"]
-                     if RISK_HEADLINE.search(item["headline"]))
+                     if RISK_HEADLINE.search(item["headline"])
+                     or CLINICAL_FAILURE_HEADLINE.search(item["headline"]))
         try:
             frame = provider_call(ticker.get_income_stmt, freq="quarterly")
             snapshot.update(company_financials(frame, now.date()))
@@ -2158,7 +2201,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
 
     def decide(rejected_set, source, decision_at=None):
         decision_at = decision_at or closes
-        if market == "US" and source == "stream":
+        if market in {"US", "KRX"} and source == "stream":
             from rest_fallback import fresh_quote
             for code, quote in rest_quote_recovery.copy().items():
                 if (code not in rejected_set and fresh_quote(quote, decision_at, MAX_QUOTE_AGE)
@@ -2457,7 +2500,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     ):
                         quotes[symbol] = item
 
-    async def rescue_us_books():
+    async def rescue_stream_books():
         # Allow the streamed quote to win. Only patch a genuine gap in an
         # otherwise collected tape, without extending the decision window.
         from rest_fallback import fresh_quote, overseas_quote, _client
@@ -2477,8 +2520,12 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if datetime.now(KST) >= closes:
                 return
             try:
-                quote = await asyncio.to_thread(overseas_quote,client,code[4:],code[1:4])
-            except (requests.RequestException,ValueError,TypeError,KeyError):
+                if market == "US":
+                    quote = await asyncio.to_thread(overseas_quote,client,code[4:],code[1:4])
+                else:
+                    from execution_quotes import read_domestic_book
+                    quote = await asyncio.to_thread(read_domestic_book, client, code)
+            except (RuntimeError,requests.RequestException,ValueError,TypeError,KeyError):
                 return
             now = datetime.now(KST)
             if now < closes and fresh_quote(quote,now,MAX_QUOTE_AGE):
@@ -2486,8 +2533,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
 
         await asyncio.gather(*(fetch_book(code) for code in targets))
 
-    if market == "US":
-        recovery_task = asyncio.create_task(rescue_us_books())
+    if market in {"US", "KRX"}:
+        recovery_task = asyncio.create_task(rescue_stream_books())
     else:
         recovery_task = None
     attempts = 0
@@ -3467,8 +3514,9 @@ def main():
         if symbols:
             resistance = prior_resistance(entry_symbols, previous_session, overseas)
             premarket_volume = market in {"US-early", "US-late"}
+            kis_only = os.getenv("SCANNER_MARKET_DATA") == "kis_only"
             history = (volume_history(entry_symbols, overseas)
-                       if entry_symbols and market != "NXT" and not premarket_volume else None)
+                       if entry_symbols and market != "NXT" and not premarket_volume and not kis_only else None)
             def refresh_companies():
                 checked_at = datetime.now(local_zone)
                 sector_snapshot["rows"] = [*sector_flow_snapshot("US" if overseas else "KR", checked_at),
@@ -3506,12 +3554,13 @@ def main():
             start_intraday_theme_request(market, opens, sector_snapshot,
                                          focus=tuple(symbols) if overseas else ())
             baseline = {}
-            if market == "NXT":
-                start_nxt_volume_history(symbols, opens, baseline)
-            elif premarket_volume and entry_symbols:
+            if market == "NXT" or (kis_only and market == "KRX"):
+                start_nxt_volume_history(symbols, opens, baseline, market=market)
+            elif (premarket_volume or kis_only and overseas) and entry_symbols:
                 us_premarket_volume.start_history(
                     entry_symbols, opens, calendar, previous_session, baseline,
-                    sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS)
+                    sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS,
+                    regular=not premarket_volume)
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             prebreak_hours = None

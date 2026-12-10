@@ -51,12 +51,12 @@ def _minute_rows(payload, zone):
     return rows
 
 
-def historical_nxt_slot_volume(client, symbol, start):
-    """Return volume for all five minutes of one completed, venue-specific NXT bar."""
+def historical_domestic_slot_volume(client, symbol, start, market):
+    """Return volume for all five minutes of one completed, venue-specific bar."""
     end = start + 5 * MINUTE
     payload = raw_get(
         client, '/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice', 'FHKST03010230',
-        dict(FID_COND_MRKT_DIV_CODE='NX', FID_INPUT_ISCD=symbol,
+        dict(FID_COND_MRKT_DIV_CODE='NX' if market=='NXT' else 'J', FID_INPUT_ISCD=symbol,
              FID_INPUT_HOUR_1=end.strftime('%H%M%S'), FID_INPUT_DATE_1=start.strftime('%Y%m%d'),
              FID_PW_DATA_INCU_YN='N', FID_FAKE_TICK_INCU_YN=''))
     rows = _minute_rows(payload, start.tzinfo)
@@ -65,6 +65,10 @@ def historical_nxt_slot_volume(client, symbol, start):
         return None
     volume = sum(rows[clock][0] for clock in clocks)
     return volume if volume > 0 else None
+
+
+def historical_nxt_slot_volume(client, symbol, start):
+    return historical_domestic_slot_volume(client, symbol, start, 'NXT')
 
 
 def _same_time_volume(today, prior, observed, anchor):
@@ -113,20 +117,46 @@ def confirmed_pullback_support(rows, observed):
     return None
 
 
-def parse_execution_quote(book, minutes, at, *, previous_minutes=None, volume_anchor=None):
-    """Use provider time to establish quote freshness, and compare completed minutes."""
+def parse_domestic_book(book, at, *, max_age=10):
+    """Validate the broker's book time and both sides; never stamp it with fetch time."""
     orderbook = book.get('output1') or {}
     detail = book.get('output2') or {}
-    market_code = orderbook.get('new_mkop_cls_code') or (
-        detail.get('new_mkop_cls_code') if isinstance(detail, dict) else '')
-    if str(market_code).strip() != '20':
+    if not isinstance(orderbook, dict) or not isinstance(detail, dict) or at.utcoffset() is None:
+        raise ValueError('Invalid KIS book response')
+    if str(orderbook.get('new_mkop_cls_code') or detail.get('new_mkop_cls_code') or '').strip() != '20':
         raise ValueError('Continuous trading not verified')
-    if not isinstance(detail, dict) or str(detail.get('vi_cls_code', '')).upper() != 'N':
+    if str(detail.get('vi_cls_code', '')).strip().upper() != 'N':
         raise ValueError('Volatility interruption status not verified normal')
     hour = str(orderbook.get('aspr_acpt_hour') or '')
     if len(hour) != 6 or not hour.isdigit():
         raise ValueError('Provider quote time unavailable')
     observed = datetime.combine(at.date(), datetime.strptime(hour, '%H%M%S').time(), tzinfo=at.tzinfo)
+    if not 0 <= (at - observed).total_seconds() <= max_age:
+        raise ValueError('Stale or future KIS book')
+    ask, bid, ask_size, bid_size = (_number(orderbook.get(k)) for k in
+                                  ('askp1', 'bidp1', 'askp_rsqn1', 'bidp_rsqn1'))
+    if None in (ask, bid, ask_size, bid_size) or not (0 < bid <= ask and min(ask_size, bid_size) > 0):
+        raise ValueError('Non-executable or incomplete KIS book')
+    return dict(ask=ask, bid=bid, ask_size=ask_size, bid_size=bid_size,
+                event_time=observed.isoformat(), price=_number(detail.get('stck_prpr')),
+                spread_pct=round((ask-bid)*200/(ask+bid),4), source='KIS domestic order book')
+
+
+def read_domestic_book(client, symbol, *, market='KRX', clock=None):
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo('Asia/Seoul')
+    clock = clock or (lambda: datetime.now(zone))
+    body = raw_get(client, '/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn',
+                   'FHKST01010200', dict(FID_COND_MRKT_DIV_CODE='NX' if market == 'NXT' else 'J',
+                                        FID_INPUT_ISCD=symbol.split('.')[0]))
+    return parse_domestic_book(body, clock().astimezone(zone))
+
+
+def parse_execution_quote(book, minutes, at, *, previous_minutes=None, volume_anchor=None):
+    """Use provider time to establish quote freshness, and compare completed minutes."""
+    quote = parse_domestic_book(book, at)
+    detail = book.get('output2') or {}
+    observed = datetime.fromisoformat(quote['event_time'])
     rows = _minute_rows(minutes, at.tzinfo)
     today = {minute: row for minute, row in rows.items() if minute.date() == at.date()}
     completed = sorted(minute for minute, row in today.items()
@@ -141,8 +171,8 @@ def parse_execution_quote(book, minutes, at, *, previous_minutes=None, volume_an
     if previous_minutes:
         comparison.update(_same_time_volume(today, _minute_rows(previous_minutes, at.tzinfo),
                                             observed, volume_anchor or at))
-    return dict(ask=float(orderbook['askp1']), bid=float(orderbook['bidp1']),
-                ask_size=float(orderbook['askp_rsqn1']), bid_size=float(orderbook['bidp_rsqn1']),
+    return dict(ask=quote['ask'], bid=quote['bid'],
+                ask_size=quote['ask_size'], bid_size=quote['bid_size'],
                 observed_at=observed.isoformat(), trade_at=completed[-1].isoformat(),
                 day_open=day_open, last_price=last_price,
                 pullback_support=confirmed_pullback_support(today, min(observed, at)),
