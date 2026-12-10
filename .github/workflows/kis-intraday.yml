@@ -64,10 +64,12 @@ jobs:
         env:
           CANDIDATE_SOURCE: ${{ matrix.source }}
           MARKET: ${{ inputs.market == 'KRX-afternoon' && 'KRX' || inputs.market || (github.event.schedule == '30 21 * * 0-4' && 'NXT' || 'KRX') }}
+          SWING_RESEARCH_MODE: ${{ vars.SWING_RESEARCH_MODE || 'alerts' }}
           AFTERNOON: ${{ inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5' }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SIGNAL_CONTEXT_JSON: ${{ vars.SIGNAL_CONTEXT_JSON }}
@@ -82,6 +84,12 @@ jobs:
           if [[ "$AFTERNOON" == true ]]; then
             context_args+=(--afternoon)
           fi
+          if [[ "$MARKET" == NXT && -n "$SWING_RESEARCH_MODE" ]]; then
+            context_args+=(--nxt-retry)
+          fi
+          case "$SWING_RESEARCH_MODE" in
+            shadow|alerts) context_args+=(--swing-research "$SWING_RESEARCH_MODE") ;;
+          esac
           set +e
           python -u kis_intraday.py "$MARKET" "${context_args[@]}" 2>&1 | tee intraday-status.log
           result=${PIPESTATUS[0]}

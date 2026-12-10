@@ -214,3 +214,77 @@ def market_snapshot(market, symbols, opens, closes, client=None):
         elif quote:
             quotes[symbol] = dict(quote,event_time=datetime.now(KST).isoformat())
     return bars, quotes
+
+
+def verified_nxt_bars(body, opens, closes):
+    """Recover this exact NXT window, not an imputed candle or last-price×volume."""
+    from datetime import timedelta
+    rows, conflicts = {}, set()
+    minute=timedelta(minutes=1)
+    if opens.second or opens.microsecond or closes-opens!=25*minute:
+        return {}
+    for row in body.get("output2") or ():
+        try:
+            at=datetime.strptime(str(row["stck_bsop_date"])+str(row["stck_cntg_hour"]),
+                                 "%Y%m%d%H%M%S").replace(tzinfo=KST)
+        except (KeyError,TypeError,ValueError):
+            continue
+        if not opens-minute<=at<closes:
+            continue
+        vals=tuple(_number(row.get(k)) for k in ("stck_oprc","stck_hgpr","stck_lwpr",
+                                                "stck_prpr","cntg_vol","acml_tr_pbmn"))
+        if None in vals[:5]:
+            continue
+        o,h,l,c,v,value=vals
+        if not (0<l<=min(o,c)<=max(o,c)<=h and v>=0 and (value is None or value>=0)):
+            continue
+        if at in rows and rows[at]!=vals:
+            conflicts.add(at)
+        rows[at]=vals
+    anchor=opens-minute
+    required={opens+i*minute for i in range(25)}
+    if not required<=rows.keys() or required&conflicts:
+        return {}
+    bars={}
+    previous=rows.get(anchor,(None,))[-1]
+    for i in range(25):
+        at=opens+i*minute
+        o,h,l,c,v,acc=rows[at]
+        cash=acc-previous if acc is not None and previous is not None else None
+        previous=acc
+        # A contradictory cumulative amount also makes the volume suspect. However a
+        # wholly unavailable amount is optional in lanes which never evaluate VWAP.
+        if cash is not None and not l*v<=cash<=h*v:
+            return {}
+        b=bars.setdefault(i//5,dict(open=o,high=h,low=l,close=c,volume=0.,trade_value=0.,last=at))
+        total = (b["trade_value"]+cash if b["trade_value"] is not None and cash is not None else None)
+        b.update(high=max(h,b["high"]),low=min(l,b["low"]),close=c,
+                 volume=b["volume"]+v,trade_value=total,last=at)
+    return bars if all(b["volume"]>0 for b in bars.values()) else {}
+
+
+def nxt_recovery_snapshot(client,symbol,opens,closes,history,*, now=lambda:datetime.now(KST)):
+    from execution_quotes import swing_book
+    from datetime import timedelta
+    from nxt_resubscribe import rolling_window
+    request_at=now()
+    if rolling_window(request_at)!=(opens,closes):
+        return dict(status="window_advanced")
+    payload=_get(client,"/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
+        "FHKST03010200",dict(FID_COND_MRKT_DIV_CODE="NX",FID_ETC_CLS_CODE="",
+                             FID_INPUT_ISCD=symbol,FID_INPUT_HOUR_1=closes.strftime("%H%M%S"),
+                             FID_PW_DATA_INCU_YN="N"))
+    # A request at the rolling clock can return the latest incomplete row; exclude it.
+    from execution_quotes import _minute_rows
+    if not any(t>=closes and t<=now() for t in _minute_rows(payload,KST)):
+        return dict(status="completed_minute_not_confirmed")
+    tape=verified_nxt_bars(payload,opens,closes)
+    if not tape:
+        return dict(status="trades_not_confirmed")
+    swing_baseline=history.read(symbol,opens+timedelta(minutes=10),client)
+    if not swing_baseline:
+        return dict(status="same_time_volume_not_confirmed",bars=tape)
+    book=swing_book(client,symbol,"NXT",now())
+    if not fresh_quote(book,now()):
+        return dict(status="fresh_book_not_confirmed",bars=tape)
+    return dict(status="verified",bars=tape,book=book,swing_baseline=swing_baseline)

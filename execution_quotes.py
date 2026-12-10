@@ -52,15 +52,25 @@ def _minute_rows(payload, zone):
 
 
 def historical_nxt_slot_volume(client, symbol, start):
-    """Return volume for all five minutes of one completed, venue-specific NXT bar."""
-    end = start + 5 * MINUTE
+    """Return volume for all five minutes of one completed NXT bar."""
+    return historical_kr_slot_volume(client,symbol,start,venue="NXT")
+
+
+def historical_kr_slot_volume(client,symbol,start,*,venue,minutes=5):
+    if venue not in {"NXT","KRX"}:
+        raise ValueError("Unknown Korean venue")
+    from kr_premarket import session_of
+    if venue=="NXT" and (session_of(start)!="nxt_premarket" or
+                         session_of(start+(minutes-1)*MINUTE)!="nxt_premarket"):
+        return None
+    end = start + minutes * MINUTE
     payload = raw_get(
         client, '/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice', 'FHKST03010230',
-        dict(FID_COND_MRKT_DIV_CODE='NX', FID_INPUT_ISCD=symbol,
+        dict(FID_COND_MRKT_DIV_CODE='NX' if venue=='NXT' else 'J', FID_INPUT_ISCD=symbol,
              FID_INPUT_HOUR_1=end.strftime('%H%M%S'), FID_INPUT_DATE_1=start.strftime('%Y%m%d'),
              FID_PW_DATA_INCU_YN='N', FID_FAKE_TICK_INCU_YN=''))
     rows = _minute_rows(payload, start.tzinfo)
-    clocks = [start + offset * MINUTE for offset in range(5)]
+    clocks = [start + offset * MINUTE for offset in range(minutes)]
     if any(clock not in rows for clock in clocks):
         return None
     volume = sum(rows[clock][0] for clock in clocks)
@@ -172,3 +182,33 @@ def execution_quote(symbol, at, client=None, *, compare_volume=False):
                    dict(FID_COND_MRKT_DIV_CODE='J', FID_INPUT_ISCD=symbol.split('.')[0]))
     return parse_execution_quote(book, minutes, datetime.now(at.tzinfo),
                                  previous_minutes=previous_minutes, volume_anchor=at)
+
+
+def swing_book(client, symbol, venue, at):
+    """KIS top-of-book only. For entry, require provider time and normal auction state."""
+    if venue not in {"KRX", "NXT"}:
+        return None
+    book = raw_get(client, '/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn',
+                   'FHKST01010200', dict(FID_COND_MRKT_DIV_CODE='NX' if venue=='NXT' else 'J',
+                                       FID_INPUT_ISCD=symbol))
+    return parse_swing_book(book, venue, at)
+
+
+def parse_swing_book(book, venue, at):
+    order, detail = book.get("output1") or {}, book.get("output2") or {}
+    if not isinstance(order,dict) or not isinstance(detail,dict):
+        return None
+    if (str(order.get("new_mkop_cls_code") or detail.get("new_mkop_cls_code")).strip() != "20"
+            or str(detail.get("vi_cls_code","")).strip().upper() != "N"):
+        return None
+    try:
+        clock = datetime.strptime(str(order["aspr_acpt_hour"]), "%H%M%S").time()
+        event = datetime.combine(at.date(),clock,at.tzinfo)
+        ask,bid,ask_size,bid_size = (_number(order.get(k)) for k in
+                                      ("askp1","bidp1","askp_rsqn1","bidp_rsqn1"))
+    except (ValueError, TypeError,KeyError):
+        return None
+    if None in (ask,bid,ask_size,bid_size) or not 0 < bid < ask or min(ask_size,bid_size) <= 0:
+        return None
+    return dict(venue=venue, normal=True, event_time=event.isoformat(),ask=ask,bid=bid,
+                ask_size=ask_size,bid_size=bid_size,spread_pct=(ask-bid)*200/(ask+bid))

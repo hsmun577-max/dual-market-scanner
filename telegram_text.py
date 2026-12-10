@@ -108,3 +108,67 @@ def market_reference_lines(regime, snapshots, market=None):
         if part:
             lines.extend(["", *part])
     return lines
+
+
+def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None):
+    """One fixed summary order. Past-close data never appears as today's strength."""
+    from theme_sectors import format_theme_block, format_early_theme_lines
+    from theme_rotation import lines as rotation_lines
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    if session is None and at is not None:
+        session = at.astimezone(ZoneInfo("America/New_York" if market=="US" else "Asia/Seoul")).date().isoformat()
+    snapshots = [s for s in (snapshots or ()) if isinstance(s,dict)
+                 and s.get("market") in (None,market)]
+    asset = market_reference_lines(regime, [], market)[1:]
+    asset = [line for line in asset if line and not line.startswith(("강세테마","상승 조짐"))][:3]
+    current, future = [], []
+    seen = set()
+    for s in snapshots:
+        try:
+            if s.get("mode")=="premarket":
+                from us_premarket_context import lines as premarket_lines
+                prepared = premarket_lines(s)
+                observed = datetime.fromisoformat(s["checked_at"]).astimezone(ZoneInfo("America/New_York"))
+                if observed.date().isoformat()==session:
+                    current.extend(prepared[1:-1])
+                    if prepared[0] not in asset:
+                        asset.append(prepared[0])
+            else:
+                compact=dict(s, dynamic_clusters=[], rows=[{k:v for k,v in r.items() if k not in {"issue","leaders"}}
+                             for r in s.get("rows",()) if r.get("name") and (r.get("return_pct") or 0)>0][:3])
+                if session is None or s.get("data_date")==session:
+                    block = format_theme_block(compact,market,limit=3)
+                    if block and s.get("sample_size"):
+                        block[0] = (f"{s.get('venue')} {s.get('checked_at','')[11:16]} · "
+                                   f"KIS 감시 표본 {s['sample_size']}종목, 시장 전체 아님")
+                    current.extend(block)
+                    seen.update(r["name"] for r in compact["rows"])
+                early = format_early_theme_lines(s,compact["rows"])
+                if len(early)>1:
+                    for line in early[1:]:
+                        if not any(line.removeprefix("• ").startswith(name+" ") for name in seen):
+                            future.append(line if s.get("data_date")==session else
+                                          f"{line} · {s.get('data_date') or '기준일 미확인'} 자료")
+            if s.get("data_date")==session:
+                future.extend(f"• {r['name']} · 감시 표본 내 거래대금 비중 {r['change']:+.0f}% · 동종 {r['peers']}종목 확인"
+                              for r in s.get("futures",()) if r.get("name") not in seen)
+            # Prefer today's qualified evidence; previous-session views keep their date.
+            forecast=s.get("theme_rotation") or {}
+            if forecast:
+                distinct = dict(forecast, rows=[r for r in forecast.get("rows",()) if r.get("next_theme") not in seen],
+                                standalone_watch=[r for r in forecast.get("standalone_watch",())
+                                                  if r.get("name") not in seen])
+                future.extend(rotation_lines(distinct))
+        except (AttributeError,KeyError,TypeError,ValueError):
+            continue
+    def clean(lines):
+        return list(dict.fromkeys(x for x in lines if isinstance(x,str) and x.strip()))
+    return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
+        ("① 자산 흐름·유리한 방향",asset,"자산 시세 미확인"),
+        ("② 오늘 강세 테마",current,"당일 기준 강세 자료 미확인"),
+        ("③ 차기 강세 테마 예측",future,"추가 후보를 확인할 근거 부족"),
+        ("④ 매수 신호",decision,"확정 신호 없음"),
+        ("⑤ 관찰 대상",observation,"표시할 관찰 대상 없음"),
+        ("⑥ 보유/매도 종목 · 스캐너 추적",positions,"저장된 추적 상태 미확인 · 실제 체결 아님"),
+    ))

@@ -27,6 +27,7 @@ def attach_exit_watch(report, market, artifact_market=None):
             report['exit_watch_lines']=lines
         report['exit_watch_state']=exit_watch.exit_state(prior,market,rows)
         report['exit_watch_evaluated']=rows
+        report['exit_watch_reference_loaded']=bool(prior)
         print('EXIT_WATCH='+json.dumps(dict(lines=len(lines),positions=len(rows)),
                                       ensure_ascii=False),flush=True)
         return lines

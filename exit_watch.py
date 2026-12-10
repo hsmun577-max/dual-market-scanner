@@ -440,7 +440,7 @@ INTRADAY_SOURCES = {
 }
 
 
-def save_intraday_watch(market, decision_at, candidates, companies=None, *, completed_exits=()):
+def save_intraday_watch(market, decision_at, candidates, companies=None, *, completed_exits=(), append=False):
     """Record only signals already accepted by Telegram; no brokerage fills assumed."""
     import kis_intraday
     from json_utils import dump
@@ -474,7 +474,17 @@ def save_intraday_watch(market, decision_at, candidates, companies=None, *, comp
             hold_sessions=contract["hold_sessions"], exit_contract=contract,
             entry_assumption="signal_limit_not_confirmed_fill"))
     path = Path(f"{market}-intraday-entry-watch.json")
-    dump(path, {"positions": positions, "sent_exits": {}})
+    persisted={"positions": [], "sent_exits": {}}
+    if append and path.is_file():
+        # Refuse to overwrite an unreadable authoritative history on a retry.
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+    by_key = {position_key(row): row for row in persisted["positions"]}
+    for row in positions:
+        key=position_key(row)
+        if key not in persisted["sent_exits"]:
+            by_key.setdefault(key,row)
+    persisted["positions"]=list(by_key.values())
+    dump(path,persisted)
     if completed_exits:
         mark_intraday_exits(market, completed_exits)
     return path

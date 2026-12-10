@@ -20,7 +20,7 @@ from candidate_selection import (INDEX_LABELS, INVERSE_BENCHMARKS, MARKET_INDEX_
                                  rank_market_candidates)
 from sector_flow import fetch_intraday_sectors, format_sector_header
 from theme_sectors import outside_basket_quotes, theme_lines, theme_sector_snapshot
-from telegram_text import market_reference_lines, rest_note, split_telegram_text
+from telegram_text import ordered_report, rest_note, split_telegram_text
 from research_asset import is_fund
 from company_forecast import build_company_forecast
 from delivery_policy import delivery_status
@@ -609,8 +609,12 @@ def calculate_indicators(data, benchmark=None):
             surge = surge_score(vector, data.index[-1].date().isoformat())
         except (TypeError,ValueError,KeyError):
             pass
+    from swing_entry import daily_structure as swing_structure
+    swing_base = (swing_structure(list(data[["Open","High","Low","Close"]].tail(20)
+                          .itertuples(index=False,name=None))) if "Open" in data.columns else {})
     return {
         prebreak_key: prebreak,
+        "swing_base": swing_base,
         "early_surge": surge,
         "price": safe_float(price),
         "open": safe_float(opening),
@@ -1944,17 +1948,27 @@ def brief_preopen_message(report, market=None):
     if len(plans) > 5:
         lines.append(rest_note(len(plans), 5, "종목"))
     exit_lines = list(report.get("exit_watch_lines") or [])
-    if exit_lines:
-        lines.extend(["", *exit_lines])
-    if market != 'US':
-        lines.extend(domestic_observation_lines(report))
-    if market != 'US':
+    if "exit_watch_evaluated" in report:
+        from exit_watch import format_block
+        from telegram_holdings import SIGNAL_ASSUMPTION
+        rows = [r for r in report["exit_watch_evaluated"]
+                if r.get("entry_assumption")==SIGNAL_ASSUMPTION and not r.get("provisional")]
+        exit_lines = format_block(rows)
+        if not exit_lines and report.get("exit_watch_reference_loaded"):
+            exit_lines = ["불러온 기록에 보유·매도 신호 없음 · 실제 체결 아님"]
+    observations = domestic_observation_lines(report) if market != "US" else []
+    from kr_opening_context import message_lines as opening_lines
+    if market=="KR":
         from thematic_evidence import render
-        business = render(report.get('business_theme_links'))
-        if business:
-            lines.extend(["", *business])
-    lines.extend(["", *market_reference_lines(report.get("asset_regime"), report.get("theme_sectors"), market)])
-    return "\n".join(today_buy.mark_lines(lines, entries))
+        # The user removed the verified-business block, not the warning about unsupported ties.
+        observations = [*observations,*opening_lines(report),*render(report.get("business_theme_links"))]
+        plan_codes = {today_buy.code_for(r["symbol"],r.get("market")) for r in plans[:5]}
+        observations = [line for line in observations if not (
+            line.startswith("• ") and any(f"({code})" in line for code in plan_codes if code))]
+    return ordered_report(report.get("asset_regime"),report.get("theme_sectors"),market,
+                  decision=today_buy.mark_lines(lines,entries), observation=observations,
+                  positions=exit_lines,session=report.get("preopen_session"))
+
 
 
 def send_telegram_summary(report, *, brief=False):
