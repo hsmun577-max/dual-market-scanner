@@ -322,6 +322,18 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 watch.append(item)
         if ready_evidence:
             observations.append(catalyst_observation(row,catalyst_evidence,at,status,score,lift_reason))
+    nxt_recheck = []
+    if market != 'US':
+        from kr_opening_context import active
+        decisions = {row.get('symbol'): row.get('preopen_decision')
+                     for row in report.get('results', []) if row.get('market') == 'KR'
+                     and 'company_analysis' in row}
+        for item in active(report.get('kr_opening_context'), _expected_session(previous_session,'KR'), at):
+            prior = decisions.get(item['symbol'])
+            decision = ('risk_disclosure_excluded' if item.get('prior_risk') or prior == 'risk_disclosure_excluded' else
+                        'existing_conditional_plan' if prior == 'conditional_buy' else
+                        'opening_live_recheck')
+            nxt_recheck.append({**item, 'status': decision, 'prior_decision': prior, 'confirmed': False})
     evaluated=sum(counts.values())
     excluded=sum(counts[s] for s in INCOMPLETE_REASONS)
     report['buy_evaluation']=dict(completed=bool(evaluated) and not excluded,
@@ -335,6 +347,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         catalyst_candidates=catalyst_picks,
         catalyst_observation=observations,
         risk_disclosure_exclusions=risk_exclusions,
+        nxt_recheck=nxt_recheck,
         early_entry_candidates=early_picks,
         rebound_candidates=rebound_picks,
         headwind_watch=watch,

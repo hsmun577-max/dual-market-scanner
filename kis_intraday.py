@@ -3241,6 +3241,29 @@ def main():
             if code not in symbols and len(symbols) < 18:
                 symbols.append(code)
                 theme_observations[code] = item
+        opening_strength = {}
+        if market == "KRX" and not args.intraday_leaders and len(symbols) < 18:
+            try:
+                from kr_opening_context import SAMPLE_AT, collect as collect_nxt, slots as nxt_slots
+                source = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8-sig"))
+                sample_at = datetime.combine(now.date(), SAMPLE_AT, KST)
+                if datetime.now(KST) < sample_at:
+                    sleep(max(0, (sample_at - datetime.now(KST)).total_seconds()))
+                # Leave the existing company analysis and socket setup enough time.
+                if datetime.now(KST) <= scheduled_open - timedelta(minutes=20):
+                    context_at = datetime.now(KST)
+                    context = collect_nxt(source, previous_session.isoformat(), context_at)
+                    opening_strength = nxt_slots(context, previous_session.isoformat(), datetime.now(KST), symbols)
+                    for code, item in opening_strength.items():
+                        symbols.append(code)
+                        KR_SYMBOL_NAMES[item['symbol']] = item['name']
+                    print("KRX_NXT_OPENING_CONTEXT=" + json.dumps(dict(
+                        sampled=context.get('sampled'), covered=context.get('covered'),
+                        overnight_index=context.get('overnight_index'),
+                        eligible=[item['symbol'] for item in context.get('items', [])],
+                        added=list(opening_strength)), ensure_ascii=False), flush=True)
+            except Exception as exc:
+                print("KRX NXT 동반 강세 조회 실패 (" + type(exc).__name__ + ")", flush=True)
         if market == "KRX" and len(symbols) < 18:
             impulse_candidates = impulse_watch.from_file(
                 Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
@@ -3363,6 +3386,8 @@ def main():
             sector_snapshot["regime"] = routing_macro
             for code, company in companies.items():
                 company['strategy_market_context'] = routing_macro
+                if code in opening_strength:
+                    company['kr_opening_context'] = opening_strength[code]
                 attach_rotation(code,company)
             evidence.extend(company_risks)
             evidence.extend(confirmed_contract_events(companies, market, datetime.now(local_zone)))
