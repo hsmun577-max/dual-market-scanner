@@ -120,8 +120,10 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
         session = at.astimezone(ZoneInfo("America/New_York" if market=="US" else "Asia/Seoul")).date().isoformat()
     snapshots = [s for s in (snapshots or ()) if isinstance(s,dict)
                  and s.get("market") in (None,market)]
-    asset = market_reference_lines(regime, [], market)[1:]
-    asset = [line for line in asset if line and not line.startswith(("강세테마","상승 조짐"))][:3]
+    references = market_reference_lines(regime, [], market)[1:]
+    references = [line for line in references if line and not line.startswith(("강세테마","상승 조짐"))]
+    market_notes = [line for line in references if "시장 분위기" in line]
+    asset = [line for line in references if line not in market_notes][:2]
     current, future = [], []
     seen = set()
     for s in snapshots:
@@ -132,12 +134,18 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
                 observed = datetime.fromisoformat(s["checked_at"]).astimezone(ZoneInfo("America/New_York"))
                 if observed.date().isoformat()==session:
                     current.extend(prepared[1:-1])
-                    if prepared[0] not in asset:
-                        asset.append(prepared[0])
+                    if prepared[0] not in market_notes:
+                        market_notes.append(prepared[0])
             else:
                 compact=dict(s, dynamic_clusters=[], rows=[{k:v for k,v in r.items() if k not in {"issue","leaders"}}
                              for r in s.get("rows",()) if r.get("name") and (r.get("return_pct") or 0)>0][:3])
                 if session is None or s.get("data_date")==session:
+                    value=s.get("benchmark_return_pct")
+                    if (isinstance(value,(int,float)) and not isinstance(value,bool)
+                            and s.get("data_date")==session and s.get("benchmark_aligned",True)
+                            and s.get("intraday") and session):
+                        name="미국 지수" if market=="US" else "국내 지수"
+                        market_notes.append(f"{name} {value:+.2f}% · 당일 기준")
                     block = format_theme_block(compact,market,limit=3)
                     if block and s.get("sample_size"):
                         block[0] = (f"{s.get('venue')} {s.get('checked_at','')[11:16]} · "
@@ -165,7 +173,8 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
     def clean(lines):
         return list(dict.fromkeys(x for x in lines if isinstance(x,str) and x.strip()))
     return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
-        ("① 자산 흐름·유리한 방향",asset,"자산 시세 미확인"),
+        ("① 자산 흐름·유리한 방향",["투자에 유리한 자산",*(asset or ["자산 시세 미확인"]),
+          "시황 분석",*(market_notes or ["시황 자료 미확인"])],"자산 시세 미확인"),
         ("② 오늘 강세 테마",current,"당일 기준 강세 자료 미확인"),
         ("③ 차기 강세 테마 예측",future,"추가 후보를 확인할 근거 부족"),
         ("④ 매수 신호",decision,"확정 신호 없음"),

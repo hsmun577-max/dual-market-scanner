@@ -30,6 +30,8 @@ def test_preopen_real_send_uses_fixed_six_section_order(monkeypatch):
     assert [message.index(h) for h in headings] == sorted(message.index(h) for h in headings)
     assert message.index("매수 대기") < message.index("매도 신호")
     assert "반도체" in message and "장중 09:25 기준" in message
+    assert message.index("투자에 유리한 자산") < message.index("시황 분석") < message.index("② 오늘 강세 테마")
+    assert message.count("시장 분위기: 중립")==1
     assert "미국 소프트웨어" not in message and "자동차" not in message and "Untranslated" not in message
 
 
