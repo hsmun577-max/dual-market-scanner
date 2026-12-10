@@ -91,6 +91,13 @@ APPROVAL_WORDS = ("승인", "허가")
 # 맨 '승인'은 임상·품목·의약 맥락에서만 촉매다. '주주총회 승인'·'정관 변경 승인' 같은
 # 제도 공시를 촉매로 올리면 알림의 우선순위가 매일 틀어진다.
 APPROVAL_CONTEXT = ("임상", "품목", "의약", "신약", "치료제", "식약처", "FDA", "백신", "진단", "특허")
+CLINICAL_RESULT_KEYS = ("결과", "탑라인", "톱라인", "topline", "top-line")
+CLINICAL_FAILURE_KEYS = (
+    "실패", "미충족", "미달성", "미도달", "미입증", "충족하지못", "달성하지못",
+    "입증하지못", "유효성미확인", "유효성불충분", "평가변수미충", "임상중단",
+    "시험중단", "승인거절", "허가거절", "불승인", "didnotmeet",
+    "failedtomeet", "notmet", "missedtheprimaryendpoint",
+)
 BUYBACK_KEYS = ("자기주식취득", "자사주취득")
 # 계약이 해지·취소·중단·철회된 공시는 촉매가 아니다(부호가 반대다). 계약 **정정** 공시는
 # 금액이 바뀌었더라도 계약 사건의 갱신이라 촉매로 유지한다 — 검증 표본도 정정 공시를 포함해
@@ -171,6 +178,15 @@ def classify(title):
                     label="종속회사 자본변동 · 모회사 희석 미확인")
     if _is_dilution(text):
         return dict(bucket="risk", kind="dilution", label=RISK_DILUTION_LABEL)
+    # A neutral regulatory title (e.g. “임상시험 결과 / 탑라인 데이터”) says
+    # results were disclosed, not whether an endpoint was met. Do not turn it
+    # into a positive issuer catalyst without inspecting the actual outcome.
+    lowered = text.casefold()
+    if "임상" in text or any(word in lowered for word in ("clinicaltrial", "topline", "top-line")):
+        if any(word in lowered for word in CLINICAL_FAILURE_KEYS):
+            return dict(bucket="risk", kind="clinical_failure", label="임상 실패·중단")
+        if any(word in lowered for word in CLINICAL_RESULT_KEYS):
+            return dict(bucket="other", kind="clinical", label="임상 결과 방향 미확인")
     for kind, label, keys in RISK_CATEGORIES:
         if any(key in text for key in keys):
             return dict(bucket="risk", kind=kind, label=label)

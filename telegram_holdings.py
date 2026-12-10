@@ -287,3 +287,41 @@ if __name__ == "__main__":
     with open(os.devnull, "w", encoding="utf-8") as diagnostics, redirect_stdout(diagnostics):
         result = reply(datetime.now(timezone.utc))
     print(json.dumps(result, ensure_ascii=False))
+
+
+def compact_report_rows(market, at, load=load_states):
+    """Read saved scanner signals only; ongoing actions and fills are not inferred."""
+    from exit_watch import format_block
+    try:
+        states, observed, complete = load(at)
+    except (OSError,RuntimeError,ValueError,TypeError):
+        return []
+    if not observed:
+        return []
+    rows = [r for r in merged_positions(states,at) if r["market"]==market]
+    prior_exits = {}
+    for state in states:
+        for row in state.get("evaluated") or ():
+            when = timestamp(row.get("exit_at"))
+            if (row.get("entry_assumption")==SIGNAL_ASSUMPTION and row.get("status")=="exited"
+                    and not row.get("provisional") and row.get("market")==market
+                    and when is not None and when<=at
+                    and when.astimezone(KR_ZONE).date()==at.astimezone(KR_ZONE).date()):
+                prior_exits[position_key(row)] = row
+    lines = [f"저장 기록 {observed.astimezone(KR_ZONE):%m/%d %H:%M} · 실제 체결 아님"]
+    if not complete:
+        lines.append("일부 감시 기록 미확인")
+    for row in rows[:5]:
+        code = row["symbol"].split(".")[0] if market=="KR" else row["symbol"]
+        price = f"${row['entry']:,.2f}" if market=="US" else f"{row['entry']:,.0f}원"
+        lines.append(f"• {row.get('name') or code} ({code}) · 보유 감시 · 신호가 {price}")
+    if len(rows)>5:
+        lines.append(f"외 {len(rows)-5}종목")
+    if not rows:
+        lines.append("확인된 보유 감시 없음")
+    exits = format_block(list(prior_exits.values()),at)
+    if exits:
+        lines.extend(exits[1:-1])
+    else:
+        lines.append("오늘 확인된 매도 신호 없음")
+    return lines

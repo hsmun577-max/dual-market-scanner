@@ -16,7 +16,7 @@ KR_THEME = dict(market="KR", data_date="2026-12-07", checked_at=AT.isoformat(),
 US_THEME = {**KR_THEME, "market": "US", "rows": [dict(name="미국 소프트웨어", return_pct=3.0)]}
 
 
-def test_preopen_real_send_keeps_decision_and_sell_before_two_restored_blocks(monkeypatch):
+def test_preopen_real_send_uses_fixed_six_section_order(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "example")
     monkeypatch.setenv("DELIVERY_MARKET", "KRX")
@@ -26,8 +26,12 @@ def test_preopen_real_send_keeps_decision_and_sell_before_two_restored_blocks(mo
          patch.object(scanner.requests, "post", return_value=Mock(status_code=200, json=lambda: {"ok": True})) as post:
         assert scanner.send_telegram_summary(report, brief=True)["sent"]
     message = post.call_args.kwargs["json"]["text"]
-    assert message.index("매수 대기") < message.index("매도 신호") < message.index("자산분석") < message.index("강세테마")
+    headings = ("① 자산 흐름", "② 오늘 강세 테마", "③ 차기 강세 테마", "④ 매수 신호", "⑤ 관찰 대상", "⑥ 보유/매도 종목")
+    assert [message.index(h) for h in headings] == sorted(message.index(h) for h in headings)
+    assert message.index("매수 대기") < message.index("매도 신호")
     assert "반도체" in message and "장중 09:25 기준" in message
+    assert message.index("투자에 유리한 자산") < message.index("시황 분석") < message.index("② 오늘 강세 테마")
+    assert message.count("시장 분위기: 중립")==1
     assert "미국 소프트웨어" not in message and "자동차" not in message and "Untranslated" not in message
 
 
@@ -45,8 +49,9 @@ def test_intraday_send_has_reference_even_for_no_buy():
                                     counts={"no_confirmed_breakout": 3})
     assert result["sent"]
     message = post.call_args.kwargs["json"]["text"]
-    assert message.startswith("🟡 국내 정규장 · 매수 조건 충족 없음")
-    assert "자산분석" in message and "강세테마" in message and "반도체" in message
+    assert message.startswith("① 자산 흐름")
+    assert "🟡 국내 정규장 · 매수 조건 충족 없음" in message
+    assert "오늘 강세 테마" in message and "반도체" in message
 
 
 def test_bad_reference_cannot_block_an_alert():

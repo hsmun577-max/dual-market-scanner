@@ -225,7 +225,7 @@ class CandidateEvidenceTests(unittest.TestCase):
         quiet = stock_row("005930.KS", "삼성전자")
         report = dict(results=[catalyst, risky, quiet])
         rows = {
-            "005500": [filing("(주)삼진제약 임상 3상 결과 발표")],
+            "005500": [filing("(주)삼진제약 신약의 식약처 품목허가 승인")],
             "006400": [filing("삼성SDI(주) 유상증자결정")],
             "005930": [filing("삼성전자(주) 주식선물ㆍ주식옵션 가격제한폭 확대")],
         }
