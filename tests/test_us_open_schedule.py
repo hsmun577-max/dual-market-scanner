@@ -17,18 +17,21 @@ def test_shifted_cron_absorbs_long_observed_queue_delay_without_moving_market_cl
         workflow = yaml.load(f, Loader=yaml.BaseLoader)
     schedules = workflow["on"]["schedule"]
     assert [r["cron"] for r in schedules[:2]] == ["30 0 * * 1-5", "50 4 * * 1-5"]
-    assert len(schedules) == 3
-    regular = schedules[-1]
-    assert regular["timezone"] == "America/New_York"
-    minute, hour, *_ = regular["cron"].split()
-    now = datetime(2026, month, 9, int(hour), int(minute), tzinfo=NY)
-    opens = datetime.combine(now.date(), OPEN_TIMES["US-open"], NY)
-    earliest, latest = collection_window("US-open", opens)
-    assert now.utcoffset() == timedelta(hours=offset)
-    assert earliest <= now < latest
-    ready = now+timedelta(minutes=112+10)
-    assert ready <= opens-timedelta(minutes=20)
-    assert collection_open(opens, ready) == opens
+    assert len(schedules) == 4
+    from scanner_launch import plan
+    for regular in schedules[-2:]:
+        assert regular["timezone"] == "America/New_York"
+        minute, hour, *_ = regular["cron"].split()
+        now = datetime(2026, month, 9, int(hour), int(minute), tzinfo=NY)
+        opens = datetime.combine(now.date(), OPEN_TIMES["US-open"], NY)
+        earliest, _ = collection_window("US-open", opens)
+        assert now.utcoffset() == timedelta(hours=offset)
+        assert plan("US-open", now)["eligible"]
+        assert datetime.fromisoformat(plan("US-open", now)["collector_not_before"]) == earliest
+        ready = max(earliest, now+timedelta(minutes=112+10))
+        assert ready <= opens-timedelta(minutes=20)
+        assert collection_open(opens, ready) == opens
+    assert workflow["concurrency"]["cancel-in-progress"] == "false"
 
 
 def test_status_distinguishes_not_evaluated_from_shifted_and_real_open(tmp_path, monkeypatch):
