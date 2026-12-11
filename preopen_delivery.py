@@ -55,7 +55,8 @@ def main():
     print('PREOPEN_PLAN='+json.dumps(window),flush=True)
     # A scheduled fallback that begins after the target only audits. The earlier
     # run, if it sent, held the shared workflow lock through the target.
-    if now>=deadline or (os.getenv('GITHUB_EVENT_NAME') == 'schedule' and now>=target):
+    scheduled = os.getenv('GITHUB_EVENT_NAME') == 'schedule' or os.getenv('SCANNER_AUTO_RECOVERY') == 'true'
+    if now>=deadline or (scheduled and now>=target):
         skip_delivery(args.market, now, 'missed_delivery_window', window); return
     prepare_at=target-timedelta(minutes=30)
     while datetime.now(timezone.utc)<prepare_at:

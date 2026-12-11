@@ -40,6 +40,12 @@ def plan(window: str, now: datetime) -> dict:
     }
 
 
+def feed_is_silent(now, opened, closes, connected, last_market_frame=None):
+    """No global stall before session open, near decision, or for one quiet ticker."""
+    alive_since = max(opened, connected, last_market_frame or opened)
+    return closes-now > timedelta(seconds=75) and now-alive_since >= timedelta(seconds=90)
+
+
 def run(window: str, phase: str) -> None:
     now = datetime.now(ZoneInfo("UTC"))
     record = plan(window, now)

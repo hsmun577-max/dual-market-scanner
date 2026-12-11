@@ -1,5 +1,5 @@
 name: Korea intraday Telegram
-run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
+run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }}
 
 on:
   schedule:
@@ -18,6 +18,10 @@ on:
       timezone: Asia/Seoul
   workflow_dispatch:
     inputs:
+      automatic_recovery:
+        type: boolean
+        default: false
+        description: Apply scheduled cutoff to a watchdog retry
       market:
         description: Market to collect at its next opening window
         type: choice
@@ -47,6 +51,7 @@ jobs:
     env:
       SLOT: ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
       SOURCE: ${{ matrix.source }}
+      SCANNER_AUTO_RECOVERY: ${{ inputs.automatic_recovery }}
     steps:
       - uses: actions/checkout@v4
       - name: Audit scheduled launch before preparation
@@ -54,7 +59,7 @@ jobs:
         run: |
           if [[ "$SLOT:$SOURCE" == NXT:leaders || "$SLOT:$SOURCE" == KRX-afternoon:daily ]]; then
             echo 'ready=false' >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+          elif [[ "$GITHUB_EVENT_NAME" != schedule && "$SCANNER_AUTO_RECOVERY" != true ]]; then
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           else
             window="$SLOT"
@@ -95,7 +100,7 @@ jobs:
         id: clock
         if: steps.launch.outputs.ready == 'true'
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != schedule && "$SCANNER_AUTO_RECOVERY" != true ]]; then
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           else
             window="$SLOT"

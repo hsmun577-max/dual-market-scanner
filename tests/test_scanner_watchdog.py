@@ -1,0 +1,60 @@
+from datetime import datetime, timedelta
+from unittest.mock import Mock, patch
+
+from scanner_launch import feed_is_silent
+from scanner_watchdog import audit, decision, today_slots
+
+TARGET=datetime.fromisoformat("2026-12-11T08:20:00-05:00")
+NOW=TARGET-timedelta(minutes=30)
+TITLE="US premarket US-late"
+
+
+def sample(name=TITLE, status="in_progress", created=NOW-timedelta(minutes=5)):
+    return {"display_title":name,"status":status,"created_at":created.isoformat()}
+
+
+def test_missing_and_failed_jobs_can_recover_no_more_than_once():
+    assert decision([],TITLE,NOW,TARGET)=="recover_missing_or_failed_run"
+    assert decision([sample(status="completed")],TITLE,NOW,TARGET)=="recover_missing_or_failed_run"
+    assert decision([sample(TITLE+" [recovery]",status="completed")],TITLE,NOW,TARGET)=="recovery_already_requested"
+
+
+def test_live_running_job_and_a_recent_queue_are_not_dispatched_again():
+    assert decision([sample()],TITLE,NOW,TARGET)=="runner_active"
+    assert decision([sample(status="queued")],TITLE,NOW,TARGET)=="runner_queued_recently"
+    assert decision([sample(status="queued",created=NOW-timedelta(hours=1))],TITLE,NOW,TARGET)=="recover_missing_or_failed_run"
+
+
+def test_other_windows_previous_day_and_too_late_are_not_used():
+    assert decision([sample("US premarket US-early"),sample(created=NOW-timedelta(days=1))],
+                    TITLE,NOW,TARGET)=="recover_missing_or_failed_run"
+    assert decision([],TITLE,TARGET-timedelta(minutes=5),TARGET)=="outside_recovery_window"
+
+
+def test_audit_does_not_dispatch_when_api_failed_or_in_dry_run():
+    slot=("kis-us-intraday.yml","window","US-late",TITLE,TARGET)
+    dispatch=Mock(return_value="accepted")
+    with patch("scanner_watchdog.today_slots",return_value=[slot]):
+        assert audit(NOW,get_runs=lambda *a:[],dispatch=dispatch,enabled=False)[0]["reason"]=="recover_missing_or_failed_run"
+        dispatch.assert_not_called()
+        assert audit(NOW,get_runs=Mock(side_effect=OSError),dispatch=dispatch,enabled=True)[0]["reason"]=="github_api_unavailable"
+        dispatch.assert_not_called()
+        assert audit(NOW,get_runs=lambda *a:[],dispatch=dispatch,enabled=True)[0]["dispatch_run"]=="accepted"
+        dispatch.assert_called_once_with("kis-us-intraday.yml",{"window":"US-late","automatic_recovery":True})
+
+
+def test_market_calendars_keep_weekend_out_and_keep_local_clock():
+    from zoneinfo import ZoneInfo
+    slots = list(today_slots(datetime(2026,12,11,12,0,tzinfo=ZoneInfo("UTC"))))
+    assert any(m=="US-late" and start==TARGET for _,_,m,_,start in slots)
+    assert not list(today_slots(datetime(2026,12,12,12,0,tzinfo=ZoneInfo("UTC"))))
+
+
+def test_heartbeat_uses_market_frames_not_http_socket_pings_or_the_opening_wait():
+    opened = TARGET
+    connected = TARGET-timedelta(minutes=2)
+    closes = TARGET+timedelta(minutes=25)
+    assert not feed_is_silent(opened-timedelta(seconds=1),opened,closes,connected)
+    assert feed_is_silent(opened+timedelta(seconds=91),opened,closes,connected)
+    assert not feed_is_silent(opened+timedelta(seconds=91),opened,closes,connected,opened+timedelta(seconds=30))
+    assert not feed_is_silent(closes-timedelta(seconds=45),opened,closes,connected,opened+timedelta(seconds=30))
