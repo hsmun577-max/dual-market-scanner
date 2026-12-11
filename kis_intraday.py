@@ -2183,12 +2183,29 @@ def late_subscription(rt_cd, received, opens, bars):
     return rt_cd != "0" or (received >= opens and not {0, 1, 2}.issubset(bars))
 
 
+def required_context_ready(evidence, window, decision_at):
+    """Only dated evidence actually available at the decision unlocks the scanner."""
+    from signal_context import WINDOWS
+    present = set()
+    for row in evidence or ():
+        kind = row.get("kind")
+        if kind not in {"market","event"} or row.get("market") not in (window,"*"):
+            continue
+        try:
+            issued = datetime.fromisoformat(row.get("available_at"))
+        except (ValueError, TypeError):
+            continue
+        if issued.utcoffset() is not None and decision_at-WINDOWS[kind] <= issued < decision_at:
+            present.add(kind)
+    return present == {"market","event"}
+
+
 async def collect(approval, market, symbols, opens, on_signal, samples_path, evidence=None,
                   observation_only=False, resistance=None, refresh_context=None, companies=None,
                   sector_snapshot=None, followup_minutes=30, volume_baseline=None,
                   reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
                   trigger_reference=None, prebreak_hours=None, early_recoveries=None,
-                  swing_pool=None, swing_alerts=False, swing_volume=None, retry_nxt=False):
+                  swing_pool=None, swing_alerts=False, swing_volume=None, retry_nxt=False, require_session_context=False):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2216,12 +2233,15 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     nxt_retry_task = None
     alerted = set()
     if retry_nxt and market=="NXT":
-        from nxt_resubscribe import History
+        from nxt_resubscribe import History, RecoveredTape
         nxt_history = History()
+        recovered_tape = RecoveredTape()
     swing_volume = swing_volume if swing_volume is not None else (volume_baseline or {})
 
     def decide(rejected_set, source, decision_at=None):
         decision_at = decision_at or closes
+        restricted = observation_only or (require_session_context and
+                     not required_context_ready(evidence, samples_path.stem, decision_at))
         if market == "US" and source == "stream":
             from rest_fallback import fresh_quote
             for code, quote in rest_quote_recovery.copy().items():
@@ -2255,7 +2275,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     (sector_snapshot or {}).get("themes"), symbol[4:], decision_at)
             status, candidate = evaluate_candidate(
                 observed_bars, quotes.get(symbol), decision_at, samples_path.stem, symbol,
-                evidence, market == "US", observation_only, resistance.get(symbol, ()),
+                evidence, market == "US", restricted, resistance.get(symbol, ()),
                 company=(companies or {}).get(symbol),
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
@@ -2326,7 +2346,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 if early:
                     if (setup.get("session") != previous or not prebreak_watch.positive(v.get("price"))
                             or abs(setup["reference_close"]/v["price"]-1)>.005
-                            or observation_only or v.get("market_lag_sessions") != 0
+                            or restricted or v.get("market_lag_sessions") != 0
                             or company.get("filing_status") != "checked"
                             or v.get("breakdown") or v.get("overheated") or company.get("nonchart_risk")
                             or context_status(evidence or [],samples_path.stem,code,decision_at)!="supported"):
@@ -2340,7 +2360,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                         setup, hour, quotes.get(code), decision_at, v.get("price"),
                         relative_ok=v.get("market_lag_sessions") == 0 and
                             prebreak_watch.positive(v.get("relative_strength")),
-                        context_ok=(not observation_only and company.get("filing_status") == "checked"
+                        context_ok=(not restricted and company.get("filing_status") == "checked"
                                     and not (v.get("overheated") or v.get("breakdown") or company.get("nonchart_risk"))
                                     and context_status(evidence or [], samples_path.stem, code, decision_at) == "supported"),
                         catalyst=catalyst.get("eligible") is True and fresh,
@@ -2420,7 +2440,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 result = swing_entry.assess(code,intraday_instrument(code,False,company),company,
                     resistance.get(code,()), bars[code] if source=="stream" else {}, swing_books.get(code),
                     swing_volume.get(code), decision_at,previous,market,
-                    supported=not observation_only and status=="supported",peer=peers,
+                    supported=not restricted and status=="supported",peer=peers,
                     max_spread=MAX_SPREAD_PCT,max_age=MAX_QUOTE_AGE)
                 result.update(legacy=decisions[code], context=status)
                 studies[code]=result
@@ -2503,7 +2523,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 async with lock:
                     if clients[0] is None:
                         clients[0]=await asyncio.to_thread(_client)
-            return await asyncio.to_thread(nxt_recovery_snapshot,clients[0],symbol,r_opens,r_closes,nxt_history)
+            sample = await asyncio.to_thread(
+                nxt_recovery_snapshot,clients[0],symbol,r_opens,r_closes,nxt_history)
+            if sample.get("status") == "verified":
+                recovered_tape.remember((r_opens,r_closes),symbol,sample)
+            return sample
 
         async def recovered(code,sample,when,r_opens,r_closes):
             if sample.get("status")!="verified":
@@ -2513,9 +2537,14 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if (not fresh_quote(sample.get("book"),when) or
                     not swing_entry.tape_ok(sample.get("bars") or {},when,require_cash=False)):
                 return "wait_for_fresh_window"
+            peer = recovered_tape.peers(
+                (r_opens,r_closes),code,swing_pool or {},when,
+                stream=({s:b for s,b in bars.items() if s not in rejected and s not in incomplete_tape},
+                        swing_volume) if (r_opens,r_closes)==(opens,closes) else None)
             result=swing_entry.assess(code,intraday_instrument(code,False,company),company,
                   resistance.get(code,()),sample["bars"],sample["book"],sample["swing_baseline"],when,
-                  last_completed_session("KR",when).isoformat(),"NXT",supported=context=="supported",
+                  last_completed_session("KR",when).isoformat(),"NXT",supported=not observation_only and context=="supported"
+                      and (not require_session_context or required_context_ready(evidence,"NXT",when)),peer=peer,
                   max_spread=MAX_SPREAD_PCT,max_age=MAX_QUOTE_AGE)
             findings[code]=result
             if code in alerted or theme_observations.get(code,{}).get("source") in OBSERVATION_ONLY_SOURCES:
@@ -2532,10 +2561,13 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             findings[code]["company_ok"]=bool(score is not None and score>=score_floor(
                                    intraday_instrument(code,False,company),plan["route"]))
             findings[code]["target_ok"]=(forecast.get("base_price") or 0)>=plan["target"]
-            if (not swing_alerts or not findings[code]["company_ok"] or not findings[code]["target_ok"]
-                    or not fresh_quote(sample["book"],datetime.now(KST))
-                    or datetime.now(KST)>=deadline):
+            if not swing_alerts or not findings[code]["company_ok"] or not findings[code]["target_ok"]:
                 return "verified"
+            when_ready = datetime.now(KST)
+            if when_ready >= deadline:
+                return "session_closed"
+            if not fresh_quote(sample["book"],when_ready):
+                return "wait_for_fresh_window"
             company.update(prebreak_starter=plan,forecast=forecast,intraday_entry_rule="swing_starter")
             candidate=(code,plan["volume_ratio"],sample["book"]["spread_pct"],plan["entry"],
                        plan["entry"],plan["exit_stop"],(plan["target"],swing_entry.LABELS[plan["evidence"]]))
@@ -3507,7 +3539,7 @@ def main():
                 symbols.append(code)
                 theme_observations[code] = item
         opening_strength = {}
-        if market == "KRX" and not args.intraday_leaders and len(symbols) < 18:
+        if market == "KRX" and not args.intraday_leaders:
             try:
                 from kr_opening_context import SAMPLE_AT, collect as collect_nxt, slots as nxt_slots
                 source = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8-sig"))
@@ -3518,9 +3550,20 @@ def main():
                 if datetime.now(KST) <= scheduled_open - timedelta(minutes=20):
                     context_at = datetime.now(KST)
                     context = collect_nxt(source, previous_session.isoformat(), context_at)
-                    opening_strength = nxt_slots(context, previous_session.isoformat(), datetime.now(KST), symbols)
-                    for code, item in opening_strength.items():
-                        symbols.append(code)
+                    protected = set(economic_symbols) | set(theme_observations)
+                    replaceable = [code for code in reversed(symbols) if code not in protected][:2]
+                    selected = [code for code in symbols if code not in replaceable]
+                    opening_strength = nxt_slots(context, previous_session.isoformat(), datetime.now(KST), selected)
+                    for code, item in list(opening_strength.items()):
+                        if code not in symbols:
+                            if len(symbols) >= 18:
+                                victim = next((s for s in replaceable if s in symbols and
+                                               s not in opening_strength), None)
+                                if victim is None:
+                                    del opening_strength[code]
+                                    continue
+                                symbols.remove(victim)
+                            symbols.append(code)
                         KR_SYMBOL_NAMES[item['symbol']] = item['name']
                     print("KRX_NXT_OPENING_CONTEXT=" + json.dumps(dict(
                         sampled=context.get('sampled'), covered=context.get('covered'),
@@ -3609,11 +3652,18 @@ def main():
         if args.swing_research and market in {"KRX","NXT"}:
             swing_pool = swing_entry.universe(Path("opening-scan/latest.json"),
                                              previous_session.isoformat(),datetime.now(local_zone))
-            for code in swing_entry.additions(swing_pool,symbols):
+            added_swing = swing_entry.additions(swing_pool,symbols)
+            symbols.extend(added_swing)
+            if not added_swing and len(symbols) >= 18:
+                symbols, added_swing = swing_entry.reserve_candidates(
+                    swing_pool, symbols,
+                    protected=set(opening_strength) | set(economic_symbols) |
+                              {s for s in theme_observations
+                               if theme_observations[s].get("source") not in OBSERVATION_ONLY_SOURCES})
+            for code in added_swing:
                 row=swing_pool[code]
                 KR_SYMBOL_NAMES[row["symbol"]]=row["name"]
                 KR_SYMBOL_NAMES[code+".KS"]=row["name"]
-                symbols.append(code)
                 # Discovery alone does not enable the legacy breakout lane for a fresh symbol.
                 theme_observations[code] = {"source": "swing_research_only"}
             print(f"{market} 스윙 별도 평가 {len(swing_pool)}종목 검토 · 감시 {len(symbols)}종목", flush=True)
@@ -3675,7 +3725,7 @@ def main():
         available_kinds = {row["kind"] for row in evidence if row["market"] in (market, "*")}
         missing_kinds = {"market", "event"} - available_kinds
         if missing_kinds:
-            print(f"{market} missing context: {', '.join(sorted(missing_kinds))}; observation alerts only")
+            print(f"{market} missing context: {', '.join(sorted(missing_kinds))}; recheck context at decision")
         tracking_snapshot = []
         if os.getenv("GH_TOKEN"):
             def fetch_tracking():
@@ -3821,9 +3871,9 @@ def main():
             if market == 'US-open':
                 record_us_open_status('collector_started', datetime.now(local_zone), scheduled_open,
                                       collection_at=opens, subscribed=len(symbols))
-            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, observation_only=bool(missing_kinds), resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
+            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
-                                swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume,
+                                swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume, require_session_context=True,
                                 retry_nxt=args.nxt_retry, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
                                     if market == "KRX" else None)))

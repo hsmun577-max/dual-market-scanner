@@ -118,6 +118,20 @@ def merge_profiles(paths, output='reports/company-profiles.json'):
 
 
 def restore_index():
+    """Restore prices independently of the optional issuer-description index."""
+    try:
+        return _restore_profiles()
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"Optional issuer index unavailable ({type(exc).__name__})", flush=True)
+        return 0
+    finally:
+        try:
+            restore_prices()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"Full scan artifact unavailable ({type(exc).__name__})", flush=True)
+
+
+def _restore_profiles():
     import subprocess
     for workflow,artifact in [('company-profile-index.yml','company-exposures'),
                               ('economic-graph-check.yml','economic-graph-audit')]:
@@ -130,9 +144,7 @@ def restore_index():
                                  '--dir',str(folder)],capture_output=True)
             files=list(folder.rglob('company-profiles.json'))
             if done.returncode==0 and files:
-                count=merge_profiles(files)
-                restore_prices()
-                return count
+                return merge_profiles(files)
     return 0
 
 

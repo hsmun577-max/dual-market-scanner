@@ -122,6 +122,21 @@ def additions(pool, existing, capacity=18):
     return incoming
 
 
+def reserve_candidates(pool, existing, protected=(), *, reserve=3):
+    """Cover independent setups when normal lanes fill all slots; no risk-gate changes."""
+    selected = list(dict.fromkeys(existing))
+    protected = set(protected)
+    ranked = sorted((s for s, row in pool.items() if s not in selected
+                     and (row["catalyst"] or row["setup"] or row.get("rebound"))),
+                    key=lambda s: (not pool[s]["catalyst"], not bool(pool[s]["setup"]),
+                                   -pool[s]["turnover"], s))
+    # Prefer replacing observation names or weaker legacy ranks, not approved peer/file lanes.
+    available = [s for s in reversed(selected) if s not in protected]
+    new = ranked[:min(reserve, len(available))]
+    remove = set(available[:len(new)])
+    return [s for s in selected if s not in remove] + new, new
+
+
 def tape_ok(tape, at=None, *, require_cash=True):
     keys = ("open", "high", "low", "close", "volume") + (("trade_value",) if require_cash else ())
     if set(tape) != SLOTS:

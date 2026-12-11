@@ -36,24 +36,36 @@ def attach_exit_watch(report, market, artifact_market=None):
         return []
 
 
+def skip_delivery(market, now, reason, window=None):
+    snapshot = dict(window or {"market": market})
+    snapshot.update(checked_at=now.isoformat(), sent=False, parts_sent=0,
+                    suppressed_by_gate=True, reason=reason)
+    dump("preopen-delivery.json", snapshot)
+    print("PREOPEN_SKIPPED=" + reason, flush=True)
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('market',choices=['NXT','KRX','US_PRE','US'])
     args=parser.parse_args(); now=datetime.now(timezone.utc)
     window=plan(args.market,now)
     if not window:
-        print('PREOPEN_SKIPPED=closed_or_unsupported_session'); return
+        skip_delivery(args.market, now, 'closed_or_unsupported_session'); return
     deadline=datetime.fromisoformat(window['expires_at']); target=datetime.fromisoformat(window['target_at'])
     print('PREOPEN_PLAN='+json.dumps(window),flush=True)
-    if now>=deadline:
-        print('PREOPEN_SKIPPED=missed_delivery_window'); return
+    # A scheduled fallback that begins after the target only audits. The earlier
+    # run, if it sent, held the shared workflow lock through the target.
+    if now>=deadline or (os.getenv('GITHUB_EVENT_NAME') == 'schedule' and now>=target):
+        skip_delivery(args.market, now, 'missed_delivery_window', window); return
     prepare_at=target-timedelta(minutes=30)
     while datetime.now(timezone.utc)<prepare_at:
         time.sleep(min(30,max(0,(prepare_at-datetime.now(timezone.utc)).total_seconds())))
     from profile_universe import restore_index
     restore_index()
     source=Path('opening-scan/latest.json')
-    if not source.is_file(): raise RuntimeError('No completed full scan available for preopen analysis')
+    if not source.is_file():
+        skip_delivery(args.market, datetime.now(timezone.utc), 'full_scan_input_unavailable', window)
+        raise RuntimeError('No completed full scan available for preopen analysis')
     report=json.loads(source.read_text(encoding='utf-8-sig'))
     market='US' if args.market.startswith('US') else 'KR'
     report['results']=[row for row in report['results'] if row['market']==market]

@@ -15,12 +15,14 @@ WINDOWS = {
     "KRX": (9, 0, 100),
     "KRX-leaders": (10, 5, 170),
     "KRX-afternoon": (13, 15, 170),
+    "US-early": (4, 0, 230),
+    "US-late": (8, 20, 230),
     "US-open": (9, 30, 230),
 }
 
 
 def plan(window: str, now: datetime) -> dict:
-    zone = ZoneInfo("America/New_York" if window == "US-open" else "Asia/Seoul")
+    zone = ZoneInfo("America/New_York" if window.startswith("US-") else "Asia/Seoul")
     local = now.astimezone(zone)
     hour, minute, lead = WINDOWS[window]
     opens = local.replace(hour=hour, minute=minute, second=0, microsecond=0)

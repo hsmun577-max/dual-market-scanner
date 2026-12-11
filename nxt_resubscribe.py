@@ -97,3 +97,22 @@ async def retry(symbols, deadline, read, decide, *, now, pause=asyncio.sleep):
         if pending and now()<deadline:
             await pause(min(RETRY_DELAY,max(0,(deadline-now()).total_seconds())))
     return state
+
+
+class RecoveredTape:
+    """Never mix peer bars or baselines from different NXT windows."""
+    def __init__(self):
+        self.windows = {}
+
+    def remember(self, window, symbol, sample):
+        self.windows.setdefault(window,{})[symbol] = sample
+        for old in list(self.windows):
+            if old < window:
+                self.windows.pop(old,None)
+
+    def peers(self, window, symbol, pool, at, stream=None):
+        from swing_entry import rotation
+        tapes, baselines = (dict(stream[0]),dict(stream[1])) if stream else ({},{})
+        for code, row in self.windows.get(window, {}).items():
+            tapes[code], baselines[code] = row.get("bars",{}), row.get("swing_baseline")
+        return rotation(symbol,pool,tapes,baselines,at)
