@@ -1,10 +1,21 @@
 name: Korea intraday Telegram
+run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
 
 on:
   schedule:
-    - cron: '30 21 * * 0-4'
-    - cron: '30 22 * * 0-4'
-    - cron: '37 2 * * 1-5'  # KST 11:37; fresh discovery at 13:00
+    # Independent trigger times for each window in Seoul local time.
+    - cron: '2 6 * * 1-5'
+      timezone: Asia/Seoul
+    - cron: '37 6 * * 1-5'
+      timezone: Asia/Seoul
+    - cron: '2 7 * * 1-5'
+      timezone: Asia/Seoul
+    - cron: '34 7 * * 1-5'
+      timezone: Asia/Seoul
+    - cron: '22 10 * * 1-5'
+      timezone: Asia/Seoul
+    - cron: '38 11 * * 1-5'
+      timezone: Asia/Seoul
   workflow_dispatch:
     inputs:
       market:
@@ -20,28 +31,52 @@ permissions:
   contents: read
   actions: read
 
+# Serialize primary, fallback and manual attempts for the same venue/window.
+concurrency:
+  group: kr-intraday-${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
+  cancel-in-progress: false
+
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 230
+    timeout-minutes: 290
     strategy:
       fail-fast: false
       matrix:
         source: [daily, leaders]
+    env:
+      SLOT: ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
+      SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@v4
+      - name: Audit scheduled launch before preparation
+        id: launch
+        run: |
+          if [[ "$SLOT:$SOURCE" == NXT:leaders || "$SLOT:$SOURCE" == KRX-afternoon:daily ]]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            window="$SLOT"
+            if [[ "$SLOT:$SOURCE" == KRX:leaders ]]; then window=KRX-leaders; fi
+            python3 scanner_launch.py "$window" prep
+          fi
       - uses: actions/setup-python@v5
+        if: steps.launch.outputs.ready == 'true'
         with:
           python-version: '3.11'
           cache: pip
       - name: Install dependencies
+        if: steps.launch.outputs.ready == 'true'
         run: pip install -r requirements.txt 'exchange-calendars>=4.8,<5' 'websockets>=14,<18'
       - name: Restore full issuer exposure index
+        if: steps.launch.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python profile_universe.py --restore
 
       - name: Load previous full scan and confirmed listing venues
+        if: steps.launch.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -56,16 +91,24 @@ jobs:
               fi
             fi
           done
+      - name: Gate collection after preparation
+        id: clock
+        if: steps.launch.outputs.ready == 'true'
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            window="$SLOT"
+            if [[ "$SLOT:$SOURCE" == KRX:leaders ]]; then window=KRX-leaders; fi
+            python scanner_launch.py "$window" collect
+          fi
       - name: Collect opening data and notify
-        if: >-
-          ((inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5') && matrix.source == 'leaders')
-          || ((inputs.market != 'KRX-afternoon' && github.event.schedule != '37 2 * * 1-5')
-          && (matrix.source == 'daily' || inputs.market == 'KRX' || github.event.schedule == '30 22 * * 0-4'))
+        if: steps.clock.outputs.ready == 'true'
         env:
           CANDIDATE_SOURCE: ${{ matrix.source }}
-          MARKET: ${{ inputs.market == 'KRX-afternoon' && 'KRX' || inputs.market || (github.event.schedule == '30 21 * * 0-4' && 'NXT' || 'KRX') }}
+          MARKET: ${{ env.SLOT == 'KRX-afternoon' && 'KRX' || env.SLOT }}
           SWING_RESEARCH_MODE: ${{ vars.SWING_RESEARCH_MODE || 'alerts' }}
-          AFTERNOON: ${{ inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5' }}
+          AFTERNOON: ${{ env.SLOT == 'KRX-afternoon' }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
@@ -99,7 +142,7 @@ jobs:
           fi
           exit "$result"
       - name: Summarize replay without publishing raw quotes
-        if: always()
+        if: always() && steps.clock.outputs.ready == 'true'
         run: |
           context_args=()
           if [[ -s signal-context.json ]]; then
@@ -111,13 +154,14 @@ jobs:
             fi
           done
       - name: Save intraday replay summary
-        if: always()
+        if: always() && hashFiles('*-launch-*.json','intraday-status.log') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ (inputs.market == 'KRX-afternoon' || github.event.schedule == '37 2 * * 1-5') && 'intraday-replay-afternoon' || matrix.source == 'daily' && 'intraday-replay' || 'intraday-replay-leaders' }}
+          name: ${{ env.SLOT == 'KRX-afternoon' && 'intraday-replay-afternoon' || matrix.source == 'daily' && 'intraday-replay' || 'intraday-replay-leaders' }}
           path: |
             *-replay.json
             *-delivery.json
             *-intraday-entry-watch.json
+            *-launch-*.json
             intraday-status.log
           if-no-files-found: ignore
