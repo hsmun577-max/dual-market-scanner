@@ -2229,6 +2229,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     incomplete_tape = set()
 
     rest_quote_recovery = {}
+    premarket_book_checks = {}
+    from us_premarket_books import SUPPORTED as US_PREMARKET, latest as latest_us_book, verified as verified_us_book
+    us_premarket = samples_path.stem in US_PREMARKET and market == "US"
     swing_books = {}
     nxt_retry_task = None
     alerted = set()
@@ -2242,7 +2245,16 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         decision_at = decision_at or closes
         restricted = observation_only or (require_session_context and
                      not required_context_ready(evidence, samples_path.stem, decision_at))
-        if market == "US" and source == "stream":
+        if us_premarket:
+            for code in symbols:
+                if code in rejected_set:
+                    continue
+                quote = latest_us_book(quotes.get(code),rest_quote_recovery.get(code),code,decision_at)
+                if quote is not None:
+                    quotes[code] = quote
+                elif (quotes.get(code) or {}).get("exchange",code[1:4]) != code[1:4]:
+                    quotes.pop(code,None)
+        elif market == "US" and source == "stream":
             from rest_fallback import fresh_quote
             for code, quote in rest_quote_recovery.copy().items():
                 if (code not in rejected_set and fresh_quote(quote, decision_at, MAX_QUOTE_AGE)
@@ -2488,6 +2500,14 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 "quote_source": (quotes.get(symbol) or {}).get("source","stream") if symbol in quotes else None,
                 "historical_volume": valid_volume_baseline((volume_baseline or {}).get(symbol)),
             } for symbol in symbols}
+        if us_premarket:
+            coverage["premarket_book_verification"] = {
+                code: {**premarket_book_checks.get(code,{}),
+                       "fresh":code not in rejected_set and verified_us_book(quotes.get(code),code,decision_at),
+                       "age_seconds": (decision_at-datetime.fromisoformat(quotes[code]["event_time"])).total_seconds()
+                                      if quotes.get(code,{}).get("event_time") else None,
+                       "source": (quotes.get(code) or {}).get("source","stream") if code in quotes else None}
+                for code in symbols}
         counts = {status: sum(value == status for value in decisions.values())
                   for status in sorted(set(decisions.values()))}
         print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
@@ -2689,6 +2709,24 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     ):
                         quotes[symbol] = item
 
+    async def rescue_us_premarket_books():
+        from rest_fallback import overseas_quote, _client
+        from us_premarket_books import recover
+        await asyncio.sleep(max(0, (closes-datetime.now(KST)).total_seconds()-45))
+        try:
+            client = await asyncio.to_thread(_client)
+        except (RuntimeError, requests.RequestException, ValueError, OSError):
+            for c in symbols:
+                premarket_book_checks[c] = {"attempts":0,"last_result":"provider_unavailable"}
+            return
+        await asyncio.sleep(max(0, (closes-datetime.now(KST)).total_seconds()-26))
+        async def read(code):
+            return await asyncio.to_thread(overseas_quote,client,code[4:],code[1:4])
+        await recover(symbols,closes,read,quotes,rest_quote_recovery,premarket_book_checks,
+                      lambda code: code not in rejected and code not in incomplete_tape
+                                   and {0,1,2,3}.issubset(bars[code]),
+                      lambda:datetime.now(KST))
+
     async def rescue_us_books():
         # Allow the streamed quote to win. Only patch a genuine gap in an
         # otherwise collected tape, without extending the decision window.
@@ -2745,7 +2783,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     swing_task = (asyncio.create_task(capture_swing_books())
                   if swing_pool and swing_entry.in_session(market,closes) else None)
     if market == "US":
-        recovery_task = asyncio.create_task(rescue_us_books())
+        recovery_task = asyncio.create_task(rescue_us_premarket_books() if us_premarket else rescue_us_books())
     else:
         recovery_task = None
     attempts = 0

@@ -138,7 +138,11 @@ def parse_overseas_quote(body, symbol, exchange, observed):
         code = str(row.get("rsym") or "").strip().upper()
         return not code or code in {symbol.upper(), "D"+exchange+symbol.upper()}
 
-    meta = [r for r in rows("output1") if matches(r)]
+    header = rows("output1")
+    meta = [r for r in header if matches(r)]
+    if any(str(r.get("rsym") or "").strip() for r in header) and not meta:
+        return None
+    candidates = []
     for row in [*rows("output2"), *meta, *rows("output3")]:
         if not matches(row):
             continue
@@ -163,21 +167,25 @@ def parse_overseas_quote(body, symbol, exchange, observed):
                         stamp = matches_now[0].isoformat()
         except (ValueError, TypeError):
             pass
-        return {"bid": bid,"ask": ask,"spread_pct":round((ask-bid)*200/(ask+bid),4),
+        candidates.append({"bid": bid,"ask": ask,"spread_pct":round((ask-bid)*200/(ask+bid),4),
                 "price": _number(info.get("last") or row.get("last")),
                 "exchange": exchange,"source":"KIS REST overseas asking price",
-                **({"event_time": stamp} if stamp else {})}
-    return None
+                **({"event_time": stamp} if stamp else {})})
+    return max(candidates,key=lambda q: datetime.fromisoformat(q["event_time"]).timestamp()
+               if "event_time" in q else float("-inf"),default=None)
 
 
 def overseas_quote(client, symbol, exchange=None):
+    untimed = None
     for code in ([exchange] if exchange else US_EXCHANGES):
         body = _get(client, "/uapi/overseas-price/v1/quotations/inquire-asking-price",
                     "HHDFS76200100", {"AUTH": "", "EXCD": code, "SYMB": symbol})
         quote = parse_overseas_quote(body,symbol,code,datetime.now(KST))
-        if quote:
+        if fresh_quote(quote,datetime.now(KST)):
             return quote
-    return None
+        if quote and untimed is None:
+            untimed = quote
+    return untimed
 
 
 def fresh_quote(quote, as_of, max_age=10):

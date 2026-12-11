@@ -114,8 +114,12 @@ def fetch(market, symbol, at, client=None):
     import rest_fallback
     code = str(symbol or "").split(".")[0] if str(market).upper() == "KR" else str(symbol)
     try:
-        quote = (rest_fallback.overseas_quote(client, code) if str(market).upper() != "KR"
+        quote = (rest_fallback.overseas_quote(client, code) if us
                  else rest_fallback.domestic_quote(client, code))
+        if us and state == "premarket" and not rest_fallback.fresh_quote(quote, datetime.now(NY)):
+            # Ask the broker again. A full report only shows the result; it cannot
+            # convert a conditional plan to a buy without the strategy's tape checks.
+            quote = rest_fallback.overseas_quote(client, code)
     except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
         return {**record, "status": "unavailable", "reason": type(exc).__name__}
     if not quote:
