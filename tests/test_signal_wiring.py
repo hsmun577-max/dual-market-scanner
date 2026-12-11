@@ -170,7 +170,7 @@ class Socket:
             return json.dumps({"header": {"tr_id": self.pending.pop(), "tr_key": "005930"},
                                "body": {"rt_cd": "0"}})
         Clock.current = self.opens + timedelta(minutes=next(self.minutes))
-        return json.dumps({"header": {"tr_id": "PINGPONG"}})
+        return "synthetic live quote frame"
 
 
 class LateSubscriptionTests(unittest.TestCase):
@@ -200,10 +200,15 @@ class ReconnectTests(unittest.TestCase):
         def candidate(*args, **kwargs):
             return "buy_signal", ("005930", 2.0, 0.1, 100.0, 100.5, 98.5, (110.0, "시나리오"))
 
+        def parse_live_quote(_raw, _feeds, received):
+            return [{"kind":"quote","symbol":"005930","event_time":received.isoformat(),
+                     "lag_seconds":0,"bid":100,"ask":101,"spread_pct":.1}]
+
         with TemporaryDirectory() as directory, \
                 patch.object(scanner, "datetime", Clock), \
                 patch.object(scanner, "RECONNECT_BACKOFF_SECONDS", (0, 0, 0, 0)), \
                 patch.object(scanner, "connect", connect), \
+                patch.object(scanner, "parse_records", side_effect=parse_live_quote), \
                 patch.object(scanner, "evaluate_candidate", side_effect=candidate), \
                 patch("rest_fallback.market_snapshot", return_value=rest):
             path = Path(directory) / "KRX.jsonl"

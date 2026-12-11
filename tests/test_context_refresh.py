@@ -37,7 +37,7 @@ class Socket:
         if self.pending:
             return json.dumps({'header': {'tr_id': self.pending.pop(), 'tr_key': '005930'}, 'body': {'rt_cd': '0'}})
         Clock.current = opens + timedelta(minutes=next(self.minutes))
-        return json.dumps({'header': {'tr_id': 'PINGPONG'}})
+        return 'synthetic live quote frame'
 
 companies = {}
 evidence = []
@@ -50,7 +50,12 @@ def evaluate(*args, **kwargs):
     assert evidence[0]['assessment'] == 'risk'
     return 'event_risk', None
 
-with TemporaryDirectory() as directory, patch.object(scanner, 'datetime', Clock), patch.object(scanner, 'connect', return_value=Socket()), patch.object(scanner, 'evaluate_candidate', side_effect=evaluate):
+def parse_live_quote(_raw, _feeds, received):
+    return [{'kind':'quote','symbol':'005930','event_time':received.isoformat(),
+             'lag_seconds':0,'bid':100,'ask':101,'spread_pct':.1}]
+
+
+with TemporaryDirectory() as directory, patch.object(scanner, 'datetime', Clock), patch.object(scanner, 'connect', return_value=Socket()), patch.object(scanner, 'parse_records', side_effect=parse_live_quote), patch.object(scanner, 'evaluate_candidate', side_effect=evaluate):
     asyncio.run(scanner.collect('fake', 'KRX', ['005930'], opens, lambda candidates: None,
                                 Path(directory) / 'KRX.jsonl', evidence,
                                 refresh_context=refresh, companies=companies))

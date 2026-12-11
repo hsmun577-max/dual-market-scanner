@@ -1,0 +1,135 @@
+"""Audit and recover missing scanner starts before their live slot. No broker access."""
+import argparse
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from scanner_launch import WINDOWS
+
+SEOUL = ZoneInfo("Asia/Seoul")
+NY = ZoneInfo("America/New_York")
+QUEUE_AGE = timedelta(minutes=22)
+CHECK_LEAD = timedelta(minutes=85)
+WITHHOLD_AFTER = timedelta(minutes=12)
+ACTIVE = {"in_progress","waiting","requested"}
+KR = {"NXT","KRX","KRX-afternoon"}
+US = {"US-early","US-late","US-open"}
+FILES = ("kis-intraday.yml","kis-us-intraday.yml","preopen-delivery.yml")
+
+
+def today_slots(now):
+    import exchange_calendars as exchange
+    from delivery_policy import plan
+    for market, (hour, minute, _lead) in WINDOWS.items():
+        if market not in KR|US:
+            continue
+        zone = SEOUL if market in KR else NY
+        wall = now.astimezone(zone)
+        cal = exchange.get_calendar("XKRX" if market in KR else "XNYS")
+        if not cal.is_session(wall.date().isoformat()):
+            continue
+        if cal.session_open(wall.date().isoformat()).tz_convert(zone).time().isoformat() != (
+                "09:00:00" if market in KR else "09:30:00"):
+            continue
+        target = wall.replace(hour=hour,minute=minute,second=0,microsecond=0)
+        if target+timedelta(minutes=45) >= cal.session_close(wall.date().isoformat()).to_pydatetime():
+            continue
+        if market in KR:
+            yield FILES[0], "market", market, "Korea intraday "+market, target
+        else:
+            yield FILES[1], "window", market, "US premarket "+market, target
+    for market in ("NXT","KRX","US_PRE","US"):
+        row=plan(market,now)
+        if row:
+            yield FILES[2], "market", market, "Preopening analysis Telegram "+market, datetime.fromisoformat(row["target_at"])
+
+
+def observed_runs(rows, title, now, target):
+    """Do not let yesterday's or a different venue's success mask today's missing job."""
+    for row in rows:
+        name=(row.get("display_title") or "").strip()
+        if name not in (title,title+" [recovery]"):
+            continue
+        try:
+            created=datetime.fromisoformat(row["created_at"])
+            if created.utcoffset() is None or not target-timedelta(hours=5)<=created<=now:
+                continue
+        except (ValueError, TypeError, KeyError):
+            continue
+        yield row,created,name.endswith(" [recovery]")
+
+
+def decision(rows, title, now, target):
+    if not target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER:
+        return "outside_recovery_window"
+    candidates=list(observed_runs(rows,title,now,target))
+    if any(row.get("status") in ACTIVE for row,_,_ in candidates):
+        return "runner_active"
+    if any(recovery for _,_,recovery in candidates):
+        return "recovery_already_requested"
+    if any(row.get("status") in {"queued","pending"} and now-created<=QUEUE_AGE
+           for row,created,_ in candidates):
+        return "runner_queued_recently"
+    # A completed result before its market opens is not proof it actually evaluated.
+    # Recovery is also subject to the downstream time gate and venue lock.
+    return "recover_missing_or_failed_run"
+
+
+def audit(now, *, get_runs, dispatch, enabled):
+    cache = {}
+    results=[]
+    for file,key,market,title,target in today_slots(now):
+        if not target-CHECK_LEAD<=now<=target-WITHHOLD_AFTER:
+            continue
+        row={"workflow":file,"window":market,"target":target.isoformat()}
+        try:
+            if file not in cache:
+                cache[file]=get_runs(file,now-timedelta(hours=6))
+            row["reason"]=decision(cache[file],title,now,target)
+            if row["reason"]=="recover_missing_or_failed_run" and enabled:
+                row["dispatch_run"]=dispatch(file, {key:market,"automatic_recovery":True})
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            row["reason"]="github_api_unavailable"
+            row["error_type"]=type(exc).__name__
+        results.append(row)
+    return results
+
+
+def client(repo, token):
+    import requests
+    api="https://api.github.com/repos/"+repo+"/actions/workflows/"
+    headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json",
+             "X-GitHub-Api-Version":"2022-11-28"}
+    def get(file, after):
+        r=requests.get(api+file+"/runs",headers=headers,
+                       params={"branch":"main","per_page":50,"created":">="+after.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},timeout=12)
+        if not r.ok:
+            raise RuntimeError("workflow list unavailable")
+        return r.json()["workflow_runs"]
+    def dispatch(file, inputs):
+        r=requests.post(api+file+"/dispatches",headers=headers,
+                        json={"ref":"main","inputs":inputs},timeout=12)
+        if r.status_code not in (200,201,202,204):
+            raise RuntimeError("workflow dispatch not accepted")
+        # A timeout is ambiguous: never send the same POST again in this run.
+        return "accepted"
+    return get,dispatch
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--dry-run",action="store_true")
+    args=p.parse_args()
+    get,dispatch=client(os.environ["GITHUB_REPOSITORY"],os.environ["GH_TOKEN"])
+    results=audit(datetime.now(timezone.utc),get_runs=get,dispatch=dispatch,enabled=not args.dry_run)
+    result={"checked_at":datetime.now(timezone.utc).isoformat(),"dry_run":args.dry_run,"results":results}
+    Path("scanner-watchdog.json").write_text(json.dumps(result,indent=2)+"\n")
+    print(json.dumps(result),flush=True)
+    if any(row["reason"]=="github_api_unavailable" for row in results):
+        raise SystemExit(1)
+
+
+if __name__=="__main__":
+    main()

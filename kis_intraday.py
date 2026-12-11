@@ -2624,14 +2624,20 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         return asyncio.create_task(asyncio.to_thread(on_signal, *args))
 
     async def session():
+        from scanner_launch import feed_is_silent
         pending.clear()
         pending.update((tr_id, symbol) for tr_id in feeds for symbol in symbols
                        if symbol not in rejected)
         async with connect(FEED_URL, open_timeout=15, close_timeout=3) as socket:
             for tr_id, symbol in sorted(pending):
                 await socket.send(json.dumps(subscription(approval, tr_id, symbol)))
+            connected_at = datetime.now(KST)
+            last_market_frame = None
             while True:
                 received = datetime.now(KST)
+                if not flags["evaluated"] and feed_is_silent(
+                        received, opens, closes, connected_at, last_market_frame):
+                    raise TimeoutError("KIS connection open but no fresh market frames")
                 refresh_task = flags["refresh_task"]
                 if refresh_task is not None and refresh_task.done():
                     try:
@@ -2695,6 +2701,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                         if not flags["evaluated"] and item["kind"] == "trade" and event_time < closes:
                             incomplete_tape.add(symbol)
                         continue
+                    last_market_frame = received
                     if flags["evaluated"]:
                         if item["kind"] == "quote" and event_time >= closes and received <= flags["deadline"]:
                             followup[symbol].append({"at": received.isoformat(), "bid": item["bid"], "ask": item["ask"]})

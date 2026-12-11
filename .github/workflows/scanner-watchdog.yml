@@ -1,0 +1,51 @@
+name: Scanner scheduled-start watchdog
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * 0-5'
+  workflow_run:
+    workflows: ['Dual Market Scanner', 'Policy event early discovery index']
+    branches: [main]
+    types: [completed]
+  push:
+    branches: [main]
+    paths: ['scanner_watchdog.py', '.github/workflows/scanner-watchdog.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: scanner-start-watchdog
+  cancel-in-progress: false
+jobs:
+  check:
+    # Only trusted default-branch schedule completions can wake the non-cron path.
+    # Nothing is consumed from the upstream run (no artifact, cache, payload input or ref).
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'schedule' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'requests>=2.31,<3' 'exchange-calendars>=4.8,<5'
+      - name: Check scanner run readiness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_ONLY: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          args=()
+          if [[ "$AUDIT_ONLY" == true ]]; then args=(--dry-run); fi
+          python scanner_watchdog.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scanner-watchdog
+          path: scanner-watchdog.json
+          if-no-files-found: ignore

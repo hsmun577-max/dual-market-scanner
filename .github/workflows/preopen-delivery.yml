@@ -1,8 +1,12 @@
 name: Preopening analysis Telegram
-run-name: Preopening analysis Telegram ${{ inputs.market || ((github.event.schedule == '40 4 * * 1-5' || github.event.schedule == '17 5 * * 1-5') && 'NXT' || (github.event.schedule == '40 5 * * 1-5' || github.event.schedule == '19 6 * * 1-5') && 'KRX' || (github.event.schedule == '40 0 * * 1-5' || github.event.schedule == '22 1 * * 1-5') && 'US_PRE' || 'US') }}
+run-name: Preopening analysis Telegram ${{ inputs.market || ((github.event.schedule == '40 4 * * 1-5' || github.event.schedule == '17 5 * * 1-5') && 'NXT' || (github.event.schedule == '40 5 * * 1-5' || github.event.schedule == '19 6 * * 1-5') && 'KRX' || (github.event.schedule == '40 0 * * 1-5' || github.event.schedule == '22 1 * * 1-5') && 'US_PRE' || 'US') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }}
 on:
   workflow_dispatch:
     inputs:
+      automatic_recovery:
+        type: boolean
+        default: false
+        description: Apply scheduled cutoff to a watchdog retry
       market:
         type: choice
         required: true
@@ -44,6 +48,7 @@ jobs:
       - run: pip install -r requirements.txt 'exchange-calendars>=4.8,<5'
       - name: Prepare early and enforce the actual delivery deadline
         env:
+          SCANNER_AUTO_RECOVERY: ${{ inputs.automatic_recovery }}
           GH_TOKEN: ${{ github.token }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
