@@ -1,11 +1,15 @@
 name: US premarket Telegram
-run-name: US premarket ${{ inputs.window || (github.event.schedule == '30 0 * * 1-5' && 'US-early' || github.event.schedule == '50 4 * * 1-5' && 'US-late' || 'US-open') }}
+run-name: US premarket ${{ inputs.window || ((github.event.schedule == '30 0 * * 1-5' || github.event.schedule == '33 1 * * 1-5') && 'US-early' || (github.event.schedule == '50 4 * * 1-5' || github.event.schedule == '11 7 * * 1-5') && 'US-late' || 'US-open') }}
 
 on:
   schedule:
     - cron: '30 0 * * 1-5'
       timezone: America/New_York
+    - cron: '33 1 * * 1-5'
+      timezone: America/New_York
     - cron: '50 4 * * 1-5'
+      timezone: America/New_York
+    - cron: '11 7 * * 1-5'
       timezone: America/New_York
     # Start the runner well before the open; the collector keeps the 09:30 ET market clock.
     - cron: '12 5 * * 1-5'
@@ -31,7 +35,7 @@ permissions:
 
 # Both opening triggers and manual US-open share the same lock.
 concurrency:
-  group: us-intraday-${{ inputs.window || (github.event.schedule == '30 0 * * 1-5' && 'US-early' || github.event.schedule == '50 4 * * 1-5' && 'US-late' || 'US-open') }}
+  group: us-intraday-${{ inputs.window || ((github.event.schedule == '30 0 * * 1-5' || github.event.schedule == '33 1 * * 1-5') && 'US-early' || (github.event.schedule == '50 4 * * 1-5' || github.event.schedule == '11 7 * * 1-5') && 'US-late' || 'US-open') }}
   cancel-in-progress: false
 
 jobs:
@@ -39,14 +43,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      WINDOW: ${{ inputs.window || (github.event.schedule == '30 0 * * 1-5' && 'US-early' || github.event.schedule == '50 4 * * 1-5' && 'US-late' || 'US-open') }}
+      WINDOW: ${{ inputs.window || ((github.event.schedule == '30 0 * * 1-5' || github.event.schedule == '33 1 * * 1-5') && 'US-early' || (github.event.schedule == '50 4 * * 1-5' || github.event.schedule == '11 7 * * 1-5') && 'US-late' || 'US-open') }}
     steps:
       - uses: actions/checkout@v4
       - name: Audit scheduled launch before preparation
         id: launch
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule && "$WINDOW" == US-open ]]; then
-            python3 scanner_launch.py US-open prep
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            python3 scanner_launch.py "$WINDOW" prep
           else
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           fi
@@ -99,8 +103,8 @@ jobs:
         id: clock
         if: steps.launch.outputs.ready == 'true' && env.WINDOW != 'check'
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule && "$WINDOW" == US-open ]]; then
-            python scanner_launch.py US-open collect
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            python scanner_launch.py "$WINDOW" collect
           else
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           fi

@@ -16,8 +16,8 @@ def test_shifted_cron_absorbs_long_observed_queue_delay_without_moving_market_cl
         # BaseLoader avoids interpreting the GitHub 'on' key as a YAML 1.1 boolean.
         workflow = yaml.load(f, Loader=yaml.BaseLoader)
     schedules = workflow["on"]["schedule"]
-    assert [r["cron"] for r in schedules[:2]] == ["30 0 * * 1-5", "50 4 * * 1-5"]
-    assert len(schedules) == 4
+    assert [r["cron"] for r in schedules[:4]] == ["30 0 * * 1-5", "33 1 * * 1-5", "50 4 * * 1-5", "11 7 * * 1-5"]
+    assert len(schedules) == 6
     from scanner_launch import plan
     for regular in schedules[-2:]:
         assert regular["timezone"] == "America/New_York"
