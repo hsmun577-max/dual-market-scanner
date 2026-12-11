@@ -38,7 +38,7 @@ jobs:
       - name: Check scanner run readiness
         env:
           GH_TOKEN: ${{ github.token }}
-          AUDIT_ONLY: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+          AUDIT_ONLY: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || vars.SCANNER_EXTERNAL_WATCHDOG == 'true' }}
         run: |
           args=()
           if [[ "$AUDIT_ONLY" == true ]]; then args=(--dry-run); fi
