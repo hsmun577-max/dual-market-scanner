@@ -1,0 +1,19 @@
+name = "scanner-external-watchdog"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+MODE = "audit"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "scanner-watchdog"
+database_id = "REPLACE_WITH_DATABASE_ID"

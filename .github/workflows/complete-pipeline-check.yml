@@ -7,6 +7,7 @@ on:
       - 'tests/**'
       - 'requirements.txt'
       - '.github/workflows/**'
+      - 'deploy/cloudflare-watchdog/**'
   push:
     branches: [main]
     paths:
@@ -14,6 +15,7 @@ on:
       - 'tests/**'
       - 'requirements.txt'
       - '.github/workflows/**'
+      - 'deploy/cloudflare-watchdog/**'
   workflow_run:
     workflows: ['Full market issuer profile index']
     types: [completed]
@@ -34,6 +36,14 @@ jobs:
         run: python -m compileall -q .
       - name: Run every offline regression test
         run: python -m pytest -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify external scheduler calendar and recovery gates offline
+        run: |
+          python deploy/cloudflare-watchdog/build_calendar.py --start 2026-12-13
+          node --check deploy/cloudflare-watchdog/worker.mjs
+          node --test deploy/cloudflare-watchdog/core.test.mjs
       - name: Verify live provider coverage without sending
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run'
         env:
