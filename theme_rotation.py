@@ -123,8 +123,15 @@ def build(market, dates, metrics, benchmarks, themes, checked_at):
 
 
 def from_snapshots(snapshots, market):
-    return next((s.get("theme_rotation") or {} for s in snapshots or ()
-                 if s.get("market")==market and (s.get("theme_rotation") or {}).get("status")=="checked"),{})
+    if not isinstance(snapshots, (list, tuple)):
+        return {}
+    for row in snapshots:
+        if not isinstance(row, dict) or row.get("market") != market:
+            continue
+        view = row.get("theme_rotation")
+        if isinstance(view, dict) and view.get("status") == "checked":
+            return view
+    return {}
 
 
 def score_delta(context, indicators, market, at, *, fund=False, live_ratio=None):
@@ -168,20 +175,82 @@ def lines(context, limit=2):
               for row in context["rows"][:limit]]]
 
 
-def load_context(path, market, session):
+def _read_report(path):
     import json
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError):
         return {}
-    if not isinstance(stored,dict):
+    return stored if isinstance(stored,dict) else {}
+
+
+def _usable_kr_view(view, session, at):
+    if (view.get("market") != "KR" or view.get("status") != "checked" or
+            view.get("session") != session or not isinstance(view.get("rows"), list) or
+            not isinstance(view.get("by_symbol"), dict)):
+        return False
+    try:
+        checked = datetime.fromisoformat(view["checked_at"])
+        completed = get_calendar("XKRX").session_close(session).to_pydatetime()
+        return (checked.utcoffset() is not None and at.utcoffset() is not None
+                and completed <= checked <= at)
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def stage_kr_rotation(report_path, output_path, at):
+    """Collect only the matching previous XKRX session, never replace the latest full scan."""
+    import json
+    from zoneinfo import ZoneInfo
+
+    cal = get_calendar("XKRX")
+    day = at.astimezone(ZoneInfo("Asia/Seoul")).date().isoformat()
+    if not cal.is_session(day):
+        return False
+    previous = cal.previous_session(day).date().isoformat()
+    report = _read_report(report_path)
+    view = from_snapshots(report.get("theme_sectors"), "KR")
+    if not _usable_kr_view(view, previous, at):
+        return False
+    # This small file cannot carry over quotes, candidates, or stale issuer research.
+    payload = {"theme_sectors":[{"market":"KR","theme_rotation":view}]}
+    temporary = output_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(output_path)
+    return True
+
+
+def load_context(path, market, session, *, fallback_path=None, at=None):
+    stored = _read_report(path)
+    if not stored and fallback_path is None:
         return {}
     view = from_snapshots(stored.get("theme_sectors"), market)
+    source = None
+    if market == "KR" and fallback_path is not None and at is not None:
+        if _usable_kr_view(view, session, at):
+            source = "latest_full_scan"
+        else:
+            prior = from_snapshots(_read_report(fallback_path).get("theme_sectors"), market)
+            view = prior if _usable_kr_view(prior, session, at) else {}
+            if view:
+                source = "previous_session_archive"
     official=[r for r in stored.get("sectors") or ()
               if r.get("market")==market and r.get("data_date")==session and r.get("sector_kind")=="official_industry"]
     research=(stored.get("timing_company_evidence") or {}).get(market,{})
     return {**(view if view.get("session")==session else {"session":session}),
+            **({"restore_source":source} if source else {}),
             "official_industry":official, "issuer_research":research}
+
+
+def _stage_cli():
+    from argparse import ArgumentParser
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    parser = ArgumentParser(description="Stage only completed KRX rotation context from a scan")
+    parser.add_argument("report",type=Path)
+    parser.add_argument("output",type=Path)
+    args = parser.parse_args()
+    return 0 if stage_kr_rotation(args.report,args.output,datetime.now(ZoneInfo("Asia/Seoul"))) else 1
 
 
 def reading(view, symbol):
@@ -219,3 +288,7 @@ def confirm_us_premarket(context, snapshot, ticker, at):
             return bool(move>max(0,broad) and up/total>=.60)
         return bool(move<min(0,broad) and up/total<.5)
     return False
+
+
+if __name__ == "__main__":
+    raise SystemExit(_stage_cli())
