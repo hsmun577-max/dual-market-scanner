@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS attempts (
+    key TEXT PRIMARY KEY,
+    tried_at INTEGER NOT NULL
+);
