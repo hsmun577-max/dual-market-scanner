@@ -14,7 +14,7 @@ QUEUE_AGE = timedelta(minutes=22)
 CHECK_LEAD = timedelta(minutes=85)
 WITHHOLD_AFTER = timedelta(minutes=12)
 ACTIVE = {"in_progress","waiting","requested"}
-KR = {"NXT","KRX","KRX-afternoon"}
+KR = {"NXT","KRX","KRX-leaders","KRX-afternoon"}
 US = {"US-early","US-late","US-open"}
 FILES = ("kis-intraday.yml","kis-us-intraday.yml","preopen-delivery.yml")
 

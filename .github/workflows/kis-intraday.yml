@@ -1,21 +1,17 @@
 name: Korea intraday Telegram
-run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }}
+run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 21 * * 0-4' || github.event.schedule == '37 21 * * 0-4') && 'NXT' || (github.event.schedule == '18 23 * * 0-4' || github.event.schedule == '11 0 * * 1-5') && 'KRX-leaders' || (github.event.schedule == '22 1 * * 1-5' || github.event.schedule == '38 2 * * 1-5') && 'KRX-afternoon' || 'KRX') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }}
 
 on:
   schedule:
-    # Independent trigger times for each window in Seoul local time.
-    - cron: '2 6 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '37 6 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '2 7 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '34 7 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '22 10 * * 1-5'
-      timezone: Asia/Seoul
-    - cron: '38 11 * * 1-5'
-      timezone: Asia/Seoul
+    # Korea clocks expressed in UTC. Sunday UTC evening is Monday in Seoul.
+    - cron: '2 21 * * 0-4'   # 06:02 KST NXT
+    - cron: '37 21 * * 0-4'  # 06:37 KST NXT backup
+    - cron: '2 22 * * 0-4'   # 07:02 KST KRX daily
+    - cron: '34 22 * * 0-4'  # 07:34 KST KRX daily backup
+    - cron: '18 23 * * 0-4'  # 08:18 KST KRX leaders
+    - cron: '11 0 * * 1-5'   # 09:11 KST KRX leaders backup
+    - cron: '22 1 * * 1-5'   # 10:22 KST KRX afternoon
+    - cron: '38 2 * * 1-5'   # 11:38 KST KRX afternoon backup
   workflow_dispatch:
     inputs:
       automatic_recovery:
@@ -29,6 +25,7 @@ on:
         options:
           - NXT
           - KRX
+          - KRX-leaders
           - KRX-afternoon
 
 permissions:
@@ -37,34 +34,25 @@ permissions:
 
 # Serialize primary, fallback and manual attempts for the same venue/window.
 concurrency:
-  group: kr-intraday-${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
+  group: kr-intraday-${{ inputs.market || ((github.event.schedule == '2 21 * * 0-4' || github.event.schedule == '37 21 * * 0-4') && 'NXT' || (github.event.schedule == '18 23 * * 0-4' || github.event.schedule == '11 0 * * 1-5') && 'KRX-leaders' || (github.event.schedule == '22 1 * * 1-5' || github.event.schedule == '38 2 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
   cancel-in-progress: false
 
 jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 290
-    strategy:
-      fail-fast: false
-      matrix:
-        source: [daily, leaders]
     env:
-      SLOT: ${{ inputs.market || ((github.event.schedule == '2 6 * * 1-5' || github.event.schedule == '37 6 * * 1-5') && 'NXT' || (github.event.schedule == '22 10 * * 1-5' || github.event.schedule == '38 11 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
-      SOURCE: ${{ matrix.source }}
+      SLOT: ${{ inputs.market || ((github.event.schedule == '2 21 * * 0-4' || github.event.schedule == '37 21 * * 0-4') && 'NXT' || (github.event.schedule == '18 23 * * 0-4' || github.event.schedule == '11 0 * * 1-5') && 'KRX-leaders' || (github.event.schedule == '22 1 * * 1-5' || github.event.schedule == '38 2 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
       SCANNER_AUTO_RECOVERY: ${{ inputs.automatic_recovery }}
     steps:
       - uses: actions/checkout@v4
       - name: Audit scheduled launch before preparation
         id: launch
         run: |
-          if [[ "$SLOT:$SOURCE" == NXT:leaders || "$SLOT:$SOURCE" == KRX-afternoon:daily ]]; then
-            echo 'ready=false' >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_EVENT_NAME" != schedule && "$SCANNER_AUTO_RECOVERY" != true ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != schedule && "$SCANNER_AUTO_RECOVERY" != true ]]; then
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           else
-            window="$SLOT"
-            if [[ "$SLOT:$SOURCE" == KRX:leaders ]]; then window=KRX-leaders; fi
-            python3 scanner_launch.py "$window" prep
+            python3 scanner_launch.py "$SLOT" prep
           fi
       - uses: actions/setup-python@v5
         if: steps.launch.outputs.ready == 'true'
@@ -103,15 +91,13 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != schedule && "$SCANNER_AUTO_RECOVERY" != true ]]; then
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           else
-            window="$SLOT"
-            if [[ "$SLOT:$SOURCE" == KRX:leaders ]]; then window=KRX-leaders; fi
-            python scanner_launch.py "$window" collect
+            python scanner_launch.py "$SLOT" collect
           fi
       - name: Collect opening data and notify
         if: steps.clock.outputs.ready == 'true'
         env:
-          CANDIDATE_SOURCE: ${{ matrix.source }}
-          MARKET: ${{ env.SLOT == 'KRX-afternoon' && 'KRX' || env.SLOT }}
+          CANDIDATE_SOURCE: ${{ (env.SLOT == 'KRX-leaders' || env.SLOT == 'KRX-afternoon') && 'leaders' || 'daily' }}
+          MARKET: ${{ env.SLOT == 'NXT' && 'NXT' || 'KRX' }}
           SWING_RESEARCH_MODE: ${{ vars.SWING_RESEARCH_MODE || 'alerts' }}
           AFTERNOON: ${{ env.SLOT == 'KRX-afternoon' }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
@@ -162,7 +148,7 @@ jobs:
         if: always() && hashFiles('*-launch-*.json','intraday-status.log') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.SLOT == 'KRX-afternoon' && 'intraday-replay-afternoon' || matrix.source == 'daily' && 'intraday-replay' || 'intraday-replay-leaders' }}
+          name: ${{ env.SLOT == 'KRX-afternoon' && 'intraday-replay-afternoon' || env.SLOT == 'KRX-leaders' && 'intraday-replay-leaders' || 'intraday-replay' }}
           path: |
             *-replay.json
             *-delivery.json
