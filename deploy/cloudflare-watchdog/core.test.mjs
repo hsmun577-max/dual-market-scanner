@@ -100,3 +100,11 @@ test("generated schedule has separate Monday reporting and collection cutoffs", 
   assert.equal(slotsFor(actual, when("2026-12-13T21:00:00")).length, 0);
   assert.equal(slotsFor(actual, when("2026-12-25T13:00:00")).length, 0); // XNYS holiday
 });
+
+
+test("KS leaders retain a separate backup after daily collection", () => {
+  const actual = JSON.parse(readFileSync(new URL("calendar.generated.json", import.meta.url)));
+  const slots = slotsFor(actual, when("2026-12-14T00:33:00"));
+  assert.ok(slots.some(r => r[2] === "KRX-leaders" && r[6] === when("2026-12-14T00:53:00")));
+  assert.ok(!slots.some(r => r[2] === "KRX"));
+});

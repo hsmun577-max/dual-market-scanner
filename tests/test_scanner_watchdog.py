@@ -58,3 +58,15 @@ def test_heartbeat_uses_market_frames_not_http_socket_pings_or_the_opening_wait(
     assert feed_is_silent(opened+timedelta(seconds=91),opened,closes,connected)
     assert not feed_is_silent(opened+timedelta(seconds=91),opened,closes,connected,opened+timedelta(seconds=30))
     assert not feed_is_silent(closes-timedelta(seconds=45),opened,closes,connected,opened+timedelta(seconds=30))
+
+
+def test_krx_leaders_can_recover_independently_after_daily_cutoff():
+    now=datetime.fromisoformat("2026-12-14T09:33:00+09:00")
+    primary={"display_title":"Korea intraday KRX","status":"in_progress",
+             "created_at":"2026-12-14T07:02:00+09:00"}
+    send=Mock(return_value="accepted")
+    results=audit(now,get_runs=lambda *a:[primary],dispatch=send,enabled=True)
+    assert [record["window"] for record in results]==["KRX-leaders"]
+    assert results[0]["target"]=="2026-12-14T10:05:00+09:00"
+    send.assert_called_once_with("kis-intraday.yml",
+                                 {"market":"KRX-leaders","automatic_recovery":True})
