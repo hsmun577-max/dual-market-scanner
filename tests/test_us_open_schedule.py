@@ -52,3 +52,14 @@ def test_status_distinguishes_not_evaluated_from_shifted_and_real_open(tmp_path,
                                     collection_at=collection_open(opens, late))
     assert shifted["window"] == "shifted"
     assert shifted["decision_at"].endswith("10:25:00-05:00")
+
+
+def test_manual_regular_us_start_is_fresh_and_keeps_whole_window_inside_session():
+    import pytest
+    from kis_intraday import requested_krx_window
+    opened=datetime(2026,12,14,9,30,tzinfo=NY)
+    closed=opened.replace(hour=13,minute=0)
+    assert requested_krx_window(opened.replace(hour=10,minute=1),opened,closed,market="US-open")==opened.replace(hour=10,minute=5)
+    for now in (opened-timedelta(seconds=1),closed-timedelta(minutes=60),closed):
+        with pytest.raises(ValueError):
+            requested_krx_window(now,opened,closed,market="US-open")

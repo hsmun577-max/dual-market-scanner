@@ -1,5 +1,5 @@
 name: US premarket Telegram
-run-name: US premarket ${{ inputs.window || ((github.event.schedule == '30 0 * * 1-5' || github.event.schedule == '33 1 * * 1-5') && 'US-early' || (github.event.schedule == '50 4 * * 1-5' || github.event.schedule == '11 7 * * 1-5') && 'US-late' || 'US-open') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }}
+run-name: US premarket ${{ inputs.window || ((github.event.schedule == '30 0 * * 1-5' || github.event.schedule == '33 1 * * 1-5') && 'US-early' || (github.event.schedule == '50 4 * * 1-5' || github.event.schedule == '11 7 * * 1-5') && 'US-late' || 'US-open') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }} ${{ inputs.requested_now && '[fresh regular session]' || '' }}
 
 on:
   schedule:
@@ -18,6 +18,10 @@ on:
       timezone: America/New_York
   workflow_dispatch:
     inputs:
+      requested_now:
+        type: boolean
+        default: false
+        description: Collect a NEW live window now (US-open only, not opening replay)
       automatic_recovery:
         type: boolean
         default: false
@@ -48,12 +52,21 @@ jobs:
     timeout-minutes: 350
     env:
       SCANNER_AUTO_RECOVERY: ${{ inputs.automatic_recovery }}
+      REQUESTED_NOW: ${{ inputs.requested_now }}
       WINDOW: ${{ inputs.window || ((github.event.schedule == '30 0 * * 1-5' || github.event.schedule == '33 1 * * 1-5') && 'US-early' || (github.event.schedule == '50 4 * * 1-5' || github.event.schedule == '11 7 * * 1-5') && 'US-late' || 'US-open') }}
     steps:
       - uses: actions/checkout@v4
       - name: Audit scheduled launch before preparation
         id: launch
         run: |
+          if [[ "$REQUESTED_NOW" == true ]]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$WINDOW" = US-open &&
+              test "$SCANNER_AUTO_RECOVERY" != true && test "$GITHUB_RUN_ATTEMPT" = 1
+            if [[ $? -ne 0 ]]; then
+              echo 'Fresh runs require first-attempt manual dispatch for US-open' >&2
+              exit 1
+            fi
+          fi
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$SCANNER_AUTO_RECOVERY" == true ]]; then
             python3 scanner_launch.py "$WINDOW" prep
           else
@@ -132,6 +145,17 @@ jobs:
           context_args=()
           if python signal_context.py signal-context.json; then
             context_args=(--context signal-context.json)
+          fi
+          if [[ "$REQUESTED_NOW" == true ]]; then
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+            python - "$started" <<'PY_GATE'
+          import sys
+          from datetime import datetime, timedelta, timezone
+          age = datetime.now(timezone.utc) - datetime.fromisoformat(sys.argv[1].replace("Z","+00:00"))
+          if not timedelta(0) <= age <= timedelta(minutes=15):
+              raise SystemExit("Manual request older than 15 minutes; no collection")
+          PY_GATE
+            context_args+=(--requested-now)
           fi
           set +e
           python -u kis_intraday.py "$WINDOW" "${context_args[@]}" 2>&1 | tee intraday-status.log

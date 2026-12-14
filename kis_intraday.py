@@ -173,10 +173,10 @@ def collection_open(scheduled, ready_at, late_minutes=MAX_COLLECTION_DELAY_MINUT
     raise RuntimeError(f"개장 후 {late_minutes}분 이내에 완전한 5분봉 수집을 시작하지 못했습니다")
 
 
-def requested_krx_window(now, session_open, session_close):
-    """Start a new KRX decision window, never replay a missed opening."""
+def requested_krx_window(now, session_open, session_close, *, market="KRX"):
+    """Start a new regular-session decision window; never replay a missed opening."""
     if not session_open <= now < session_close:
-        raise ValueError("국내 정규장이 열려 있지 않습니다")
+        raise ValueError(f"{market} 정규장이 열려 있지 않습니다")
     opens = now.replace(minute=now.minute//5*5, second=0, microsecond=0) + timedelta(minutes=5)
     # Allow preparation to shift the first complete bar, but not beyond the session.
     if opens + timedelta(minutes=MAX_COLLECTION_DELAY_MINUTES + DECISION_MINUTES + 2) >= session_close:
@@ -3626,11 +3626,11 @@ def main():
         opens = (datetime.combine(now.date(), time(13, 15), local_zone)
                  if args.afternoon else opens + timedelta(minutes=65))
     if args.requested_now:
-        if not (market == "KRX" and args.intraday_leaders and not args.afternoon):
-            parser.error("--requested-now requires KRX --intraday-leaders")
+        if market != "US-open" and not (market == "KRX" and args.intraday_leaders and not args.afternoon):
+            parser.error("--requested-now requires KRX --intraday-leaders or US-open")
         try:
             opens = requested_krx_window(now, calendar.session_open(today).to_pydatetime(),
-                                         calendar.session_close(today).to_pydatetime())
+                                         calendar.session_close(today).to_pydatetime(),market=market)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         print(f"요청 재스캔 첫 수집 목표: {opens.isoformat()}", flush=True)
@@ -3957,7 +3957,9 @@ def main():
             if rotation.get("status")=="checked":
                 delivery["rotation_session"] = rotation["session"]
                 delivery["rotation_checked_companies"] = sum(bool(c.get("theme_rotation")) for c in companies.values())
-            if args.afternoon:
+            if args.requested_now:
+                delivery["collection_lane"] = "requested_fresh_regular_session"
+            elif args.afternoon:
                 delivery["collection_lane"] = "afternoon"
             if themes.get("mode") == "premarket":
                 delivery["premarket_context"] = themes
@@ -3975,9 +3977,9 @@ def main():
 
         if symbols:
             resistance = prior_resistance(entry_symbols, previous_session, overseas)
-            premarket_volume = market in {"US-early", "US-late"}
+            broker_us_volume = market in {"US-early", "US-late"} or (overseas and args.requested_now)
             history = (volume_history(entry_symbols, overseas)
-                       if entry_symbols and market != "NXT" and not premarket_volume else None)
+                       if entry_symbols and market != "NXT" and not broker_us_volume else None)
             def refresh_companies():
                 checked_at = datetime.now(local_zone)
                 sector_snapshot["rows"] = [*sector_flow_snapshot("US" if overseas else "KR", checked_at),
@@ -4018,10 +4020,11 @@ def main():
             baseline = {}
             if market == "NXT":
                 start_nxt_volume_history(symbols, opens, baseline)
-            elif premarket_volume and entry_symbols:
+            elif broker_us_volume and entry_symbols:
                 us_premarket_volume.start_history(
                     entry_symbols, opens, calendar, previous_session, baseline,
-                    sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS)
+                    sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS,
+                    **({"regular": True} if args.requested_now else {}))
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             swing_volume = baseline

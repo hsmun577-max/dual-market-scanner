@@ -42,7 +42,13 @@ def same_slot_shares(rows, start):
     return shares if reached_start and shares > 0 else None
 
 
-def fetch_slot(client, feed_symbol, start, *, get=requests.get):
+def valid_clock_window(start, *, regular=False):
+    earliest, latest = (time(9,30), time(16)) if regular else (time(4), time(9,30))
+    end = start + timedelta(minutes=5)
+    return end.date()==start.date() and earliest <= start.time() < end.time() <= latest
+
+
+def fetch_slot(client, feed_symbol, start, *, get=requests.get, regular=False):
     venue = VENUES.get(feed_symbol[:4])
     if not venue or not feed_symbol[4:]:
         return None
@@ -50,7 +56,7 @@ def fetch_slot(client, feed_symbol, start, *, get=requests.get):
         raise ValueError("premarket timestamp needs a timezone")
     start = start.astimezone(NY)
     end = start + timedelta(minutes=5)
-    if start.time() < time(4) or end.time() > time(9, 30):
+    if not valid_clock_window(start,regular=regular):
         return None
     response = get(
         BASE + PATH,
@@ -68,10 +74,10 @@ def fetch_slot(client, feed_symbol, start, *, get=requests.get):
 
 
 def load_baselines(client, symbols, opens, prior_days, destination, *, minimum=3,
-                   fetch=fetch_slot, budget_seconds=240, clock=wall_time.monotonic):
+                   fetch=fetch_slot, budget_seconds=240, clock=wall_time.monotonic, regular=False):
     """Sequential, bounded read-only requests; live subscriptions proceed independently."""
     start = opens.astimezone(NY) + timedelta(minutes=10)
-    if start.time() < time(4) or (start + timedelta(minutes=5)).time() > time(9, 30):
+    if not valid_clock_window(start,regular=regular):
         return
     days = sorted({day for day in prior_days if day < start.date()}, reverse=True)
     deadline = clock() + budget_seconds
@@ -81,7 +87,8 @@ def load_baselines(client, symbols, opens, prior_days, destination, *, minimum=3
             if clock() >= deadline:
                 return
             try:
-                value = fetch(client, symbol, datetime.combine(day, start.time(), tzinfo=NY))
+                value = fetch(client, symbol, datetime.combine(day, start.time(), tzinfo=NY),
+                              **({"regular": True} if regular else {}))
             except (requests.RequestException, ValueError, TypeError):
                 continue
             if value is not None and math.isfinite(value) and value > 0:
@@ -90,7 +97,8 @@ def load_baselines(client, symbols, opens, prior_days, destination, *, minimum=3
             destination[symbol] = sum(volumes) / len(volumes)
 
 
-def start_history(symbols, opens, calendar, previous_session, destination, *, sessions=5, minimum=3):
+def start_history(symbols, opens, calendar, previous_session, destination, *, sessions=5, minimum=3, regular=False):
+    label = "US regular" if regular else "US premarket"
     def load():
         from industry_flow import Client
 
@@ -100,12 +108,18 @@ def start_history(symbols, opens, calendar, previous_session, destination, *, se
             for idx in range(sessions):
                 if idx:
                     session = calendar.previous_session(session)
-                days.append(calendar.date_to_session(session).date())
-            load_baselines(Client(), symbols, opens, days, destination, minimum=minimum)
+                session = calendar.date_to_session(session)
+                candidate = session.date()
+                if regular:
+                    end = datetime.combine(candidate, (opens.astimezone(NY)+timedelta(minutes=15)).time(), NY)
+                    if calendar.session_close(session).to_pydatetime() < end:
+                        continue
+                days.append(candidate)
+            load_baselines(Client(), symbols, opens, days, destination, minimum=minimum,regular=regular)
         except (ValueError, RuntimeError, requests.RequestException) as exc:
-            print(f"US premarket KIS volume lookup failed ({type(exc).__name__})", flush=True)
+            print(f"{label} KIS volume lookup failed ({type(exc).__name__})", flush=True)
         finally:
-            print(f"US premarket KIS same-slot volume: {len(destination)}/{len(symbols)} symbols", flush=True)
+            print(f"{label} KIS same-slot volume: {len(destination)}/{len(symbols)} symbols", flush=True)
 
     worker = Thread(target=load, name="us-premarket-same-slot-volume", daemon=True)
     worker.start()
