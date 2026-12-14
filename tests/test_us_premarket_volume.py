@@ -66,3 +66,17 @@ def test_time_budget_stops_without_using_truncated_sample():
                    [date(2026, 12, d) for d in [7, 4, 3]], out, fetch=lambda *args: 10,
                    clock=lambda: next(ticks), budget_seconds=2)
     assert not out
+
+
+def test_requested_regular_history_remains_separate_from_premarket():
+    seen=[]
+    def get(url, **kwargs):
+        seen.append(kwargs)
+        return SimpleNamespace(status_code=200,json=lambda:{"rt_cd":"0","output2":[row("20261207","1010",420)]})
+    client=SimpleNamespace(headers={})
+    start=datetime(2026,12,7,10,10,tzinfo=NY)
+    assert fetch_slot(client,"DNYSRBLX",start,get=get,regular=True)==420
+    assert seen[0]["params"]["KEYB"]=="20261207101500"
+    assert fetch_slot(client,"DNYSRBLX",start,get=get) is None
+    assert fetch_slot(client,"DNYSRBLX",start.replace(hour=8),get=get,regular=True) is None
+    assert len(seen)==1
