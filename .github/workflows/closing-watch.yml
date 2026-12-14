@@ -1,0 +1,38 @@
+name: KRX pre-close strategy observation
+on:
+  schedule:
+    - cron: '42 5 * * 1-5'   # 14:42 KST preparation
+    - cron: '58 5 * * 1-5'   # 14:58 KST backup
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: krx-closing-watch-shadow
+  cancel-in-progress: false
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Restore completed-session reference
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -c 'from profile_universe import restore_prices; restore_prices()'
+      - name: Observe KIS pre-close continuation
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python -u closing_watch.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: krx-closing-watch
+          path: closing-watch-audit.json
+          if-no-files-found: error
