@@ -2223,8 +2223,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
-    collected. REST can restore prices for diagnostics, while only a complete stream
-    provides the trade values needed for VWAP. Exit checks use bars after the signal.
+    collected. US gaps are re-read from KIS; VWAP requires complete trade values,
+    never inferred notional. Exit checks use bars after the signal.
     """
     resistance = resistance or {}
     theme_observations = theme_observations or {}
@@ -2239,10 +2239,12 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     after_bars = {symbol: {} for symbol in symbols}
     flags = {"evaluated": False, "published": None, "task": None,
              "refresh_task": None, "next_refresh": opens + timedelta(minutes=5),
-             "deadline": closes, "source": None}
+             "deadline": closes, "source": None, "us_input_task": None}
     incomplete_tape = set()
 
     rest_quote_recovery = {}
+    us_rest_checks = {}
+    us_rest_client = None
     premarket_book_checks = {}
     from us_premarket_books import SUPPORTED as US_PREMARKET, latest as latest_us_book, verified as verified_us_book
     us_premarket = samples_path.stem in US_PREMARKET and market == "US"
@@ -2259,7 +2261,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         decision_at = decision_at or closes
         restricted = observation_only or (require_session_context and
                      not required_context_ready(evidence, samples_path.stem, decision_at))
-        if us_premarket:
+        if market == "US":
             for code in symbols:
                 if code in rejected_set:
                     continue
@@ -2268,12 +2270,6 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     quotes[code] = quote
                 elif (quotes.get(code) or {}).get("exchange",code[1:4]) != code[1:4]:
                     quotes.pop(code,None)
-        elif market == "US" and source == "stream":
-            from rest_fallback import fresh_quote
-            for code, quote in rest_quote_recovery.copy().items():
-                if (code not in rejected_set and fresh_quote(quote, decision_at, MAX_QUOTE_AGE)
-                        and not fresh_quote(quotes.get(code), decision_at, MAX_QUOTE_AGE)):
-                    quotes[code] = quote
         candidates = []
         decisions = {}
         composite_scores = {}
@@ -2528,6 +2524,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 "quote_seen": symbol in quotes,
                 "quote_source": (quotes.get(symbol) or {}).get("source","stream") if symbol in quotes else None,
                 "historical_volume": valid_volume_baseline((volume_baseline or {}).get(symbol)),
+                "kis_rest_recheck": us_rest_checks.get(symbol,{}),
             } for symbol in symbols}
         if us_premarket:
             coverage["premarket_book_verification"] = {
@@ -2654,6 +2651,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         args = (ordered, payload) if decision_diagnostics else (ordered,)
         return asyncio.create_task(asyncio.to_thread(on_signal, *args))
 
+    async def recover_us_inputs():
+        from us_kis_recovery import repair
+        us_rest_checks.update(await repair(us_rest_client, symbols, bars, quotes,
+            rest_quote_recovery, rejected, incomplete_tape, opens, closes, lambda:datetime.now(KST)))
+
     async def session():
         from scanner_launch import feed_is_silent
         pending.clear()
@@ -2664,6 +2666,53 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 await socket.send(json.dumps(subscription(approval, tr_id, symbol)))
             connected_at = datetime.now(KST)
             last_market_frame = None
+            async def consume(raw, received):
+                nonlocal last_market_frame
+                if raw.startswith("{"):
+                    status = json.loads(raw)
+                    header = status.get("header", {})
+                    if header.get("tr_id") == "PINGPONG":
+                        await socket.pong(raw.encode("utf-8"))
+                        return
+                    pair = (header.get("tr_id"), header.get("tr_key"))
+                    if pair in pending:
+                        pending.remove(pair)
+                        if late_subscription(status.get("body", {}).get("rt_cd"), received,
+                                             opens, bars[pair[1]]):
+                            rejected.add(pair[1])
+                    return
+                for item in parse_records(raw, feeds, received):
+                    symbol = item["symbol"]
+                    if market == "US" and not symbol.startswith(("DNAS", "DNYS", "DAMS")):
+                        matches = [key for key in bars if key[4:] == symbol]
+                        if len(matches) != 1:
+                            continue
+                        symbol = matches[0]
+                    event_time = datetime.fromisoformat(item["event_time"])
+                    if symbol not in bars or symbol in rejected or not opens <= event_time:
+                        continue
+                    if not -1 <= item["lag_seconds"] <= MAX_QUOTE_AGE:
+                        if not flags["evaluated"] and item["kind"] == "trade" and event_time < closes and received < closes:
+                            incomplete_tape.add(symbol)
+                        continue
+                    last_market_frame = received
+                    if flags["evaluated"] or (market == "US" and received >= closes):
+                        if not flags["evaluated"] and item["kind"] == "quote" and closes <= event_time <= received:
+                            if symbol not in quotes or item["event_time"] >= quotes[symbol]["event_time"]:
+                                quotes[symbol] = item
+                        if item["kind"] == "quote" and event_time >= closes and received <= flags["deadline"]:
+                            followup[symbol].append({"at": received.isoformat(), "bid": item["bid"], "ask": item["ask"]})
+                        elif item["kind"] == "trade" and event_time >= closes and (received <= flags["deadline"] or not flags["evaluated"]):
+                            slot = int((event_time - closes).total_seconds()) // BAR_SECONDS
+                            update_bar(after_bars[symbol], slot, event_time, item["price"], item["size"])
+                    elif received < closes and event_time < closes and item["kind"] == "trade":
+                        slot = int((event_time - opens).total_seconds()) // BAR_SECONDS
+                        update_bar(bars[symbol], slot, event_time, item["price"], item["size"])
+                    elif received < closes and event_time < closes and item["kind"] == "quote" and (
+                        symbol not in quotes or item["event_time"] >= quotes[symbol]["event_time"]
+                    ):
+                        quotes[symbol] = item
+
             while True:
                 received = datetime.now(KST)
                 if not flags["evaluated"] and feed_is_silent(
@@ -2692,107 +2741,54 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 if seconds_left <= 0:
                     if flags["evaluated"]:
                         break
-                    rejected.update(symbol for _, symbol in pending)
-                    print(f"{market} 구독 검증 {len(symbols) - len(rejected)}/{len(symbols)}")
-                    if len(rejected) == len(symbols):
+                    if flags["us_input_task"] is None:
+                        rejected.update(symbol for _, symbol in pending)
+                        print(f"{market} 구독 검증 {len(symbols) - len(rejected)}/{len(symbols)}")
+                    if market == "US":
+                        repair_task = flags["us_input_task"]
+                        if repair_task is None:
+                            repair_task = flags["us_input_task"] = asyncio.create_task(recover_us_inputs())
+                        if not repair_task.done():
+                            try:
+                                raw = await asyncio.wait_for(socket.recv(decode=True), .15)
+                            except TimeoutError:
+                                continue
+                            received = datetime.now(KST)
+                            # Process quotes while REST is running; completed-window bars stay frozen.
+                            await consume(raw, received)
+                            continue
+                        repair_task.result()
+                    if len(rejected) == len(symbols) and market != "US":
                         start_nxt_recovery()
                         break
-                    flags["task"] = publish(rejected, "stream")
+                    decision_at = datetime.now(KST) if us_rest_checks else closes
+                    flags["task"] = publish(rejected, "stream", decision_at)
                     flags["deadline"] = closes + timedelta(minutes=followup_minutes, seconds=30)
                     continue
                 try:
                     raw = await asyncio.wait_for(socket.recv(decode=True), min(seconds_left, 60))
                 except TimeoutError:
                     continue
-                received = datetime.now(KST)
-                if raw.startswith("{"):
-                    status = json.loads(raw)
-                    header = status.get("header", {})
-                    if header.get("tr_id") == "PINGPONG":
-                        await socket.pong(raw.encode("utf-8"))
-                        continue
-                    pair = (header.get("tr_id"), header.get("tr_key"))
-                    if pair in pending:
-                        pending.remove(pair)
-                        if late_subscription(status.get("body", {}).get("rt_cd"), received,
-                                             opens, bars[pair[1]]):
-                            rejected.add(pair[1])
-                    continue
-                for item in parse_records(raw, feeds, received):
-                    symbol = item["symbol"]
-                    if market == "US" and not symbol.startswith(("DNAS", "DNYS", "DAMS")):
-                        matches = [key for key in bars if key[4:] == symbol]
-                        if len(matches) != 1:
-                            continue
-                        symbol = matches[0]
-                    event_time = datetime.fromisoformat(item["event_time"])
-                    if symbol not in bars or symbol in rejected or not opens <= event_time:
-                        continue
-                    if not -1 <= item["lag_seconds"] <= MAX_QUOTE_AGE:
-                        if not flags["evaluated"] and item["kind"] == "trade" and event_time < closes:
-                            incomplete_tape.add(symbol)
-                        continue
-                    last_market_frame = received
-                    if flags["evaluated"]:
-                        if item["kind"] == "quote" and event_time >= closes and received <= flags["deadline"]:
-                            followup[symbol].append({"at": received.isoformat(), "bid": item["bid"], "ask": item["ask"]})
-                        elif item["kind"] == "trade" and event_time >= closes and received <= flags["deadline"]:
-                            slot = int((event_time - closes).total_seconds()) // BAR_SECONDS
-                            update_bar(after_bars[symbol], slot, event_time, item["price"], item["size"])
-                    elif received < closes and event_time < closes and item["kind"] == "trade":
-                        slot = int((event_time - opens).total_seconds()) // BAR_SECONDS
-                        update_bar(bars[symbol], slot, event_time, item["price"], item["size"])
-                    elif received < closes and event_time < closes and item["kind"] == "quote" and (
-                        symbol not in quotes or item["event_time"] >= quotes[symbol]["event_time"]
-                    ):
-                        quotes[symbol] = item
+                await consume(raw, datetime.now(KST))
 
-    async def rescue_us_premarket_books():
+    async def rescue_us_books():
+        # Prepare the existing KIS session before the verdict; repeated book reads
+        # must not wait for chart completion.
+        nonlocal us_rest_client
         from rest_fallback import overseas_quote, _client
         from us_premarket_books import recover
-        await asyncio.sleep(max(0, (closes-datetime.now(KST)).total_seconds()-45))
+        await asyncio.sleep(max(0,(closes-datetime.now(KST)).total_seconds()-45))
         try:
-            client = await asyncio.to_thread(_client)
+            us_rest_client = await asyncio.to_thread(_client)
         except (RuntimeError, requests.RequestException, ValueError, OSError):
             for c in symbols:
                 premarket_book_checks[c] = {"attempts":0,"last_result":"provider_unavailable"}
             return
-        await asyncio.sleep(max(0, (closes-datetime.now(KST)).total_seconds()-26))
+        await asyncio.sleep(max(0,(closes-datetime.now(KST)).total_seconds()-26))
         async def read(code):
-            return await asyncio.to_thread(overseas_quote,client,code[4:],code[1:4])
+            return await asyncio.to_thread(overseas_quote,us_rest_client,code[4:],code[1:4])
         await recover(symbols,closes,read,quotes,rest_quote_recovery,premarket_book_checks,
-                      lambda code: code not in rejected and code not in incomplete_tape
-                                   and {0,1,2,3}.issubset(bars[code]),
-                      lambda:datetime.now(KST))
-
-    async def rescue_us_books():
-        # Allow the streamed quote to win. Only patch a genuine gap in an
-        # otherwise collected tape, without extending the decision window.
-        from rest_fallback import fresh_quote, overseas_quote, _client
-        await asyncio.sleep(max(0, (closes - datetime.now(KST)).total_seconds() - 7))
-        sampled = datetime.now(KST)
-        targets = [code for code in symbols if code not in rejected and code not in incomplete_tape
-                   and set(bars[code]) == OPENING_SLOTS
-                   and not fresh_quote(quotes.get(code),sampled,MAX_QUOTE_AGE-5)][:6]
-        if not targets or sampled >= closes:
-            return
-        try:
-            client = await asyncio.to_thread(_client)
-        except (RuntimeError, requests.RequestException, ValueError):
-            return
-
-        async def fetch_book(code):
-            if datetime.now(KST) >= closes:
-                return
-            try:
-                quote = await asyncio.to_thread(overseas_quote,client,code[4:],code[1:4])
-            except (requests.RequestException,ValueError,TypeError,KeyError):
-                return
-            now = datetime.now(KST)
-            if now < closes and fresh_quote(quote,now,MAX_QUOTE_AGE):
-                rest_quote_recovery[code] = quote
-
-        await asyncio.gather(*(fetch_book(code) for code in targets))
+                      lambda code: code not in rejected, lambda:datetime.now(KST))
 
     async def capture_swing_books():
         from execution_quotes import swing_book
@@ -2821,7 +2817,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     swing_task = (asyncio.create_task(capture_swing_books())
                   if swing_pool and swing_entry.in_session(market,closes) else None)
     if market == "US":
-        recovery_task = asyncio.create_task(rescue_us_premarket_books() if us_premarket else rescue_us_books())
+        recovery_task = asyncio.create_task(rescue_us_books())
     else:
         recovery_task = None
     attempts = 0
@@ -2841,8 +2837,20 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
 
     if swing_task is not None and not swing_task.done():
         swing_task.cancel()
-    if recovery_task is not None and not recovery_task.done():
-        recovery_task.cancel()
+    if not flags["evaluated"] and market == "US":
+        await asyncio.sleep(max(0,(closes-datetime.now(KST)).total_seconds()))
+        from us_kis_recovery import GRACE
+        if datetime.now(KST) < closes+GRACE:
+            if flags["us_input_task"] is None:
+                rejected.update(symbol for _, symbol in pending)
+                await recover_us_inputs()
+            else:
+                await flags["us_input_task"]
+        else:
+            if flags["us_input_task"] is not None:
+                await flags["us_input_task"]
+            rejected.update(symbols)
+        flags["task"] = publish(rejected, "stream", datetime.now(KST) if us_rest_checks else closes)
     if not flags["evaluated"]:
         start_nxt_recovery()
         from rest_fallback import market_snapshot
@@ -2866,6 +2874,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             if nxt_retry_task is None:
                 raise RuntimeError(f"{market} 실시간·REST 모두 시세를 받지 못해 판정할 수 없습니다")
 
+    if recovery_task is not None and not recovery_task.done():
+        recovery_task.cancel()
     with samples_path.open("w", encoding="utf-8") as output:
         for symbol in symbols:
             if symbol in rejected or set(bars[symbol]) != OPENING_SLOTS:
@@ -3211,7 +3221,7 @@ NO_SIGNAL_REASONS = {
     "first_pullback_not_supported": "첫 눌림 지지 미확인",
     "pullback_entry_not_confirmed": "눌림 뒤 재상승 미확인",
     "subscription_failed": "실시간 시세 수신 실패",
-    "missing_pullback_bars": "완전한 시세 자료 부족",
+    "missing_pullback_bars": "체결봉 확인 안 됨",
     "missing_quote": "호가 미확인",
     "stale_quote": "최신 호가 미확인",
     "vwap_unverified": "거래량 가중평균가 미확인",
@@ -3253,6 +3263,10 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         line = ("자료 미확인으로 판정 보류" if only_data_gaps else
                 "새로 발송할 매수 신호 없음" if (counts or {}).get("buy_signal") else
                 "매수 조건 충족 없음" if details else "매수 판정 자료 없음")
+        if overseas and any(status in {"subscription_failed","missing_pullback_bars","missing_quote",
+                                      "stale_quote","vwap_unverified","historical_volume_unverified"}
+                            for status, _ in details):
+            line = "확정 매수 없음 · 일부 시세 확인 안 됨"
         lines = [f"🟡 {area} · {line}", label]
         if details:
             lines.append(f"감시 {sum(n for _, n in details)}종목 · " + " · ".join(
@@ -3977,7 +3991,7 @@ def main():
 
         if symbols:
             resistance = prior_resistance(entry_symbols, previous_session, overseas)
-            broker_us_volume = market in {"US-early", "US-late"} or (overseas and args.requested_now)
+            broker_us_volume = overseas
             history = (volume_history(entry_symbols, overseas)
                        if entry_symbols and market != "NXT" and not broker_us_volume else None)
             def refresh_companies():
@@ -4024,7 +4038,7 @@ def main():
                 us_premarket_volume.start_history(
                     entry_symbols, opens, calendar, previous_session, baseline,
                     sessions=VOLUME_BASELINE_SESSIONS, minimum=MIN_VOLUME_BASELINE_SESSIONS,
-                    **({"regular": True} if args.requested_now else {}))
+                    **({"regular": True} if market == "US-open" else {}))
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             swing_volume = baseline

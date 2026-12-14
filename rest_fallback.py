@@ -23,9 +23,9 @@ def _client():
     return Client()
 
 
-def _get(client, path, tr_id, params):
+def _get(client, path, tr_id, params, *, timeout=6):
     response = requests.get(BASE + path, headers={**client.headers, "tr_id": tr_id},
-                            params=params, timeout=6)
+                            params=params, timeout=timeout)
     if response.status_code != 200:
         return {}
     body = response.json()
@@ -175,11 +175,11 @@ def parse_overseas_quote(body, symbol, exchange, observed):
                if "event_time" in q else float("-inf"),default=None)
 
 
-def overseas_quote(client, symbol, exchange=None):
+def overseas_quote(client, symbol, exchange=None, *, timeout=6):
     untimed = None
     for code in ([exchange] if exchange else US_EXCHANGES):
         body = _get(client, "/uapi/overseas-price/v1/quotations/inquire-asking-price",
-                    "HHDFS76200100", {"AUTH": "", "EXCD": code, "SYMB": symbol})
+                    "HHDFS76200100", {"AUTH": "", "EXCD": code, "SYMB": symbol}, timeout=timeout)
         quote = parse_overseas_quote(body,symbol,code,datetime.now(KST))
         if fresh_quote(quote,datetime.now(KST)):
             return quote
