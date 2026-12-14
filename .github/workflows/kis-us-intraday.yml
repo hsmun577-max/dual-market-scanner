@@ -60,9 +60,8 @@ jobs:
         id: launch
         run: |
           if [[ "$REQUESTED_NOW" == true ]]; then
-            test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$WINDOW" = US-open &&
-              test "$SCANNER_AUTO_RECOVERY" != true && test "$GITHUB_RUN_ATTEMPT" = 1
-            if [[ $? -ne 0 ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$WINDOW" != US-open ||
+                  "$SCANNER_AUTO_RECOVERY" == true || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
               echo 'Fresh runs require first-attempt manual dispatch for US-open' >&2
               exit 1
             fi
