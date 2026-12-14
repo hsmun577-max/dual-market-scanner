@@ -77,7 +77,7 @@ def decision(rows, title, now, target):
     return "recover_missing_or_failed_run"
 
 
-def audit(now, *, get_runs, dispatch, enabled):
+def audit(now, *, get_runs, dispatch, enabled, clock=None):
     cache = {}
     results=[]
     for file,key,market,title,target in today_slots(now):
@@ -89,7 +89,10 @@ def audit(now, *, get_runs, dispatch, enabled):
                 cache[file]=get_runs(file,now-timedelta(hours=6))
             row["reason"]=decision(cache[file],title,now,target)
             if row["reason"]=="recover_missing_or_failed_run" and enabled:
-                row["dispatch_run"]=dispatch(file, {key:market,"automatic_recovery":True})
+                if (clock() if clock else now) > target-WITHHOLD_AFTER:
+                    row["reason"]="cutoff_elapsed_during_check"
+                else:
+                    row["dispatch_run"]=dispatch(file, {key:market,"automatic_recovery":True})
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             row["reason"]="github_api_unavailable"
             row["error_type"]=type(exc).__name__
@@ -107,7 +110,11 @@ def client(repo, token):
                        params={"branch":"main","per_page":50,"created":">="+after.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},timeout=12)
         if not r.ok:
             raise RuntimeError("workflow list unavailable")
-        return r.json()["workflow_runs"]
+        payload = r.json()
+        rows = payload["workflow_runs"]
+        if not isinstance(rows,list) or payload.get("total_count",len(rows)) > len(rows):
+            raise RuntimeError("incomplete workflow run listing")
+        return rows
     def dispatch(file, inputs):
         r=requests.post(api+file+"/dispatches",headers=headers,
                         json={"ref":"main","inputs":inputs},timeout=12)
@@ -123,7 +130,8 @@ def main():
     p.add_argument("--dry-run",action="store_true")
     args=p.parse_args()
     get,dispatch=client(os.environ["GITHUB_REPOSITORY"],os.environ["GH_TOKEN"])
-    results=audit(datetime.now(timezone.utc),get_runs=get,dispatch=dispatch,enabled=not args.dry_run)
+    results=audit(datetime.now(timezone.utc),get_runs=get,dispatch=dispatch,enabled=not args.dry_run,
+                  clock=lambda: datetime.now(timezone.utc))
     result={"checked_at":datetime.now(timezone.utc).isoformat(),"dry_run":args.dry_run,"results":results}
     Path("scanner-watchdog.json").write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result),flush=True)

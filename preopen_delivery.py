@@ -4,6 +4,8 @@ from datetime import datetime,timedelta,timezone
 import json
 import os
 from pathlib import Path
+from queue import Queue, Empty
+from threading import Thread
 import time
 from zoneinfo import ZoneInfo
 from delivery_policy import plan,delivery_status
@@ -42,6 +44,53 @@ def skip_delivery(market, now, reason, window=None):
                     suppressed_by_gate=True, reason=reason)
     dump("preopen-delivery.json", snapshot)
     print("PREOPEN_SKIPPED=" + reason, flush=True)
+
+
+def wait_until(target, *, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep):
+    while (left := (target-clock()).total_seconds()) > 0:
+        sleep(min(20,left))
+
+
+def prepare_optional(tasks, freeze, *, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep):
+    """Collect what finished before freeze; an enrichment cannot hold the delivery clock."""
+    inbox = Queue()
+
+    def worker(key, fn, start):
+        wait_until(start, clock=clock, sleep=sleep)
+        if clock() >= freeze:
+            return
+        try:
+            value, state = fn(), "ready"
+        except Exception as exc:
+            value, state = None, type(exc).__name__
+        inbox.put((key, clock(), value, state))
+
+    for key,(start,fn) in tasks.items():
+        if start < freeze and clock() < freeze:
+            Thread(target=worker,args=(key,fn,start),daemon=True,name="preopen-"+key).start()
+    wait_until(freeze,clock=clock,sleep=sleep)
+    checks = {key:"not_ready_before_deadline" for key in tasks}
+    prepared = {}
+    while True:
+        try:
+            key, received, value, state = inbox.get_nowait()
+        except Empty:
+            break
+        if received <= freeze:
+            checks[key] = state
+            if state == "ready":
+                prepared[key] = value
+    return prepared, checks
+
+
+def matching_opening_snapshot(snapshot, target, previous_session):
+    from kr_opening_context import timestamp
+    from kr_premarket import session_of
+    checked = timestamp((snapshot or {}).get("checked_at"))
+    return bool(checked and timedelta(0) < target-checked <= timedelta(minutes=8)
+                and session_of(checked) == "nxt_premarket"
+                and snapshot.get("previous_session") == previous_session
+                and int(snapshot.get("covered") or 0) > 0)
 
 
 def main():
@@ -105,72 +154,68 @@ def main():
     import bearish_watch
     bearish_watch.attach(report, previous_session if market == "US" else None)
     report['preopen_session']=window['session_date']
-    if args.market == 'KRX':
-        try:
-            from kr_opening_context import collect
-            report['kr_opening_context'] = collect(report, previous_session, datetime.now(timezone.utc))
-        except Exception as exc:
-            report['kr_opening_context'] = dict(error=type(exc).__name__)
-            print('NXT opening context unavailable: ' + type(exc).__name__, flush=True)
     evaluate_preopen(report,previous_session,datetime.now(timezone.utc))
-    # 미국 장전 요약: 차트 게이트와 무관한 장전 사전 시그널을 발송 전에 준비한다.
-    # 발송 창(개장 10분 전 ±2분) 안에서 외부 조회를 하지 않도록 미리 만들어 둔다.
-    if market=='US':
-        try:
-            from premarket_signals import attach as attach_premarket
-            watch=attach_premarket(report,datetime.now(timezone.utc))
-            print('PREMARKET_WATCH='+json.dumps(dict(
-                items=len(watch.get('items') or []),quotes_seen=watch.get('quotes_seen'),
-                news_seen=watch.get('news_seen'),error=watch.get('error')),ensure_ascii=False),flush=True)
-        except Exception as exc:  # 장전 감시 실패가 장전 알림 자체를 막지 않는다
-            report['premarket_watch']=dict(items=[],error=type(exc).__name__)
-            print('Premarket watch unavailable: '+type(exc).__name__,flush=True)
-    else:
-        # 국내 장전 사전 시그널: NXT 장전(08:00~09:00)·시간외 시세와 촉매·간밤 미국 연동을
-        # 매수 판정과 분리해 미리 만든다. NXT 단계(07:50 발송)는 개장 전이라 시세가 없고,
-        # KRX 단계(08:50 발송)는 08:00부터 쌓인 NXT 체결가를 본다.
-        try:
-            from kr_premarket import attach as attach_kr_premarket
-            kr_watch=attach_kr_premarket(report,datetime.now(timezone.utc),us_rows=overnight_us_themes)
-            print('KR_PREMARKET_WATCH='+json.dumps(dict(
-                items=len(kr_watch.get('items') or []),session=kr_watch.get('session'),
-                quotes_seen=kr_watch.get('quotes_seen'),news_seen=kr_watch.get('news_seen'),
-                rejected=kr_watch.get('rejected'),error=kr_watch.get('error')),ensure_ascii=False),flush=True)
-        except Exception as exc:  # 장전 감시 실패가 장전 알림 자체를 막지 않는다
-            report['kr_premarket_watch']=dict(items=[],error=type(exc).__name__)
-            print('Domestic premarket watch unavailable: '+type(exc).__name__,flush=True)
-    dump('preopen-analysis.json',report)
     print('PREOPEN_BUY_EVALUATION='+json.dumps(report['buy_evaluation'],ensure_ascii=False),flush=True)
-    if market=='KR':
-        try:
-            import exchange_calendars
+    # Optional network checks finish before the send, never inside its two-minute window.
+    import asset_regime
+    context = asset_regime.headlines_from_report(report)
+    previous_regime = report.get('asset_regime')
+    def collect_market():
+        previous = previous_regime if previous_regime is not None else asset_regime.load_previous()
+        return asset_regime.assess(previous=previous, context=context)
+
+    def collect_exits():
+        extra = {}
+        attach_exit_watch(extra,market,args.market)
+        return extra
+
+    now = datetime.now(timezone.utc)
+    tasks = {'asset_regime': (now, collect_market), 'exit_watch': (now, collect_exits)}
+    def collect_premarket():
+        # The watch adds context only. Its provider lookup may exceed the send deadline.
+        copy = dict(report)
+        if market == 'US':
+            from premarket_signals import attach
+            return attach(copy,datetime.now(timezone.utc))
+        from kr_premarket import attach
+        return attach(copy,datetime.now(timezone.utc),us_rows=overnight_us_themes)
+
+    tasks['premarket_watch'] = (now, collect_premarket)
+    if market == 'KR':
+        def collect_industry():
             from industry_flow import snapshot,format_report
-            cal=exchange_calendars.get_calendar('XKRX')
-            previous=cal.previous_session(window['session_date']).strftime('%Y%m%d')
-            data=snapshot(previous)
-            if data['rows']:
-                report['sector_header_override']=format_report(data).split('\n')
-        except Exception as exc:
-            print('Industry investor data unavailable: '+type(exc).__name__,flush=True)
-    # 보유·매도 감시: 직전 세션 계획의 진입가를 기준으로 +6% · 트레일링 · 손절 · 5거래일 만기를
-    # 본다.
-    attach_exit_watch(report,market,args.market)
-    while datetime.now(timezone.utc)<target:
-        time.sleep(min(20,max(0,(target-datetime.now(timezone.utc)).total_seconds())))
+            data = snapshot(previous_session.replace('-',''))
+            return format_report(data).split('\n') if data.get('rows') else []
+        tasks['industry'] = (now, collect_industry)
+    if args.market == 'KRX':
+        from kr_opening_context import collect
+        tasks['nxt_peers'] = (max(now,target-timedelta(minutes=6)),
+                             lambda: collect(report,previous_session,datetime.now(timezone.utc)))
+    prepared, checks = prepare_optional(tasks,target-timedelta(seconds=12))
+    if prepared.get('asset_regime'):
+        report['asset_regime'] = prepared['asset_regime']
+    if prepared.get('exit_watch'):
+        report.update(prepared['exit_watch'])
+    if prepared.get('premarket_watch'):
+        report['premarket_watch' if market == 'US' else 'kr_premarket_watch'] = prepared['premarket_watch']
+    if prepared.get('industry'):
+        report['sector_header_override'] = prepared['industry']
+    if matching_opening_snapshot(prepared.get('nxt_peers'),target,previous_session):
+        report['kr_opening_context'] = prepared['nxt_peers']
+    report['preopen_input_checks'] = checks
+    # No price/provider network calls on the send path after this reevaluation.
+    if datetime.now(timezone.utc) < deadline:
+        evaluate_preopen(report,previous_session,datetime.now(timezone.utc))
+    wait_until(target)
     allowed,reason=delivery_status(args.market,datetime.now(timezone.utc))
     os.environ['DELIVERY_MARKET']=args.market
-    delivery=dict(sent=False,parts_sent=0,suppressed_by_gate=False,reason=reason)
+    delivery=dict(sent=False,parts_sent=0,suppressed_by_gate=not allowed,reason=reason)
     if allowed:
-        # 알림 최상단용 자산군 흐름·시장 분위기. 직전 스캔이 저장해 둔 블록이 있으면 그것과
-        # 비교해 '흐름 변화'를 만들고, 조회 실패는 알림을 막지 않는다.
         try:
-            import asset_regime
-            asset_regime.attach(report,previous=report.get('asset_regime'))
-        except Exception as exc:
-            print('Asset regime unavailable: '+type(exc).__name__,flush=True)
-        evaluate_preopen(report,previous_session,datetime.now(timezone.utc))
-        dump('preopen-analysis.json',report,indent=None)
-        delivery=scanner.send_telegram_summary(report,brief=True)
+            delivery=scanner.send_telegram_summary(report,brief=True)
+        except RuntimeError as exc:
+            delivery.update(getattr(exc,'delivery',{}))
+            delivery.update(reason='telegram_acceptance_unconfirmed',error_type=type(exc).__name__)
         if delivery.get('sent'):
             import exit_watch
             state=report.setdefault('exit_watch_state',dict(positions=[],sent_exits={}))
@@ -184,11 +229,19 @@ def main():
                 sent=bool(delivery.get('sent')),parts_sent=delivery.get('parts_sent',0),
                 suppressed_by_gate=bool(delivery.get('suppressed_by_gate')),
                 reason=delivery.get('reason') or reason,
+                preopen_input_checks=checks,
                 premarket_signals=len((report.get('premarket_watch') or {}).get('items') or []),
                 kr_premarket_signals=len((report.get('kr_premarket_watch') or {}).get('items') or []),
                 urgent_issues=sum(len(rows) for rows in (report.get('urgent_issues') or {}).values()))
     dump('preopen-delivery.json',result)
     print('PREOPEN_DELIVERY='+json.dumps(result,ensure_ascii=False),flush=True)
+    if prepared.get('asset_regime'):
+        try:
+            asset_regime.save_state(prepared['asset_regime'])
+        except (OSError,ValueError,TypeError):
+            print('Asset regime state not saved',flush=True)
+    if result['reason'] == 'telegram_acceptance_unconfirmed':
+        raise SystemExit('Telegram acceptance unconfirmed; no automatic resend')
 
 
 if __name__=='__main__': main()

@@ -54,7 +54,8 @@ KST = ZoneInfo('Asia/Seoul')
 # 정규장 개장. 이 뒤에 모은 '장전' 감시는 이미 지난 창문이라 메시지에 싣지 않는다.
 REGULAR_OPEN = time(9, 0)
 # NXT 세션(한국 시간). 장전 08:00~09:00, 시간외 15:30~20:00.
-NXT_SESSIONS = (('nxt_premarket', time(8, 0), time(9, 0)), ('nxt_after_hours', time(15, 30), time(20, 0)))
+# Official NXT execution hours, not the earlier after-market order intake.
+NXT_SESSIONS = (('nxt_premarket', time(8, 0), time(8, 50)), ('nxt_after_hours', time(15, 40), time(20, 0)))
 SESSION_LABELS = {'nxt_premarket': 'NXT 장전', 'nxt_after_hours': 'NXT 시간외'}
 
 # 한국 종목 뉴스는 이미 종목명으로 걸러진 기사만 온다(`issuer_news`). 그중 촉매인 문장만 고른다.
@@ -127,7 +128,15 @@ def session_of(now):
     local = now.astimezone(KST)
     if local.weekday() >= 5:
         return None
+    from delivery_policy import OVERRIDES
+    special = OVERRIDES.get(local.date().isoformat(), {})
     for name, opens, closes in NXT_SESSIONS:
+        if name == 'nxt_premarket' and 'NXT' in special and special['NXT'] is None:
+            continue
+        if name == 'nxt_after_hours' and 'KRX' in special:
+            krx_open = time.fromisoformat(special['KRX'])
+            opens = (datetime.combine(local.date(), opens) + (datetime.combine(local.date(), krx_open)
+                     - datetime.combine(local.date(), REGULAR_OPEN))).time()
         if opens <= local.time() < closes:
             return name
     return None
@@ -144,7 +153,7 @@ def premarket_run(now=None):
 def include_block(watch):
     """이 감시 결과를 메시지에 실을지.
 
-    장전 실행(08:00~09:00 NXT, 또는 개장 전 실행)에서 모은 것만 싣는다. 정규장 장중 스캔은
+    장전 실행(08:00~08:50 NXT, 또는 개장 전 실행)에서 모은 것만 싣는다. 정규장 장중 스캔은
     이미 지난 장전 창문을 다시 보여 주는 것이고, 그때는 시세도 '장전'이라 부를 수 없다
     (2026-11-24 12:34 발송의 '장전 시세 미확인' 다섯 줄).
     """
@@ -315,7 +324,7 @@ def _inquire(client, code, market_div='NX'):
     return body.get('output') or {}
 
 
-def _default_quotes(codes, now, previous=None):
+def _default_quotes(codes, now, previous=None, *, clock=None):
     """KIS NXT 현재가로 장전 시세를 만든다. 세션 밖이면 조회하지 않는다.
 
     한 종목의 시세 오류·실패가 감시 전체를 막지 않도록 종목마다 담는다. 오류는 그 종목의
@@ -327,11 +336,21 @@ def _default_quotes(codes, now, previous=None):
     from industry_flow import Client
     client = Client()
     today = now.astimezone(KST).date()
-    observed = now.astimezone(KST).isoformat()
+    clock = clock or (lambda: datetime.now(KST))
     quotes = {}
     for code in codes:
+        stamp = clock().astimezone(KST)
+        if stamp.date() != today or session_of(stamp) != session:
+            break
+        observed = stamp.isoformat()
         try:
-            quote = quote_from_output(_inquire(client, code), _base_close(previous, code, today))
+            output = _inquire(client, code)
+            stamp = clock().astimezone(KST)
+            if stamp.date() != today or session_of(stamp) != session:
+                quotes[code] = dict(error='outside_trade_session', session=session, observed_at=stamp.isoformat())
+                break
+            observed = stamp.isoformat()
+            quote = quote_from_output(output, _base_close(previous, code, today))
         except price_sanity.PriceError as exc:
             quotes[code] = dict(error=exc.reason, session=session, observed_at=observed)
             continue
