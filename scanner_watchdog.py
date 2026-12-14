@@ -13,6 +13,10 @@ NY = ZoneInfo("America/New_York")
 QUEUE_AGE = timedelta(minutes=22)
 CHECK_LEAD = timedelta(minutes=85)
 WITHHOLD_AFTER = timedelta(minutes=12)
+# An independent new US regular-session window after the opening is missed.
+FRESH_AFTER = timedelta(minutes=15)
+FRESH_UNTIL = timedelta(minutes=120)
+FRESH_SUFFIX = "[fresh regular session]"
 ACTIVE = {"in_progress","waiting","requested"}
 KR = {"NXT","KRX","KRX-leaders","KRX-afternoon"}
 US = {"US-early","US-late","US-open"}
@@ -77,22 +81,49 @@ def decision(rows, title, now, target):
     return "recover_missing_or_failed_run"
 
 
+def fresh_regular_reason(rows, title, now, target):
+    """Only replace an absent open run; even a failed attempt needs explicit review."""
+    for row in rows:
+        name = " ".join((row.get("display_title") or "").split())
+        if name not in {title, title+" [recovery]", title+" "+FRESH_SUFFIX}:
+            continue
+        try:
+            started = datetime.fromisoformat(row["created_at"])
+            if started.utcoffset() is not None and target-timedelta(hours=5) <= started <= now:
+                return "regular_attempt_already_exists"
+        except (KeyError,TypeError,ValueError):
+            continue
+    return "recover_fresh_regular_session"
+
+
+
 def audit(now, *, get_runs, dispatch, enabled, clock=None):
     cache = {}
     results=[]
     for file,key,market,title,target in today_slots(now):
-        if not target-CHECK_LEAD<=now<=target-WITHHOLD_AFTER:
+        scheduled = target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER
+        fresh = market=="US-open" and target+FRESH_AFTER <= now <= target+FRESH_UNTIL
+        if not (scheduled or fresh):
             continue
-        row={"workflow":file,"window":market,"target":target.isoformat()}
+        row={"workflow":file,"window":market,"target":target.isoformat(),
+             "recovery_lane":"fresh_regular_session" if fresh else "before_opening"}
         try:
             if file not in cache:
-                cache[file]=get_runs(file,now-timedelta(hours=6))
-            row["reason"]=decision(cache[file],title,now,target)
-            if row["reason"]=="recover_missing_or_failed_run" and enabled:
-                if (clock() if clock else now) > target-WITHHOLD_AFTER:
-                    row["reason"]="cutoff_elapsed_during_check"
-                else:
-                    row["dispatch_run"]=dispatch(file, {key:market,"automatic_recovery":True})
+                cache[file]=get_runs(file,now-timedelta(hours=7))
+            if fresh:
+                row["reason"]=fresh_regular_reason(cache[file],title,now,target)
+                if row["reason"]=="recover_fresh_regular_session" and enabled:
+                    if (clock() if clock else now)+timedelta(minutes=1) > target+FRESH_UNTIL:
+                        row["reason"]="cutoff_elapsed_during_check"
+                    else:
+                        row["dispatch_run"]=dispatch(file,{key:market,"requested_now":True})
+            else:
+                row["reason"]=decision(cache[file],title,now,target)
+                if row["reason"]=="recover_missing_or_failed_run" and enabled:
+                    if (clock() if clock else now) > target-WITHHOLD_AFTER:
+                        row["reason"]="cutoff_elapsed_during_check"
+                    else:
+                        row["dispatch_run"]=dispatch(file, {key:market,"automatic_recovery":True})
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             row["reason"]="github_api_unavailable"
             row["error_type"]=type(exc).__name__

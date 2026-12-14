@@ -80,3 +80,22 @@ def test_slow_listing_cannot_dispatch_after_real_cutoff():
                    clock=lambda:TARGET-timedelta(minutes=11))
     assert rows[0]["reason"]=="cutoff_elapsed_during_check"
     send.assert_not_called()
+
+
+def test_delayed_watchdog_uses_a_fresh_regular_window_not_a_stale_open():
+    target=datetime.fromisoformat("2026-12-14T09:30:00-05:00")
+    now=target+timedelta(minutes=33)
+    slot=("kis-us-intraday.yml","window","US-open","US premarket US-open",target)
+    send=Mock(return_value="accepted")
+    with patch("scanner_watchdog.today_slots",return_value=[slot]):
+        checks=audit(now,get_runs=lambda *a:[],dispatch=send,enabled=True)
+        assert checks[0]["reason"]=="recover_fresh_regular_session"
+        send.assert_called_once_with(slot[0],{"window":"US-open","requested_now":True})
+        send.reset_mock()
+        for name in [slot[3], slot[3]+" [recovery]",slot[3]+"  [fresh regular session]"]:
+            rows=[sample(name,status="completed",created=now-timedelta(minutes=3))]
+            checks=audit(now,get_runs=lambda *a:rows,dispatch=send,enabled=True)
+            assert checks[0]["reason"]=="regular_attempt_already_exists"
+        assert not audit(target+timedelta(minutes=121),get_runs=lambda *a:[],dispatch=send,enabled=True)
+        assert not audit(target+timedelta(minutes=10),get_runs=lambda *a:[],dispatch=send,enabled=True)
+        send.assert_not_called()
