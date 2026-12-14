@@ -69,12 +69,16 @@ jobs:
         run: pip install -r requirements.txt 'exchange-calendars>=4.8,<5' 'websockets>=14,<18'
       - name: Restore full issuer exposure index
         if: steps.launch.outputs.ready == 'true'
+        timeout-minutes: 3
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: python profile_universe.py --restore
 
       - name: Restore latest completed-session theme context
         if: steps.launch.outputs.ready == 'true' && env.WINDOW != 'check'
+        timeout-minutes: 3
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -93,14 +97,16 @@ jobs:
         if: env.WINDOW == 'check'
         run: python kis_intraday.py --help
       - name: Load same-day 04:15 candidates
-        if: env.WINDOW == 'US-late'
+        if: steps.launch.outputs.ready == 'true' && env.WINDOW == 'US-late'
+        timeout-minutes: 2
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           today=$(TZ=America/New_York date +%F)
           first_run=$(gh run list --workflow kis-us-intraday.yml --branch main --status success \
             --limit 20 --json databaseId,displayTitle,createdAt \
-            --jq ".[] | select(.displayTitle == \"US premarket US-early\" and (.createdAt | startswith(\"$today\"))) | .databaseId" | head -n 1)
+            --jq "[.[] | select((.displayTitle | startswith(\"US premarket US-early\")) and (.createdAt | startswith(\"$today\")))][0].databaseId // empty")
           if [[ -n "$first_run" ]]; then
             gh run download "$first_run" --name us-early-candidates || echo '04:15 snapshot unavailable'
           fi

@@ -151,7 +151,7 @@ def collection_window(market, scheduled, intraday_leaders=False):
 
 
 
-def record_us_open_status(state, at, scheduled, *, collection_at=None, **extra):
+def record_us_open_status(state, at, scheduled, *, collection_at=None, window="US-open", **extra):
     """Audit the opening clock, without prices or broker credentials."""
     result = dict(status=state, checked_at=at.isoformat(), scheduled_open=scheduled.isoformat(),
                   session=scheduled.date().isoformat(), **extra)
@@ -159,8 +159,8 @@ def record_us_open_status(state, at, scheduled, *, collection_at=None, **extra):
         result.update(collection_start=collection_at.isoformat(),
                       window='opening' if collection_at == scheduled else 'shifted',
                       decision_at=(collection_at+timedelta(minutes=DECISION_MINUTES)).isoformat())
-    dump(Path("US-open-scan-status.json"), result)
-    print("US_OPEN_STATUS=" + json.dumps(result, ensure_ascii=False), flush=True)
+    dump(Path(f"{window}-scan-status.json"), result)
+    print(window.upper().replace("-", "_") + "_STATUS=" + json.dumps(result, ensure_ascii=False), flush=True)
     return result
 
 
@@ -1889,6 +1889,7 @@ def entry_gate_audit(bars,quote,at,baseline,context):
     stamp=swing_entry.stamp((quote or {}).get("event_time"))
     ratio=bars[2]["volume"]/baseline if bars_ready and valid_volume_baseline(baseline) else None
     return dict(complete_bars=bool(bars_ready),same_slot_baseline=valid_volume_baseline(baseline),
+                opening_resistance=max(bars[0]["high"],bars[1]["high"]) if bars_ready else None,
                 quote_age_ok=stamp is not None and timedelta(0)<=at-stamp<=timedelta(seconds=MAX_QUOTE_AGE),
                 spread_ok=(0<quote["bid"]<=quote["ask"] and quote["spread_pct"]<=MAX_SPREAD_PCT) if quote else None,
                 slot_3_break=bars[2]["close"]>max(bars[0]["high"],bars[1]["high"]) if bars_ready else None,
@@ -2547,7 +2548,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
               "theme_observations": theme_observations, **coverage}, indent=2)
         return dict(candidates=candidates, decisions=decisions, counts=counts,
                     composite_scores=composite_scores, source=source, decision_at=decision_at,
-                    trigger_observations=live_observations, swing_live_themes=coverage.get("swing_live_themes"),
+                    trigger_observations=live_observations, entry_gates=coverage["entry_gates"],
+                    swing_live_themes=coverage.get("swing_live_themes"),
                     catalyst_watch=coverage.get("catalyst_volume_watch"))
 
     def start_nxt_recovery():
@@ -3317,9 +3319,74 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
     return today_buy.mark_text("\n".join(lines), today_buy.signals(shown))
 
 
+WATCH_NEXT = {
+    "no_confirmed_breakout": "일반 돌파형은 동시간 거래량 2배와 초반 고점 돌파 후 지지",
+    "vwap_not_recovered": "거래량 가중평균가 회복 후 지지, 또는 돌파한 저항선 지지",
+    "first_pullback_not_supported": "첫 눌림에서 지지 확인",
+    "pullback_entry_not_confirmed": "지지 유지·재상승과 진입 상한 안의 호가 확인",
+    "breakout_hold_not_confirmed": "돌파한 저항선 지지와 진입 상한 안의 호가 확인",
+    "prebreak_check_only": "돌파 전 전략으로 지지·수급 회복, 최신 호가와 비용 반영 손익비 확인",
+    "insufficient_expected_reward": "비용 포함 목표·손절 거리로 전략별 최소 손익비 충족",
+    "theme_prior_high_not_held": "전고점 지지와 진입 상한 안의 호가 확인",
+    "theme_prior_high_unverified": "직전 거래일까지의 전고점 확인 후 지지 확인",
+    "missing_quote": "최신 매수·매도 호가부터 재확인",
+    "stale_quote": "최신 매수·매도 호가부터 재확인",
+    "wide_spread": "호가 간격 기준 충족 후 재판정",
+    "subscription_failed": "실시간 체결·호가 수신 복구 후 재판정",
+    "missing_pullback_bars": "필요한 거래 구간의 체결·거래대금 수신 후 재판정",
+    "vwap_unverified": "실제 체결·거래대금으로 평균가 확인",
+    "historical_volume_unverified": "같은 장·같은 시간의 과거 거래량 확보 후 재판정",
+    "event_risk": "악재·일정 위험이 해소된 뒤 재판정",
+    "buy_signal": "다음 판정에서 최신 호가·진입가 재확인",
+    "prebreak_starter": "다음 판정에서 최신 호가·진입가 재확인",
+}
+
+
+def named_watch_lines(market, decisions, audits, companies, catalysts, triggers, excluded):
+    """Explain actual per-symbol outcomes; this renderer never promotes an observation."""
+    overseas = market.startswith("US")
+    catalysts, triggers, audits = catalysts or {}, triggers or {}, audits or {}
+    watch = []
+    for code in dict.fromkeys([*catalysts, *triggers, *(decisions or {})]):
+        if code in excluded:
+            continue
+        catalyst, trigger = catalysts.get(code) or {}, triggers.get(code) or {}
+        status = (decisions or {}).get(code)
+        audit = audits.get(code) or {}
+        ticker = code[4:] if overseas else code
+        name = (catalyst.get("name") or trigger.get("name")
+                or intraday_instrument(code, overseas, (companies or {}).get(code))["name"])
+        basis = ([f"{catalyst['why']} · 동시간 거래량 {catalyst['volume_ratio']:.2f}배"]
+                 if "volume_ratio" in catalyst else list(trigger.get("tags") or []))
+        reason = {
+            "prebreak_check_only": "돌파 전 별도 평가에서 진입 미확정",
+            "buy_signal": "이번 메시지에서 새 매수로 미발송",
+            "prebreak_starter": "이번 메시지에서 새 매수로 미발송",
+            "wide_spread": "호가 간격 기준 미충족",
+            "breakout_hold_not_confirmed": "돌파 후 지지 또는 진입가 미충족",
+        }.get(status, NO_SIGNAL_REASONS.get(status, "별도 매수 판정 미확인"))
+        if status == "no_confirmed_breakout":
+            checks = []
+            if audit.get("slot_3_break") is False:
+                checks.append("초반 고점 미돌파")
+            ratio = audit.get("same_slot_volume")
+            if ratio is not None and audit.get("slot_3_volume_2x") is False:
+                checks.append(f"돌파 구간 거래량 {ratio:.2f}배(기준 2배)")
+            if checks:
+                reason = " · ".join(checks)
+        next_check = WATCH_NEXT.get(status, "해당 전략의 진입·위험 기준을 충족하는지 재판정")
+        level = audit.get("opening_resistance")
+        if status == "no_confirmed_breakout" and valid_volume_baseline(level):
+            price = f"${level:,.2f}" if overseas else f"{level:,.0f}원"
+            next_check = next_check.replace("초반 고점", f"초반 고점 {price}")
+        label = f"{name} ({ticker})" if name != ticker else ticker
+        watch.extend([f"• {label} · " + " · ".join([*basis, reason]), f"  매수 재판정: {next_check}"])
+    return watch
+
+
 def notify(market, candidates, closes, token, chat_id, companies=None, sectors=None,
            mode="intraday", themes=None, urgent=None, premarket=None, kr_premarket=None,
-           regime=None, counts=None, us_discovery=None, trigger_observations=None, tracked=None, catalyst_watch=None):
+           regime=None, counts=None, us_discovery=None, trigger_observations=None, tracked=None, catalyst_watch=None, watch_decisions=None, watch_audit=None):
     """Send a decision alert under the gate that belongs to its own stage.
 
     ``mode='preopen'`` keeps the plan window (ten minutes before an opening ±2 minutes).
@@ -3352,13 +3419,20 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
     def rendered(expired=False):
         decision = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
         ready = {row[0] for row in confirmed_intraday_rows(candidates, companies or {})} if not expired else set()
-        watch = catalyst_volume_watch.lines(catalyst_watch,ready)
-        distinct = {code:item for code,item in (trigger_observations or {}).items()
-                    if code not in (catalyst_watch or {}).get("rows",{})}
-        if distinct:
-            combined = trigger_watch.live_summary(decision,distinct,ready)
-            decision, _, extra = combined.partition("\n\n🔎 종목 포착 · 이번 감시 구간 · 매수 아님")
-            watch += extra.strip().splitlines()
+        if watch_decisions is not None:
+            catalyst_rows = (catalyst_watch or {}).get("rows") or {}
+            watch = named_watch_lines(market, watch_decisions, watch_audit, companies, catalyst_rows,
+                                      trigger_observations, ready)
+            if watch:
+                watch.insert(0, "관찰 대상 · 매수 신호 아님")
+        else:
+            watch = catalyst_volume_watch.lines(catalyst_watch,ready)
+            distinct = {code:item for code,item in (trigger_observations or {}).items()
+                        if code not in (catalyst_watch or {}).get("rows",{})}
+            if distinct:
+                combined = trigger_watch.live_summary(decision,distinct,ready)
+                decision, _, extra = combined.partition("\n\n🔎 종목 포착 · 이번 감시 구간 · 매수 아님")
+                watch += extra.strip().splitlines()
         summary = ""
         if us_discovery is not None:
             venues = us_discovery.get("venues") or {}
@@ -3393,10 +3467,19 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
                 timeout=10, allow_redirects=False,
             )
             if response.status_code != 200:
+                result["reason"] = f"telegram_http_{response.status_code}"
                 raise RuntimeError(f"Telegram 발송 실패 (HTTP {response.status_code})")
             if response.json().get("ok") is not True:
+                result["reason"] = "telegram_not_accepted"
                 raise RuntimeError("Telegram이 발송을 확인하지 않았습니다")
-        except (requests.RequestException, ValueError, AttributeError):
+        except (requests.RequestException, ValueError, AttributeError, RuntimeError) as exc:
+            result["delivery_state"] = "partial" if result["parts_sent"] else "not_confirmed"
+            if not isinstance(exc,RuntimeError):
+                result["reason"] = "telegram_response_unconfirmed"
+            if mode == "intraday":
+                dump(Path(f"{market}-delivery.json"), result)
+            if isinstance(exc,RuntimeError):
+                raise
             raise RuntimeError("Telegram 발송 응답 오류") from None
         result["parts_sent"] += 1
         print(f"Telegram sent: {market} intraday candidates (part {result['parts_sent']})")
@@ -3444,11 +3527,19 @@ def filter_us_updates(candidates, today, path):
     if not path.is_file():
         print("04:15 비교 결과 없음: 이번 후보를 첫 관찰로 처리합니다")
         return candidates
-    early = json.loads(path.read_text(encoding="utf-8"))
-    if early["date"] != today:
+    try:
+        early = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(early,dict) or early.get("actionable_sent") is not True:
+            return candidates
+        earlier = {row[0]: row for row in early["candidates"]
+                   if isinstance(row,list) and len(row)>=5 and isinstance(row[0],str)
+                   and row[4] is not None and valid_volume_baseline(row[1]) and valid_volume_baseline(row[3])}
+    except (OSError, ValueError, KeyError, TypeError):
+        print("04:15 비교 파일 사용 불가: 이번 후보를 첫 관찰로 처리합니다")
+        return candidates
+    if early.get("date") != today:
         print("04:15 비교 결과 거래일 불일치: 이번 후보를 첫 관찰로 처리합니다")
         return candidates
-    earlier = {row[0]: row for row in early["candidates"]}
     return [
         row for row in candidates
         if row[0] not in earlier
@@ -3549,8 +3640,8 @@ def main():
     scheduled_open = opens
     earliest, latest = collection_window(market, opens, args.intraday_leaders)
     if not earliest <= now <= latest:
-        if market == 'US-open':
-            record_us_open_status('not_evaluated', now, scheduled_open,
+        if overseas:
+            record_us_open_status('not_evaluated', now, scheduled_open,window=market,
                                   reason='late_start' if now > latest else 'early_start')
         raise SystemExit(f"수집 창을 놓쳤거나 너무 이릅니다. 현재 {now.isoformat()}, 목표 {opens.isoformat()}")
 
@@ -3558,12 +3649,12 @@ def main():
         "KIS_APP_KEY", "KIS_APP_SECRET", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
     )]
     if not all(keys):
-        if market == 'US-open':
-            record_us_open_status('not_evaluated', now, scheduled_open, reason='configuration_unavailable')
+        if overseas:
+            record_us_open_status('not_evaluated', now, scheduled_open,window=market, reason='configuration_unavailable')
         raise SystemExit("KIS 및 Telegram 비밀값 4개를 설정하세요")
     app_key, app_secret, token, chat_id = keys
-    if market == 'US-open':
-        record_us_open_status('preparing', now, scheduled_open)
+    if overseas:
+        record_us_open_status('preparing', now, scheduled_open,window=market)
     snapshot = Path("us-early-candidates.json")
     try:
         if overseas:
@@ -3616,6 +3707,8 @@ def main():
             if not symbols:
                 us_discovery['stream_status'] = 'no_qualified_movers' if us_ranked else 'ranking_unavailable'
             dump(Path(f"{market}-discovery.json"), us_discovery)
+            record_us_open_status("ranked", datetime.now(local_zone), scheduled_open,window=market,
+                                  ranked=len(us_ranked),subscribed=len(symbols))
             print("US_DISCOVERY=" + json.dumps({key:value for key,value in us_discovery.items()
                                                if key != "rows"}, ensure_ascii=False), flush=True)
         else:
@@ -3826,9 +3919,7 @@ def main():
         def publish(candidates, diagnostics=None):
             diagnostics = diagnostics or {}
             decision_at = diagnostics.get("decision_at") or opens + timedelta(minutes=DECISION_MINUTES)
-            if market == "US-early":
-                dump(snapshot, {"date": today, "candidates": [list(row) for row in candidates[:5]]})
-            elif market == "US-late":
+            if market == "US-late":
                 candidates = filter_us_updates(candidates, today, snapshot)
             # Reference news/quotes must never delay the live signal. Full reasons and company
             # context remain in decision artifacts; this message is deliberately kept short.
@@ -3845,19 +3936,24 @@ def main():
                     if reading:
                         company["premarket_context"] = reading
             if diagnostics and (candidates or live_observations or catalyst_volume_watch.lines(catalyst_watch)
-                                or not args.intraday_leaders or args.requested_now):
+                                or diagnostics.get("decisions") or not args.intraday_leaders or args.requested_now):
                 if market=="NXT" and not swing_entry.in_session("NXT",decision_at):
                     candidates=[]
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
                                   counts=diagnostics.get("counts"), themes=themes or None,
                                   regime=sector_snapshot.get("regime"), tracked=tracking_snapshot,
-                                  catalyst_watch=catalyst_watch,
+                                  catalyst_watch=catalyst_watch,watch_decisions=diagnostics.get("decisions"),
+                                  watch_audit=diagnostics.get("entry_gates"),
                                   **({"us_discovery": us_discovery} if us_discovery else {}),
                                   **({"trigger_observations": live_observations} if live_observations else {}))
             else:
                 delivery = {"market": market, "decision_at": decision_at.isoformat(), "sent": False,
                             "reason": "no_watch_symbols" if not symbols else "no_new_candidate"}
                 print(f"{market} 장중 알림 미전송: {delivery['reason']}", flush=True)
+            if market == "US-early":
+                sent = bool(delivery.get("sent") and delivery.get("actionable_buys"))
+                rows = confirmed_intraday_rows(candidates, companies)[:5] if sent else []
+                dump(snapshot, {"date": today, "actionable_sent": sent, "candidates": [list(row) for row in rows]})
             if rotation.get("status")=="checked":
                 delivery["rotation_session"] = rotation["session"]
                 delivery["rotation_checked_companies"] = sum(bool(c.get("theme_rotation")) for c in companies.values())
@@ -3960,9 +4056,9 @@ def main():
                                  prebreak_hours),
                            kwargs={"now":lambda: datetime.now(local_zone),"wait":sleep},
                            daemon=True,name="prebreak-hour-recovery").start()
-            if market == 'US-open':
+            if overseas:
                 record_us_open_status('collector_started', datetime.now(local_zone), scheduled_open,
-                                      collection_at=opens, subscribed=len(symbols))
+                                      window=market, collection_at=opens, subscribed=len(symbols))
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, followup_minutes=0 if args.requested_now else 30, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
                                 swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume,
@@ -3973,9 +4069,8 @@ def main():
         else:
             print(f"{market} 감시 후보 없음")
             if overseas:
-                if market == 'US-open':
-                    record_us_open_status('not_evaluated', datetime.now(local_zone), scheduled_open,
-                                          reason=(us_discovery or {}).get('stream_status', 'no_subscriptions'))
+                record_us_open_status('not_evaluated', datetime.now(local_zone), scheduled_open,
+                                          window=market, reason=(us_discovery or {}).get('stream_status', 'no_subscriptions'))
                 publish([], {"decision_at": datetime.now(local_zone), "counts": {}})
             else:
                 publish([])
