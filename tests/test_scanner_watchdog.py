@@ -70,3 +70,13 @@ def test_krx_leaders_can_recover_independently_after_daily_cutoff():
     assert results[0]["target"]=="2026-12-14T10:05:00+09:00"
     send.assert_called_once_with("kis-intraday.yml",
                                  {"market":"KRX-leaders","automatic_recovery":True})
+
+
+def test_slow_listing_cannot_dispatch_after_real_cutoff():
+    slot=("kis-us-intraday.yml","window","US-late",TITLE,TARGET)
+    send=Mock()
+    with patch("scanner_watchdog.today_slots",return_value=[slot]):
+        rows=audit(NOW,get_runs=lambda *a:[],dispatch=send,enabled=True,
+                   clock=lambda:TARGET-timedelta(minutes=11))
+    assert rows[0]["reason"]=="cutoff_elapsed_during_check"
+    send.assert_not_called()

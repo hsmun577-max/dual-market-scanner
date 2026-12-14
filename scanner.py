@@ -1971,6 +1971,12 @@ def brief_preopen_message(report, market=None):
 
 
 
+class TelegramDeliveryError(RuntimeError):
+    def __init__(self, message, delivery):
+        super().__init__(message)
+        self.delivery = dict(delivery)
+
+
 def send_telegram_summary(report, *, brief=False):
     """Send the daily/preopen summary and report what actually happened.
 
@@ -2010,12 +2016,13 @@ def send_telegram_summary(report, *, brief=False):
                 allow_redirects=False,
             )
             if response.status_code != 200:
-                raise RuntimeError(f"Telegram returned HTTP {response.status_code}")
+                raise TelegramDeliveryError(f"Telegram returned HTTP {response.status_code}", result)
             body = response.json()
             if not isinstance(body, dict) or body.get("ok") is not True:
-                raise RuntimeError("Telegram did not confirm delivery")
+                raise TelegramDeliveryError("Telegram did not confirm delivery", result)
         except (requests.RequestException, ValueError):
-            raise RuntimeError("Telegram request failed or returned invalid JSON") from None
+            raise TelegramDeliveryError("Telegram request failed or returned invalid JSON", result) from None
+        result["parts_sent"] += 1
 
     result.update(sent=bool(messages), parts_sent=len(messages))
     if brief and result["sent"]:
