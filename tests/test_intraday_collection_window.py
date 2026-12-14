@@ -65,3 +65,17 @@ class CollectionWindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_requested_krx_window_starts_after_request_in_same_session():
+    import pytest
+    from datetime import datetime
+    from kis_intraday import requested_krx_window
+
+    opened = datetime.fromisoformat("2026-12-14T09:00:00+09:00")
+    closed = datetime.fromisoformat("2026-12-14T15:30:00+09:00")
+    now = datetime.fromisoformat("2026-12-14T10:13:30+09:00")
+    assert requested_krx_window(now, opened, closed).isoformat() == "2026-12-14T10:15:00+09:00"
+    for stamp in ("08:40:00", "14:30:00", "15:31:00"):
+        with pytest.raises(ValueError):
+            requested_krx_window(datetime.fromisoformat(f"2026-12-14T{stamp}+09:00"), opened, closed)

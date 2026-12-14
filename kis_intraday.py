@@ -172,6 +172,17 @@ def collection_open(scheduled, ready_at, late_minutes=MAX_COLLECTION_DELAY_MINUT
     raise RuntimeError(f"개장 후 {late_minutes}분 이내에 완전한 5분봉 수집을 시작하지 못했습니다")
 
 
+def requested_krx_window(now, session_open, session_close):
+    """Start a new KRX decision window, never replay a missed opening."""
+    if not session_open <= now < session_close:
+        raise ValueError("국내 정규장이 열려 있지 않습니다")
+    opens = now.replace(minute=now.minute//5*5, second=0, microsecond=0) + timedelta(minutes=5)
+    # Allow preparation to shift the first complete bar, but not beyond the session.
+    if opens + timedelta(minutes=MAX_COLLECTION_DELAY_MINUTES + DECISION_MINUTES + 2) >= session_close:
+        raise ValueError("정규장 마감 전 새 수집 창을 확보하지 못했습니다")
+    return opens
+
+
 def wait_for_connection_window(opens):
     connection_at = opens - timedelta(minutes=3)
     delay = (connection_at - datetime.now(opens.tzinfo)).total_seconds()
@@ -3476,6 +3487,7 @@ def main():
     parser.add_argument("market", choices=OPEN_TIMES)
     parser.add_argument("--context", type=Path, help="JSON array of timestamped evidence records")
     parser.add_argument("--intraday-leaders", action="store_true")
+    parser.add_argument("--requested-now", action="store_true", help="정규장 새 수집 창 (요청 시에만)")
     parser.add_argument("--afternoon", action="store_true", help="KRX refreshed 13:15 collection")
     parser.add_argument("--swing-research", choices=("shadow","alerts"), help="국내 스윙 별도 평가")
     parser.add_argument("--nxt-retry", action="store_true", help="NXT 장전 종료까지 누락 종목 재조회")
@@ -3502,6 +3514,15 @@ def main():
             parser.error("--intraday-leaders requires KRX")
         opens = (datetime.combine(now.date(), time(13, 15), local_zone)
                  if args.afternoon else opens + timedelta(minutes=65))
+    if args.requested_now:
+        if not (market == "KRX" and args.intraday_leaders and not args.afternoon):
+            parser.error("--requested-now requires KRX --intraday-leaders")
+        try:
+            opens = requested_krx_window(now, calendar.session_open(today).to_pydatetime(),
+                                         calendar.session_close(today).to_pydatetime())
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        print(f"요청 재스캔 첫 수집 목표: {opens.isoformat()}", flush=True)
     if opens + timedelta(minutes=DECISION_MINUTES + 20) >= calendar.session_close(today).to_pydatetime():
         print(f"{market} 데이터 창이 거래소 조기 마감과 겹쳐 건너뜁니다")
         return
@@ -3802,7 +3823,7 @@ def main():
                     reading = (themes.get("symbols") or {}).get(code[4:])
                     if reading:
                         company["premarket_context"] = reading
-            if diagnostics and (candidates or live_observations or not args.intraday_leaders):
+            if diagnostics and (candidates or live_observations or not args.intraday_leaders or args.requested_now):
                 if market=="NXT" and not swing_entry.in_session("NXT",decision_at):
                     candidates=[]
                 delivery = notify(market, candidates, decision_at, token, chat_id, companies,
@@ -3916,7 +3937,7 @@ def main():
             if market == 'US-open':
                 record_us_open_status('collector_started', datetime.now(local_zone), scheduled_open,
                                       collection_at=opens, subscribed=len(symbols))
-            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, theme_observations=theme_observations,
+            asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, followup_minutes=0 if args.requested_now else 30, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
                                 swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume, require_session_context=True,
                                 retry_nxt=args.nxt_retry, trigger_reference=(trigger_watch.reference_rows(

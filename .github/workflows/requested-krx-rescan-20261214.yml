@@ -1,0 +1,59 @@
+name: Requested live KRX rescan (2026-12-14)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/requested-krx-rescan-20261214.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: requested-krx-rescan-20261214
+  cancel-in-progress: false
+jobs:
+  fresh-krx:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 82
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check requested session before preparation
+        run: test "$(TZ=Asia/Seoul date +%F)" = "2026-12-14"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Restore reference prices and issuer profiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python profile_universe.py --restore
+      - name: Start a fresh KIS window and send its verified decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          test "$(TZ=Asia/Seoul date +%F)" = "2026-12-14"
+          python -u kis_intraday.py KRX --intraday-leaders --requested-now --swing-research alerts
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          delivery = Path("KRX-delivery.json")
+          if not delivery.is_file():
+              raise SystemExit("No live decision / Telegram receipt")
+          result = json.loads(delivery.read_text())
+          if result.get("sent") is not True or not result.get("parts_sent"):
+              raise SystemExit("Telegram acceptance not verified: " + str(result.get("reason")))
+          print(f"Fresh KRX decision {result['decision_at']}; Telegram accepted {result['parts_sent']} part(s).")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: requested-krx-rescan-audit
+          path: |
+            KRX-delivery.json
+            KRX-decisions-replay.json
+          if-no-files-found: ignore
