@@ -57,7 +57,10 @@ def test_preopen_schedule_pairs_share_market_lock_and_skips_are_recorded(tmp_pat
     import json
     w = yaml.load(Path(".github/workflows/preopen-delivery.yml").read_text(), Loader=yaml.BaseLoader)
     assert len(w["on"]["schedule"]) == 8
-    assert "17 5" in w["concurrency"]["group"] and "57 6" not in w["concurrency"]["group"]
+    kr = [entry["cron"] for entry in w["on"]["schedule"] if not entry.get("timezone")]
+    assert kr == ["40 19 * * 0-4", "17 20 * * 0-4", "40 20 * * 0-4", "19 21 * * 0-4"]
+    assert all(cron in w["concurrency"]["group"] for cron in kr)
+    assert "57 6" not in w["concurrency"]["group"]
     assert w["concurrency"]["cancel-in-progress"] == "false"
     monkeypatch.chdir(tmp_path)
     skip_delivery("NXT", datetime.now(timezone.utc), "missed_delivery_window")
