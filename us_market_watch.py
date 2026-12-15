@@ -12,7 +12,7 @@ from candidate_selection import instrument_rejection_reason, is_inverse
 
 BASE = 'https://openapi.koreainvestment.com:9443'
 EXCHANGES = ('NAS', 'NYS', 'AMS')
-LIMIT = 100
+LIMIT = 200  # First-stage unique symbol limit across all US venues.
 STREAM_SYMBOLS = 18  # Retain production limit; each requires two feeds.
 MIN_PRICE = 5
 # Provider routing only: these symbols never receive a reserved watch slot.
