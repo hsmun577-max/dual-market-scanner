@@ -105,6 +105,9 @@ def parse_records(raw, feeds, received_at):
             if not math.isfinite(price) or not math.isfinite(size) or price <= 0 or size <= 0:
                 continue
             record.update(price=price, size=size)
+            # KRX H0STCNT0: cumulative sell/buy execution shares, not book sizes.
+            if tr_id == "H0STCNT0" and len(row) > 20 and row[19].isdigit() and row[20].isdigit():
+                record["kis_execution"] = (int(row[20]), int(row[19]))
         else:
             ask, bid = (float(row[11] or "0"), float(row[10] or "0")) if overseas else (int(row[3]), int(row[13]))
             if not math.isfinite(ask) or not math.isfinite(bid) or bid <= 0 or ask < bid:
