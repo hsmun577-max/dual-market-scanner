@@ -45,6 +45,7 @@ import impulse_watch
 import swing_reclaim
 import swing_entry
 import catalyst_volume_watch
+import bearish_relative_watch
 import recovery_entry
 import prebreak_watch
 import trigger_watch
@@ -2219,7 +2220,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                   reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
                   trigger_reference=None, prebreak_hours=None, early_recoveries=None,
                   swing_pool=None, swing_alerts=False, swing_volume=None, retry_nxt=False, require_session_context=False,
-                  catalyst_volume=None):
+                  catalyst_volume=None, bearish_pool=None):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2243,6 +2244,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     incomplete_tape = set()
 
     rest_quote_recovery = {}
+    bearish_indices = {}
     us_rest_checks = {}
     us_rest_client = None
     premarket_book_checks = {}
@@ -2515,6 +2517,12 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     code not in rejected_set and code not in incomplete_tape},
                 catalyst_volume or {},decision_at,start=opens,peer_context=peer_context)
             coverage["catalyst_volume_watch"] = checks
+        if market=="KRX" and bearish_pool:
+            coverage["bearish_relative_watch"] = bearish_relative_watch.assess(
+                bearish_pool,{code:bars[code] for code in bearish_pool if source=="stream"
+                              and code not in rejected_set and code not in incomplete_tape},
+                quotes,catalyst_volume or {},bearish_indices,opens,decision_at,
+                risk={code for code in bearish_pool if ((companies or {}).get(code) or {}).get("nonchart_risk")})
         if market == "US" and source == "stream":
             # Counts only: acceptance alone does not prove live prices were received.
             coverage["stream_coverage"] = {symbol: {
@@ -2547,7 +2555,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     composite_scores=composite_scores, source=source, decision_at=decision_at,
                     trigger_observations=live_observations, entry_gates=coverage["entry_gates"],
                     swing_live_themes=coverage.get("swing_live_themes"),
-                    catalyst_watch=coverage.get("catalyst_volume_watch"))
+                    catalyst_watch=coverage.get("catalyst_volume_watch"),
+                    bearish_watch=coverage.get("bearish_relative_watch"))
 
     def start_nxt_recovery():
         nonlocal nxt_retry_task
@@ -2708,6 +2717,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     elif received < closes and event_time < closes and item["kind"] == "trade":
                         slot = int((event_time - opens).total_seconds()) // BAR_SECONDS
                         update_bar(bars[symbol], slot, event_time, item["price"], item["size"])
+                        if market=="KRX" and event_time == bars[symbol][slot]["last"]:
+                            bars[symbol][slot]["kis_execution"] = item.get("kis_execution")
                     elif received < closes and event_time < closes and item["kind"] == "quote" and (
                         symbol not in quotes or item["event_time"] >= quotes[symbol]["event_time"]
                     ):
@@ -2814,6 +2825,26 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 swing_books[code]=book
         await asyncio.gather(*(fetch(code) for code in ordered[:4]))
 
+    async def capture_bearish_indices():
+        from rest_fallback import _client
+        await asyncio.sleep(max(0,(closes-datetime.now(KST)).total_seconds()-60))
+        try:
+            client = await asyncio.to_thread(_client)
+        except (RuntimeError,requests.RequestException,ValueError,OSError):
+            return
+        await asyncio.sleep(max(0,(closes-datetime.now(KST)).total_seconds()-9))
+        async def get(code):
+            try:
+                result = await asyncio.to_thread(bearish_relative_watch.read_index,client,code,opens)
+                if result and datetime.now(KST)<closes:
+                    bearish_indices[code]=result
+            except (RuntimeError,requests.RequestException,ValueError,TypeError,KeyError,OSError):
+                return
+        index_codes = {bearish_relative_watch.INDEX[row["symbol"][-3:]] for row in bearish_pool.values()
+                       if row["symbol"][-3:] in bearish_relative_watch.INDEX}
+        await asyncio.gather(*(get(code) for code in index_codes))
+
+    bearish_task = asyncio.create_task(capture_bearish_indices()) if market=="KRX" and bearish_pool else None
     swing_task = (asyncio.create_task(capture_swing_books())
                   if swing_pool and swing_entry.in_session(market,closes) else None)
     if market == "US":
@@ -2835,6 +2866,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             print(f"{market} 실시간 연결 끊김 ({type(exc).__name__}) · 재연결 {attempts}/{reconnect_attempts}", flush=True)
             await asyncio.sleep(RECONNECT_BACKOFF_SECONDS[min(attempts - 1, len(RECONNECT_BACKOFF_SECONDS) - 1)])
 
+    if bearish_task is not None and not bearish_task.done():
+        bearish_task.cancel()
     if swing_task is not None and not swing_task.done():
         swing_task.cancel()
     if not flags["evaluated"] and market == "US":
@@ -3356,19 +3389,21 @@ WATCH_NEXT = {
 }
 
 
-def named_watch_lines(market, decisions, audits, companies, catalysts, triggers, excluded):
+def named_watch_lines(market, decisions, audits, companies, catalysts, triggers, excluded, bearish=None):
     """Explain actual per-symbol outcomes; this renderer never promotes an observation."""
     overseas = market.startswith("US")
     catalysts, triggers, audits = catalysts or {}, triggers or {}, audits or {}
     watch = []
-    for code in dict.fromkeys([*catalysts, *triggers, *(decisions or {})]):
+    bearish = bearish or {}
+    for code in dict.fromkeys([*bearish, *catalysts, *triggers, *(decisions or {})]):
         if code in excluded:
             continue
         catalyst, trigger = catalysts.get(code) or {}, triggers.get(code) or {}
         status = (decisions or {}).get(code)
         audit = audits.get(code) or {}
         ticker = code[4:] if overseas else code
-        name = (catalyst.get("name") or trigger.get("name")
+        bear = bearish.get(code) or {}
+        name = (bear.get("name") or catalyst.get("name") or trigger.get("name")
                 or intraday_instrument(code, overseas, (companies or {}).get(code))["name"])
         basis = ([f"{catalyst['why']} · 동시간 거래량 {catalyst['volume_ratio']:.2f}배"]
                  if "volume_ratio" in catalyst else list(trigger.get("tags") or []))
@@ -3393,6 +3428,13 @@ def named_watch_lines(market, decisions, audits, companies, catalysts, triggers,
         if status == "no_confirmed_breakout" and valid_volume_baseline(level):
             price = f"${level:,.2f}" if overseas else f"{level:,.0f}원"
             next_check = next_check.replace("초반 고점", f"초반 고점 {price}")
+        if bear:
+            # The observations share one line and need not repeat a volume number.
+            if "volume_ratio" in catalyst:
+                basis[0] = catalyst["why"]
+            basis.insert(0,bearish_relative_watch.evidence(bear))
+            next_check = (f"지지 {bear['support']:,.0f}원 유지 · 기준 고점 {bear['pivot']:,.0f}원 전 "
+                          f"기존 진입·손익비 조건 재확인")
         label = f"{name} ({ticker})" if name != ticker else ticker
         watch.extend([f"• {label} · " + " · ".join([*basis, reason]), f"  매수 재판정: {next_check}"])
     return watch
@@ -3400,7 +3442,7 @@ def named_watch_lines(market, decisions, audits, companies, catalysts, triggers,
 
 def notify(market, candidates, closes, token, chat_id, companies=None, sectors=None,
            mode="intraday", themes=None, urgent=None, premarket=None, kr_premarket=None,
-           regime=None, counts=None, us_discovery=None, trigger_observations=None, tracked=None, catalyst_watch=None, watch_decisions=None, watch_audit=None):
+           regime=None, counts=None, us_discovery=None, trigger_observations=None, tracked=None, catalyst_watch=None, watch_decisions=None, watch_audit=None, bearish_watch=None):
     """Send a decision alert under the gate that belongs to its own stage.
 
     ``mode='preopen'`` keeps the plan window (ten minutes before an opening ±2 minutes).
@@ -3436,7 +3478,7 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
         if watch_decisions is not None:
             catalyst_rows = (catalyst_watch or {}).get("rows") or {}
             watch = named_watch_lines(market, watch_decisions, watch_audit, companies, catalyst_rows,
-                                      trigger_observations, ready)
+                                      trigger_observations, ready,(bearish_watch or {}).get("rows"))
             if watch:
                 watch.insert(0, "관찰 대상 · 매수 신호 아님")
         else:
@@ -3860,6 +3902,11 @@ def main():
                 # Discovery alone does not enable the legacy breakout lane for a fresh symbol.
                 theme_observations[code] = {"source": "swing_research_only"}
             print(f"{market} 스윙 별도 평가 {len(swing_pool)}종목 검토 · 감시 {len(symbols)}종목", flush=True)
+        bearish_pool = {}
+        if market=="KRX":
+            reference = swing_pool or swing_entry.universe(Path("opening-scan/latest.json"),
+                                           previous_session.isoformat(),datetime.now(local_zone))
+            bearish_pool = {code:reference[code] for code in symbols if code in reference}
         if theme_observations:
             issuer_codes = [code for code, item in theme_observations.items()
                             if item.get('source') == issuer_surge_watch.SOURCE]
@@ -3958,6 +4005,7 @@ def main():
                                   regime=sector_snapshot.get("regime"), tracked=tracking_snapshot,
                                   catalyst_watch=catalyst_watch,watch_decisions=diagnostics.get("decisions"),
                                   watch_audit=diagnostics.get("entry_gates"),
+                                  bearish_watch=diagnostics.get("bearish_watch"),
                                   **({"us_discovery": us_discovery} if us_discovery else {}),
                                   **({"trigger_observations": live_observations} if live_observations else {}))
             else:
@@ -4043,9 +4091,9 @@ def main():
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
             swing_volume = baseline
             catalyst_volume = {}
-            if market in {"NXT","KRX"} and (entry_symbols or swing_pool):
+            if market in {"NXT","KRX"} and (entry_symbols or swing_pool or bearish_pool):
                 # Reuse one KIS history fetch. Keep buy-path coverage/eligibility unchanged.
-                watch_codes = list(dict.fromkeys([*(s for s in symbols if s in swing_pool), *entry_symbols]))
+                watch_codes = list(dict.fromkeys([*(s for s in symbols if s in swing_pool), *entry_symbols, *bearish_pool]))
                 start_nxt_volume_history(watch_codes,opens,catalyst_volume,venue=market,swing=True)
                 if swing_pool:
                     swing_volume = catalyst_volume
@@ -4079,7 +4127,7 @@ def main():
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, followup_minutes=0 if args.requested_now else 30, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
                                 swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume,
-                                catalyst_volume=catalyst_volume, require_session_context=True,
+                                catalyst_volume=catalyst_volume, bearish_pool=bearish_pool, require_session_context=True,
                                 retry_nxt=args.nxt_retry, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
                                     if market == "KRX" else None)))
