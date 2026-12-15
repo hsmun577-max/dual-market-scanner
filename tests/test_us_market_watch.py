@@ -32,17 +32,17 @@ def test_nyse_roblox_ranks_and_is_subscribed_with_correct_venue():
     assert 'DAMSXYY' in codes and 'DNASAAQ' in codes
 
 
-def test_screen_targets_100_unique_not_100_subscriptions_and_preserves_venues():
-    ranks = [row(f'A{i}', 'NAS') for i in range(105)]
+def test_screen_targets_200_unique_not_200_subscriptions_and_preserves_venues():
+    ranks = [row(f'A{i}', 'NAS') for i in range(205)]
     ranks.extend([row('RBLX', 'NYS'), row('XYZ', 'AMS'), row('RBLX', 'NYS', 'gainers')])
     picked = watch.screen(ranks)
-    assert len(picked) == len({r.symbol for r in picked}) == 100
+    assert len(picked) == len({r.symbol for r in picked}) == 200
     assert {'NAS', 'NYS', 'AMS'} == {r.venue for r in picked}
     assert len(watch.subscriptions(picked)) == 18
     assert not watch.screen([row('ABC', 'NAS'), row('ABC', 'NYS')])
 
 
-def test_rank_session_reports_partial_coverage_and_does_not_fabricate_100(monkeypatch):
+def test_rank_session_reports_partial_coverage_and_does_not_fabricate_200(monkeypatch):
     api = Mock()
     api.post.return_value = SimpleNamespace(raise_for_status=lambda: None,
                                             json=lambda: {'access_token': 'sample'})
@@ -61,7 +61,7 @@ def test_rank_session_reports_partial_coverage_and_does_not_fabricate_100(monkey
     api.get.side_effect = get
     monkeypatch.setattr(watch, 'sleep', lambda x: None)
     rows, result = watch.fetch('key', 'secret', AT, request_session=api)
-    assert result['target'] == 100 and result['scanned'] == 3
+    assert result['target'] == 200 and result['scanned'] == 3
     assert result['venues']['NYS']['selected'] == 2
     assert result['venues']['AMS']['pages'] == 0
     assert result['venues']['AMS']['gaps'] == 3
@@ -101,3 +101,31 @@ def test_liquid_winners_rotate_between_runs_even_when_an_old_favorite_is_flat():
     assert "DNASAAPL" in watch.subscriptions(first)
     second = [replace(first[0], gain=0), row("CHWY","NYS"), row("TSLA","NAS")]
     assert set(watch.subscriptions(second)) == {"DNYSCHWY", "DNASTSLA"}
+
+
+def test_ranking_paginates_past_100_within_the_existing_request_budget(monkeypatch):
+    api = Mock()
+    api.post.return_value = SimpleNamespace(raise_for_status=lambda: None,
+                                            json=lambda: {'access_token': 'sample'})
+    calls = []
+    pages = {}
+
+    def get(url, headers, params, **kw):
+        key = (params['EXCD'], url.rsplit('/', 1)[-1])
+        start = pages.setdefault(key, 30 * len(pages))
+        continuation = headers['tr_cont'] == 'N'
+        calls.append(continuation)
+        offset = start + (15 if continuation else 0)
+        return response([raw(f'Z{i:03d}') for i in range(offset, offset + 15)],
+                        '' if continuation else 'M')
+
+    api.get.side_effect = get
+    monkeypatch.setattr(watch, 'sleep', lambda _: None)
+    rows, result = watch.fetch('key', 'secret', AT, request_session=api)
+    assert calls[:9] == [False] * 9
+    assert 9 < len(calls) <= 18
+    assert result['target'] == result['scanned'] == len({r.symbol for r in rows}) == 200
+    assert {r.venue for r in rows} == set(watch.EXCHANGES)
+    assert len(watch.subscriptions(rows)) == 18
+    event = rows[149]
+    assert event.code in watch.subscriptions(rows, [event.code])
