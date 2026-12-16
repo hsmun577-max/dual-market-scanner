@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scanner_launch import KR_LEADERS_FRESH_AFTER, KR_LEADERS_FRESH_UNTIL, WINDOWS
+from scanner_launch import FRESH_WINDOWS, WINDOWS
 
 SEOUL = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
@@ -16,11 +16,23 @@ WITHHOLD_AFTER = timedelta(minutes=12)
 # Independent new regular-session windows after a scheduled collection is missed.
 FRESH_AFTER = timedelta(minutes=15)
 FRESH_UNTIL = timedelta(minutes=120)
+FRESH_MARKETS = frozenset(FRESH_WINDOWS)
+FRESH_FILES = {"kis-intraday.yml", "kis-us-intraday.yml"}
 FRESH_SUFFIX = "[fresh regular session]"
 ACTIVE = {"in_progress","waiting","requested"}
 KR = {"NXT","KRX","KRX-leaders","KRX-afternoon"}
 US = {"US-early","US-late","US-open"}
-FILES = ("kis-intraday.yml","kis-us-intraday.yml","preopen-delivery.yml")
+SCANNER_FILE = "scanner.yml"
+# The full scan has no launch gate/wait, so only recover it after its own slot and
+# look only around that slot (several scanner slots share the same daily title).
+SCANNER_LOOKBACK = timedelta(minutes=30)
+SCANNER_SLOTS = (
+    (0, 0, "scanner-00:00"),
+    (6, 0, "scanner-06:00"),
+    (9, 30, "scanner-09:30"),
+    (15, 40, "scanner-15:40"),
+)
+FILES = ("kis-intraday.yml","kis-us-intraday.yml","preopen-delivery.yml",SCANNER_FILE)
 
 
 def today_slots(now):
@@ -48,17 +60,25 @@ def today_slots(now):
         row=plan(market,now)
         if row:
             yield FILES[2], "market", market, "Preopening analysis Telegram "+market, datetime.fromisoformat(row["target_at"])
+    # scanner.yml is scheduled in UTC Mon-Fri; mirror those crons in KST.
+    wall = now.astimezone(SEOUL)
+    for hour, minute, market in SCANNER_SLOTS:
+        target = wall.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target.astimezone(timezone.utc).weekday() >= 5:
+            continue
+        yield SCANNER_FILE, "mode", market, "Dual Market Scanner", target
 
 
-def observed_runs(rows, title, now, target):
+def observed_runs(rows, title, now, target, lookback=timedelta(hours=5)):
     """Do not let yesterday's or a different venue's success mask today's missing job."""
+    names = {title, title+" [recovery]", title+" "+FRESH_SUFFIX}
     for row in rows:
-        name=(row.get("display_title") or "").strip()
-        if name not in (title,title+" [recovery]"):
+        name=" ".join((row.get("display_title") or "").split())
+        if name not in names:
             continue
         try:
             created=datetime.fromisoformat(row["created_at"])
-            if created.utcoffset() is None or not target-timedelta(hours=5)<=created<=now:
+            if created.utcoffset() is None or not target-lookback<=created<=now:
                 continue
         except (ValueError, TypeError, KeyError):
             continue
@@ -81,19 +101,19 @@ def decision(rows, title, now, target):
     return "recover_missing_or_failed_run"
 
 
-def fresh_regular_reason(rows, title, now, target):
+def fresh_regular_reason(rows, title, now, target, lookback=timedelta(hours=5)):
     """Only replace an absent open run; even a failed attempt needs explicit review."""
-    for row in rows:
-        name = " ".join((row.get("display_title") or "").split())
-        if name not in {title, title+" [recovery]", title+" "+FRESH_SUFFIX}:
-            continue
-        try:
-            started = datetime.fromisoformat(row["created_at"])
-            if started.utcoffset() is not None and target-timedelta(hours=5) <= started <= now:
-                return "regular_attempt_already_exists"
-        except (KeyError,TypeError,ValueError):
-            continue
+    for _row, _started, _recovery in observed_runs(rows, title, now, target, lookback):
+        return "regular_attempt_already_exists"
     return "recover_fresh_regular_session"
+
+
+def dispatch_inputs(file, key, market, fresh):
+    if file == SCANNER_FILE:
+        return {"mode": "full"}
+    if fresh:
+        return {key: market, "requested_now": True}
+    return {key: market, "automatic_recovery": True}
 
 
 
@@ -101,10 +121,15 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None):
     cache = {}
     results=[]
     for file,key,market,title,target in today_slots(now):
-        scheduled = target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER
-        fresh_until = KR_LEADERS_FRESH_UNTIL if market == "KRX-leaders" else FRESH_UNTIL
-        fresh_after = KR_LEADERS_FRESH_AFTER if market == "KRX-leaders" else FRESH_AFTER
-        fresh = market in {"US-open", "KRX-leaders"} and target+fresh_after <= now <= target+fresh_until
+        if file == SCANNER_FILE:
+            scheduled = False
+            fresh_after, fresh_until, lookback = FRESH_AFTER, FRESH_UNTIL, SCANNER_LOOKBACK
+            fresh = target+fresh_after <= now <= target+fresh_until
+        else:
+            scheduled = target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER
+            fresh_after, fresh_until = FRESH_WINDOWS.get(market, (FRESH_AFTER, FRESH_UNTIL))
+            lookback = timedelta(hours=5)
+            fresh = file in FRESH_FILES and market in FRESH_MARKETS and target+fresh_after <= now <= target+fresh_until
         if not (scheduled or fresh):
             continue
         row={"workflow":file,"window":market,"target":target.isoformat(),
@@ -113,7 +138,7 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None):
             if file not in cache:
                 cache[file]=get_runs(file,now-timedelta(hours=7))
             if fresh:
-                row["reason"]=fresh_regular_reason(cache[file],title,now,target)
+                row["reason"]=fresh_regular_reason(cache[file],title,now,target,lookback)
                 if market == "KRX-leaders" and any(
                     prior.get("status") in ACTIVE | {"queued", "pending"}
                     for prior, _, _ in observed_runs(cache[file], "Korea intraday KRX", now, target)
@@ -123,14 +148,14 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None):
                     if (clock() if clock else now)+timedelta(minutes=1) > target+fresh_until:
                         row["reason"]="cutoff_elapsed_during_check"
                     else:
-                        row["dispatch_run"]=dispatch(file,{key:market,"requested_now":True})
+                        row["dispatch_run"]=dispatch(file,dispatch_inputs(file,key,market,True))
             else:
                 row["reason"]=decision(cache[file],title,now,target)
                 if row["reason"]=="recover_missing_or_failed_run" and enabled:
                     if (clock() if clock else now) > target-WITHHOLD_AFTER:
                         row["reason"]="cutoff_elapsed_during_check"
                     else:
-                        row["dispatch_run"]=dispatch(file, {key:market,"automatic_recovery":True})
+                        row["dispatch_run"]=dispatch(file, dispatch_inputs(file,key,market,False))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             row["reason"]="github_api_unavailable"
             row["error_type"]=type(exc).__name__

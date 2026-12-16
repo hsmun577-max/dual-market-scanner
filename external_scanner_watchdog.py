@@ -8,7 +8,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from scanner_watchdog import FILES, WITHHOLD_AFTER, audit, client, today_slots
+from scanner_launch import FRESH_WINDOWS
+from scanner_watchdog import (FILES, FRESH_AFTER, FRESH_UNTIL, WITHHOLD_AFTER, audit, client,
+                              today_slots)
 
 DEFAULT_REPO = "hsmun577-max/dual-market-scanner"
 
@@ -44,14 +46,27 @@ class DispatchLedger:
 
 
 def check(now, *, repo, ledger, get_runs, dispatch, live, clock=None):
-    slots = {(file, field, market): target for file, field, market, _title, target
-             in today_slots(now)}
+    slots = [(file, field, market, target)
+             for file, field, market, _title, target in today_slots(now)]
 
     def dispatch_once(file, inputs):
-        field = "window" if "window" in inputs else "market"
-        window = inputs[field]
-        target = slots[file, field, window]
-        if (clock() if clock else now) > target - WITHHOLD_AFTER:
+        when = clock() if clock else now
+        if file == "scanner.yml":
+            active = [(market, target) for f, _field, market, target in slots
+                      if f == file and target + FRESH_AFTER <= when <= target + FRESH_UNTIL]
+            if not active:
+                return "cutoff_elapsed_during_check"
+            window, target = active[0]
+            cutoff = target + FRESH_UNTIL
+        else:
+            field = "window" if "window" in inputs else "market"
+            window = inputs[field]
+            target = next(t for f, fl, w, t in slots if f == file and fl == field and w == window)
+            if inputs.get("requested_now"):
+                cutoff = target + FRESH_WINDOWS[window][1]
+            else:
+                cutoff = target - WITHHOLD_AFTER
+        if when > cutoff:
             return "cutoff_elapsed_during_check"
         key = f"{repo}/{file}/{window}/{target.isoformat()}"
         claim = ledger.claim(key, now)

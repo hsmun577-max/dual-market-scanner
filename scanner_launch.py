@@ -10,8 +10,6 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # Venue-local clock: (hour, minute, existing collector's maximum advance).
-KR_LEADERS_FRESH_AFTER = timedelta(minutes=15)
-KR_LEADERS_FRESH_UNTIL = timedelta(minutes=110)
 WINDOWS = {
     "NXT": (8, 0, 100),
     "KRX": (9, 0, 100),
@@ -21,6 +19,17 @@ WINDOWS = {
     "US-late": (8, 20, 230),
     "US-open": (9, 30, 230),
 }
+
+# Bounded fresh regular-session window after a scheduled collection is missed:
+# (earliest, latest) offsets from the market's collection target. Only venues whose
+# collector can start a complete new window in the middle of the regular session.
+FRESH_WINDOWS = {
+    "US-open": (timedelta(minutes=15), timedelta(minutes=120)),
+    "KRX": (timedelta(minutes=15), timedelta(minutes=120)),
+    "KRX-leaders": (timedelta(minutes=15), timedelta(minutes=110)),
+    "KRX-afternoon": (timedelta(minutes=15), timedelta(minutes=60)),
+}
+KR_LEADERS_FRESH_AFTER, KR_LEADERS_FRESH_UNTIL = FRESH_WINDOWS["KRX-leaders"]
 
 
 def plan(window: str, now: datetime) -> dict:
@@ -43,14 +52,20 @@ def plan(window: str, now: datetime) -> dict:
 
 
 
-def kr_leaders_fresh_ready(now: datetime, created: datetime) -> bool:
-    if now.utcoffset() is None or created.utcoffset() is None:
+def fresh_ready(window: str, now: datetime, created: datetime) -> bool:
+    """A first-attempt fresh request created inside its bounded regular-session window."""
+    if now.utcoffset() is None or created.utcoffset() is None or window not in FRESH_WINDOWS:
         return False
-    record = plan("KRX-leaders", now)
+    record = plan(window, now)
     target = datetime.fromisoformat(record["collection_at"])
+    after, until = FRESH_WINDOWS[window]
     return (target.weekday() < 5
-            and target + KR_LEADERS_FRESH_AFTER <= created <= now <= target + KR_LEADERS_FRESH_UNTIL
+            and target + after <= created <= now <= target + until
             and now - created <= timedelta(minutes=15))
+
+
+def kr_leaders_fresh_ready(now: datetime, created: datetime) -> bool:
+    return fresh_ready("KRX-leaders", now, created)
 
 def feed_is_silent(now, opened, closes, connected, last_market_frame=None):
     """No global stall before session open, near decision, or for one quiet ticker."""
@@ -82,9 +97,11 @@ if __name__ == "__main__":
     parser.add_argument("created", nargs="?")
     args = parser.parse_args()
     if args.phase == "fresh":
-        if args.window != "KRX-leaders" or args.created is None or not kr_leaders_fresh_ready(
-            datetime.now(ZoneInfo("UTC")), datetime.fromisoformat(args.created.replace("Z", "+00:00"))
+        if args.created is None or args.window not in FRESH_WINDOWS or not fresh_ready(
+            args.window,
+            datetime.now(ZoneInfo("UTC")),
+            datetime.fromisoformat(args.created.replace("Z", "+00:00")),
         ):
-            raise SystemExit("Fresh KRX-leaders request is outside its bounded recovery window")
+            raise SystemExit(f"Fresh {args.window} request is outside its bounded recovery window")
     else:
         run(args.window, args.phase)

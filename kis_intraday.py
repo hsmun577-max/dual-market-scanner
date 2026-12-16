@@ -3694,8 +3694,8 @@ def main():
         opens = (datetime.combine(now.date(), time(13, 15), local_zone)
                  if args.afternoon else opens + timedelta(minutes=65))
     if args.requested_now:
-        if market != "US-open" and not (market == "KRX" and args.intraday_leaders and not args.afternoon):
-            parser.error("--requested-now requires KRX --intraday-leaders or US-open")
+        if market not in {"US-open", "KRX"}:
+            parser.error("--requested-now requires KRX or US-open")
         try:
             opens = requested_krx_window(now, calendar.session_open(today).to_pydatetime(),
                                          calendar.session_close(today).to_pydatetime(),market=market)
