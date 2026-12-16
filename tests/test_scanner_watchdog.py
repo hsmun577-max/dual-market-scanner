@@ -99,3 +99,30 @@ def test_delayed_watchdog_uses_a_fresh_regular_window_not_a_stale_open():
         assert not audit(target+timedelta(minutes=121),get_runs=lambda *a:[],dispatch=send,enabled=True)
         assert not audit(target+timedelta(minutes=10),get_runs=lambda *a:[],dispatch=send,enabled=True)
         send.assert_not_called()
+
+
+def test_krx_leaders_fresh_window_recovers_missing_scan_but_never_duplicates():
+    from scanner_launch import kr_leaders_fresh_ready
+
+    at = datetime.fromisoformat("2026-12-16T10:51:00+09:00")
+    target = at.replace(hour=10, minute=5)
+    slot = ("kis-intraday.yml", "market", "KRX-leaders", "Korea intraday KRX-leaders", target)
+    send = Mock(return_value="accepted")
+    with patch("scanner_watchdog.today_slots", return_value=[slot]):
+        result = audit(at, get_runs=lambda *a: [], dispatch=send, enabled=True)
+        assert result[0]["dispatch_run"] == "accepted"
+        send.assert_called_once_with(slot[0], {"market": "KRX-leaders", "requested_now": True})
+        send.reset_mock()
+        for name, status, reason in [
+            (slot[3] + " [fresh regular session]", "completed", "regular_attempt_already_exists"),
+            (slot[3] + " [recovery]", "in_progress", "regular_attempt_already_exists"),
+            ("Korea intraday KRX", "in_progress", "krx_morning_runner_active"),
+        ]:
+            runs = [sample(name, status=status, created=at-timedelta(minutes=1))]
+            assert audit(at, get_runs=lambda *a: runs, dispatch=send, enabled=True)[0]["reason"] == reason
+        assert not audit(target+timedelta(minutes=111), get_runs=lambda *a: [], dispatch=send, enabled=True)
+        send.assert_not_called()
+    assert kr_leaders_fresh_ready(at, at-timedelta(minutes=3))
+    assert not kr_leaders_fresh_ready(at, at-timedelta(minutes=16))
+    assert not kr_leaders_fresh_ready(at+timedelta(days=1), at)
+    assert not kr_leaders_fresh_ready(target+timedelta(minutes=111), target+timedelta(minutes=109))
