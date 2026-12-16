@@ -1920,7 +1920,7 @@ def brief_preopen_message(report, market=None):
     done = evaluation.get("decision_completed", 0)
     market_label = {"KR": "국내", "US": "미국"}.get(market, "국내·미국")
     lines = [f"🟡 {market_label} 장전 · 조건부 계획" if plans else f"🟡 {market_label} 장전 · 매수 대기"]
-    lines.append("장중 확인 전에는 매수 신호가 아닙니다." if plans else (
+    lines.append("장중 확인 전에는 매수 신호가 아닙니다. 지금은 주문하지 말고 장중 신호를 기다리세요." if plans else (
         f"{done}종목 판정 · 조건 충족 없음" if done else
         "조건 충족 종목 없음" if evaluation.get("completed") is True else "판정에 필요한 자료 미확인"))
     if evaluation.get("data_excluded"):
