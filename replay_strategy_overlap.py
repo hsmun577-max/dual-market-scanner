@@ -11,7 +11,7 @@ import exchange_calendars as xc
 from preopen_signals import evaluate_preopen
 
 
-def replay(files):
+def replay(files, *, on_alternative=None):
     cases, counts, report_states = {}, Counter(), {}
     for path in sorted(files):
         try:
@@ -55,10 +55,11 @@ def replay(files):
         for r in selected:
             key=market,session,r['symbol']
             if key not in cases or cases[key][0]>at:
-                cases[key]=(at,r.get('preopen_shadow'),r.get('preopen_decision'))
+                cases[key]=(at,r.get('preopen_shadow'),r.get('preopen_decision'),
+                            r if on_alternative and (r.get('preopen_shadow') or {}).get('alternatives') else None)
     differences=[]
     by_market={}
-    for (m,session,symbol),(_,shadow,status) in sorted(cases.items()):
+    for (m,session,symbol),(at,shadow,status,row) in sorted(cases.items()):
         g=by_market.setdefault(m, Counter())
         g['eligible_for_comparison']+=bool(shadow)
         g['archived_cases']+=1
@@ -66,6 +67,8 @@ def replay(files):
             g['alternative_present']+=1
             if status!='conditional_buy':
                 g['previously_no_conditional_plan']+=1
+            if on_alternative is not None:
+                on_alternative((m,session,symbol),at,row,shadow)
             differences.append(dict(market=m,session=session,symbol=symbol,**{
                 k:shadow[k] for k in ('baseline_decision','baseline_strategy','alternatives')}))
     return dict(counts=dict(counts),markets=by_market,alternatives=differences,baseline=report_states,
