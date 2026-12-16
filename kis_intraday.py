@@ -3315,6 +3315,36 @@ def confirmed_intraday_rows(candidates, companies):
             and (companies or {}).get(row[0], {}).get("forecast", {}).get("composite_score") is not None]
 
 
+DATA_GAP_REASONS = frozenset({"subscription_failed", "missing_pullback_bars", "missing_quote", "stale_quote",
+    "vwap_unverified", "missing_market", "missing_event",
+    "composite_assessment_incomplete", "historical_volume_unverified", "observation_only",
+    "theme_entry_evidence_unverified", "theme_prior_high_unverified",
+    "continuation_reference_unverified", "continuation_evidence_unverified"})
+
+
+def intraday_data_gap_lines(market, decisions, *, limit=8):
+    """Summarize actual per-symbol holds without treating them as rejected buys."""
+    overseas = market.startswith("US")
+    grouped = {}
+    held = set()
+    omitted = 0
+    for code, status in (decisions or {}).items():
+        if status not in DATA_GAP_REASONS:
+            continue
+        if not re.fullmatch(r"D(?:NAS|NYS|AMS)[A-Z][A-Z0-9]{0,9}" if overseas else r"[A-Z0-9]{6}", code):
+            continue
+        if len(held) >= limit:
+            omitted += 1
+            continue
+        held.add(code)
+        grouped.setdefault(status, []).append(code[4:] if overseas else code)
+    lines = [f"• {', '.join(tickers)}: {NO_SIGNAL_REASONS[status]}"
+             for status, tickers in grouped.items()]
+    if omitted:
+        lines.append(f"• 외 {omitted}종목")
+    return lines, held
+
+
 def brief_intraday_message(market, candidates, at, companies=None, counts=None, *, expired=False):
     companies = companies or {}
     overseas = market.startswith("US")
@@ -3327,12 +3357,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         return f"🟡 {area} · 매수 보류\n{label} 판정 · 유효시간 만료. 이 메시지로 매수하지 말고 새 신호를 기다리세요."
     if not ready:
         details = sorted((counts or {}).items(), key=lambda row: (-row[1], row[0]))
-        no_data = {"subscription_failed", "missing_pullback_bars", "missing_quote", "stale_quote",
-                   "vwap_unverified", "missing_market", "missing_event",
-                   "composite_assessment_incomplete", "historical_volume_unverified", "observation_only",
-                   "theme_entry_evidence_unverified", "theme_prior_high_unverified",
-                   "continuation_reference_unverified", "continuation_evidence_unverified"}
-        only_data_gaps = bool(details) and all(status in no_data for status, _ in details)
+        only_data_gaps = bool(details) and all(status in DATA_GAP_REASONS for status, _ in details)
         line = ("자료 미확인으로 판정 보류" if only_data_gaps else
                 "새로 발송할 매수 신호 없음" if (counts or {}).get("buy_signal") else
                 "매수 조건 충족 없음" if details else "매수 판정 자료 없음")
@@ -3342,7 +3367,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
             line = "확정 매수 없음 · 일부 시세 확인 안 됨"
         lines = [f"🟡 {area} · {line}", label, "지금 매수할 확정 신호는 없어요. 관찰 종목은 추가 확인이 필요해요."]
         if details:
-            gaps = sum(n for status, n in details if status in no_data)
+            gaps = sum(n for status, n in details if status in DATA_GAP_REASONS)
             if gaps:
                 lines.append(f"자료 미확인으로 보류 {gaps}종목 · 조건 미충족과 별도")
             lines.append(f"감시 {sum(n for _, n in details)}종목 · " + " · ".join(
@@ -3528,9 +3553,17 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
         decision = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
         ready = {row[0] for row in confirmed_intraday_rows(candidates, companies or {})} if not expired else set()
         if watch_decisions is not None:
+            gap_lines, summarized_holds = intraday_data_gap_lines(market, watch_decisions)
+            if gap_lines:
+                decision += "\n" + "\n".join([
+                    "판정 보류 종목 · 아래 자료 재확인 후 다시 판정", *gap_lines,
+                ])
             catalyst_rows = (catalyst_watch or {}).get("rows") or {}
+            bearish_rows = (bearish_watch or {}).get("rows") or {}
+            # A named hold already shown above only belongs here if it has extra evidence.
+            only_hold = summarized_holds.difference(catalyst_rows, trigger_observations or {}, bearish_rows)
             watch = named_watch_lines(market, watch_decisions, watch_audit, companies, catalyst_rows,
-                                      trigger_observations, ready,(bearish_watch or {}).get("rows"))
+                                      trigger_observations, ready | only_hold, bearish_rows)
             if watch:
                 watch.insert(0, "관찰 대상 · 매수 신호 아님")
         else:
