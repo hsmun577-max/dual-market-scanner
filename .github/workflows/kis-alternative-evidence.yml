@@ -1,0 +1,39 @@
+name: Shadow strategy quote and volume evidence
+on:
+  workflow_run:
+    workflows: ['Korea intraday Telegram', 'US premarket Telegram']
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  join:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (startsWith(github.event.workflow_run.display_title, 'US premarket US-open') || startsWith(github.event.workflow_run.display_title, 'Korea intraday KRX'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: intraday-replay*
+          path: upstream
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Match same-session alternatives to the already collected KIS evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python alternative_live_evidence.py upstream
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alternative-live-evidence
+          path: alternative-live-evidence.json
+          if-no-files-found: error
