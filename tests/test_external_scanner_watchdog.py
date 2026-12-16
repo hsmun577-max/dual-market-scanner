@@ -56,8 +56,21 @@ class TestExternalRecovery(unittest.TestCase):
         self.assertEqual(result["dispatch_run"], "cutoff_elapsed_during_check")
         self.dispatch.assert_not_called()
 
-    def test_weekend_has_no_slots(self):
-        self.assertEqual(list(ext.today_slots(self.now + timedelta(days=1))), [])
+    def test_weekend_has_no_market_slots(self):
+        saturday = list(ext.today_slots(self.now + timedelta(days=1)))
+        self.assertEqual([slot for slot in saturday if slot[0] != "scanner.yml"], [])
+        self.assertTrue(all(slot[0] == "scanner.yml" for slot in saturday))
+        self.assertEqual(list(ext.today_slots(self.now + timedelta(days=2))), [])
+
+    def test_fresh_dispatch_is_not_blocked_by_the_before_opening_cutoff(self):
+        target = self.now - timedelta(minutes=20)
+        slot = (self.file, "market", "KRX", "Korea intraday KRX", target)
+        with patch.object(ext, "today_slots", return_value=[slot]), patch(
+                "scanner_watchdog.today_slots", return_value=[slot]):
+            result = ext.check(self.now, repo=ext.DEFAULT_REPO, ledger=self.ledger,
+                               get_runs=self.get, dispatch=self.dispatch, live=True)
+        self.assertEqual(result[0]["dispatch_run"], "accepted")
+        self.dispatch.assert_called_once_with(self.file, {"market": "KRX", "requested_now": True})
 
     def test_real_calendar_dry_run_never_posts(self):
         result = ext.check(self.now, repo=ext.DEFAULT_REPO, ledger=None, get_runs=self.get,

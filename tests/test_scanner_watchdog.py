@@ -1,8 +1,8 @@
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
-from scanner_launch import feed_is_silent
-from scanner_watchdog import audit, decision, today_slots
+from scanner_launch import feed_is_silent, fresh_ready, kr_leaders_fresh_ready
+from scanner_watchdog import FILES, audit, decision, today_slots
 
 TARGET=datetime.fromisoformat("2026-12-11T08:20:00-05:00")
 NOW=TARGET-timedelta(minutes=30)
@@ -47,7 +47,55 @@ def test_market_calendars_keep_weekend_out_and_keep_local_clock():
     from zoneinfo import ZoneInfo
     slots = list(today_slots(datetime(2026,12,11,12,0,tzinfo=ZoneInfo("UTC"))))
     assert any(m=="US-late" and start==TARGET for _,_,m,_,start in slots)
-    assert not list(today_slots(datetime(2026,12,12,12,0,tzinfo=ZoneInfo("UTC"))))
+    saturday = list(today_slots(datetime(2026,12,12,12,0,tzinfo=ZoneInfo("UTC"))))
+    assert {file for file,*_ in saturday} == {"scanner.yml"}
+    assert not list(today_slots(datetime(2026,12,13,12,0,tzinfo=ZoneInfo("UTC"))))
+
+
+def test_scanner_yml_slots_follow_its_utc_cron_in_kst():
+    from zoneinfo import ZoneInfo
+    seoul = ZoneInfo("Asia/Seoul")
+    assert "scanner.yml" in FILES
+    wednesday = [slot for slot in today_slots(datetime(2026,12,16,10,0,tzinfo=seoul))
+                 if slot[0] == "scanner.yml"]
+    assert [slot[2] for slot in wednesday] == [
+        "scanner-00:00", "scanner-06:00", "scanner-09:30", "scanner-15:40"]
+    targets = {slot[2]: slot[4].isoformat() for slot in wednesday}
+    assert targets == {
+        "scanner-00:00": "2026-12-16T00:00:00+09:00",
+        "scanner-06:00": "2026-12-16T06:00:00+09:00",
+        "scanner-09:30": "2026-12-16T09:30:00+09:00",
+        "scanner-15:40": "2026-12-16T15:40:00+09:00",
+    }
+    assert all(slot[1] == "mode" and slot[3] == "Dual Market Scanner" for slot in wednesday)
+    monday = [slot[2] for slot in today_slots(datetime(2026,12,14,10,0,tzinfo=seoul))
+              if slot[0] == "scanner.yml"]
+    assert monday == ["scanner-09:30", "scanner-15:40"]
+    saturday = [slot[2] for slot in today_slots(datetime(2026,12,19,7,0,tzinfo=seoul))
+                if slot[0] == "scanner.yml"]
+    assert saturday == ["scanner-00:00", "scanner-06:00"]
+    assert not [slot for slot in today_slots(datetime(2026,12,20,7,0,tzinfo=seoul))
+                if slot[0] == "scanner.yml"]
+
+
+def test_missed_scanner_scan_recovers_only_around_its_own_slot():
+    target = datetime.fromisoformat("2026-12-16T09:30:00+09:00")
+    slot = ("scanner.yml", "mode", "scanner-09:30", "Dual Market Scanner", target)
+    send = Mock(return_value="accepted")
+    at = target + timedelta(minutes=20)
+    with patch("scanner_watchdog.today_slots", return_value=[slot]):
+        rows = audit(at, get_runs=lambda *a: [], dispatch=send, enabled=True)
+        assert rows[0]["reason"] == "recover_fresh_regular_session"
+        send.assert_called_once_with("scanner.yml", {"mode": "full"})
+        send.reset_mock()
+        earlier = [sample("Dual Market Scanner", status="completed", created=target-timedelta(hours=3))]
+        assert audit(at, get_runs=lambda *a: earlier, dispatch=send, enabled=True)[0]["dispatch_run"] == "accepted"
+        send.reset_mock()
+        current = [sample("Dual Market Scanner", status="in_progress", created=target+timedelta(minutes=5))]
+        assert audit(at, get_runs=lambda *a: current, dispatch=send, enabled=True)[0]["reason"] == "regular_attempt_already_exists"
+        assert not audit(target-timedelta(minutes=10), get_runs=lambda *a: [], dispatch=send, enabled=True)
+        assert not audit(target+timedelta(minutes=121), get_runs=lambda *a: [], dispatch=send, enabled=True)
+        send.assert_not_called()
 
 
 def test_heartbeat_uses_market_frames_not_http_socket_pings_or_the_opening_wait():
@@ -66,10 +114,48 @@ def test_krx_leaders_can_recover_independently_after_daily_cutoff():
              "created_at":"2026-12-14T07:02:00+09:00"}
     send=Mock(return_value="accepted")
     results=audit(now,get_runs=lambda *a:[primary],dispatch=send,enabled=True)
-    assert [record["window"] for record in results]==["KRX-leaders"]
-    assert results[0]["target"]=="2026-12-14T10:05:00+09:00"
+    leaders=[record for record in results if record["window"]=="KRX-leaders"]
+    assert len(leaders)==1
+    assert leaders[0]["target"]=="2026-12-14T10:05:00+09:00"
+    assert next(record for record in results if record["window"]=="KRX")["reason"]=="regular_attempt_already_exists"
     send.assert_called_once_with("kis-intraday.yml",
                                  {"market":"KRX-leaders","automatic_recovery":True})
+
+
+def test_krx_and_afternoon_missed_scans_recover_with_fresh_regular_windows():
+    target=datetime.fromisoformat("2026-12-14T09:00:00+09:00")
+    now=target+timedelta(minutes=20)
+    slot=("kis-intraday.yml","market","KRX","Korea intraday KRX",target)
+    send=Mock(return_value="accepted")
+    with patch("scanner_watchdog.today_slots",return_value=[slot]):
+        result=audit(now,get_runs=lambda *a:[],dispatch=send,enabled=True)
+        assert result[0]["reason"]=="recover_fresh_regular_session"
+        send.assert_called_once_with("kis-intraday.yml",{"market":"KRX","requested_now":True})
+        send.reset_mock()
+        existing=[sample("Korea intraday KRX",status="completed",created=target+timedelta(minutes=2))]
+        assert audit(now,get_runs=lambda *a:existing,dispatch=send,enabled=True)[0]["reason"]=="regular_attempt_already_exists"
+        assert not audit(target+timedelta(minutes=10),get_runs=lambda *a:[],dispatch=send,enabled=True)
+        assert not audit(target+timedelta(minutes=121),get_runs=lambda *a:[],dispatch=send,enabled=True)
+        send.assert_not_called()
+
+    afternoon=datetime.fromisoformat("2026-12-14T13:15:00+09:00")
+    at=afternoon+timedelta(minutes=20)
+    slot=("kis-intraday.yml","market","KRX-afternoon","Korea intraday KRX-afternoon",afternoon)
+    with patch("scanner_watchdog.today_slots",return_value=[slot]):
+        result=audit(at,get_runs=lambda *a:[],dispatch=send,enabled=True)
+        assert result[0]["reason"]=="recover_fresh_regular_session"
+        send.assert_called_once_with("kis-intraday.yml",{"market":"KRX-afternoon","requested_now":True})
+        send.reset_mock()
+        assert not audit(afternoon+timedelta(minutes=14),get_runs=lambda *a:[],dispatch=send,enabled=True)
+        assert not audit(afternoon+timedelta(minutes=61),get_runs=lambda *a:[],dispatch=send,enabled=True)
+        send.assert_not_called()
+
+    assert fresh_ready("KRX",now,now-timedelta(minutes=3))
+    assert not fresh_ready("KRX",now,now-timedelta(minutes=16))
+    assert not fresh_ready("KRX",target+timedelta(minutes=121),target+timedelta(minutes=120))
+    assert fresh_ready("KRX-afternoon",at,at-timedelta(minutes=2))
+    assert not fresh_ready("KRX-afternoon",afternoon+timedelta(minutes=61),at)
+    assert not fresh_ready("NXT",now,now-timedelta(minutes=2))
 
 
 def test_slow_listing_cannot_dispatch_after_real_cutoff():
@@ -102,8 +188,6 @@ def test_delayed_watchdog_uses_a_fresh_regular_window_not_a_stale_open():
 
 
 def test_krx_leaders_fresh_window_recovers_missing_scan_but_never_duplicates():
-    from scanner_launch import kr_leaders_fresh_ready
-
     at = datetime.fromisoformat("2026-12-16T10:51:00+09:00")
     target = at.replace(hour=10, minute=5)
     slot = ("kis-intraday.yml", "market", "KRX-leaders", "Korea intraday KRX-leaders", target)
@@ -117,6 +201,7 @@ def test_krx_leaders_fresh_window_recovers_missing_scan_but_never_duplicates():
             (slot[3] + " [fresh regular session]", "completed", "regular_attempt_already_exists"),
             (slot[3] + " [recovery]", "in_progress", "regular_attempt_already_exists"),
             ("Korea intraday KRX", "in_progress", "krx_morning_runner_active"),
+            ("Korea intraday KRX  [fresh regular session]", "in_progress", "krx_morning_runner_active"),
         ]:
             runs = [sample(name, status=status, created=at-timedelta(minutes=1))]
             assert audit(at, get_runs=lambda *a: runs, dispatch=send, enabled=True)[0]["reason"] == reason
