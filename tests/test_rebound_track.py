@@ -263,7 +263,7 @@ class AlertSectionTests(unittest.TestCase):
         self.assertIn("R2 바닥반등", text)
         self.assertIn("눌림 지정가 시가 −2%", text)
         self.assertIn("갭하락 −1%면 취소", text)
-        self.assertIn("5일 보유", text)
+        self.assertIn("5일 모의평가", text)
         # The momentum heading must not claim the rebound plan as its own buy.
         self.assertNotIn("조건부 매수 계획", text.split("[반등 눌림 후보]")[0])
 
@@ -274,14 +274,14 @@ class AlertSectionTests(unittest.TestCase):
         self.assertIn("반등 후보 1종목은 아래", text)
         self.assertIn("[반등 눌림 후보]", text)
 
-    def test_the_line_states_the_track_and_the_waived_stop(self):
+    def test_the_line_labels_the_rebound_track_as_research(self):
         item = row(r3_values())
         evaluate_preopen(report(item), "2026-11-20", AT)
         line = telegram_candidate_line(item)
         self.assertIn("R3 과매도반등", line)
         self.assertIn("시가 −3%", line)
         self.assertIn("RSI 31.0", line)
-        self.assertIn("5일 보유", line)
+        self.assertIn("5일 모의평가", line)
 
 
 class ExecutionTests(unittest.TestCase):
