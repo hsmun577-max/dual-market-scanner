@@ -228,3 +228,31 @@ def test_alert_user_can_distinguish_actionable_price_and_missing_data():
         "missing_pullback_bars": 8, "no_confirmed_breakout": 6})
     assert "감시 14종목" in missing and "자료 미확인으로 보류 8종목" in missing
     assert "지금 매수할 확정 신호는 없어요" in missing
+
+
+def test_telegram_reports_saved_data_holds_separately_from_rejected_candidates():
+    decisions = {"DNYSORCL": "stale_quote", "DAMSSPUS": "missing_pullback_bars",
+                 "DAMSSNDG": "missing_pullback_bars", "DNASNVDA": "no_confirmed_breakout"}
+    counts = {"stale_quote": 1, "missing_pullback_bars": 2, "no_confirmed_breakout": 1}
+    response = Mock(status_code=200, json=lambda: {"ok": True})
+    with patch.object(k, "intraday_delivery_status", return_value=(True, "test")), \
+            patch.object(k.requests, "post", return_value=response) as post:
+        result = k.notify("US-early", [], AT, "example-token", "example-chat",
+                          counts=counts, watch_decisions=decisions)
+    assert result["sent"] and result["confirmed_buys"] == 0
+    msg = "\n".join(c.kwargs["json"]["text"] for c in post.call_args_list)
+    buy_section = msg.split("④ 매수 신호", 1)[1].split("⑤ 관찰 대상", 1)[0]
+    assert "자료 미확인으로 보류 3종목" in buy_section
+    assert "ORCL: 최신 호가 미확인" in buy_section
+    assert "SPUS, SNDG: 체결봉 확인 안 됨" in buy_section
+    assert "NVDA" not in buy_section and "NVDA" in msg
+    assert msg.count("ORCL") == msg.count("SPUS") == msg.count("SNDG") == 1
+
+
+def test_gap_summary_limits_names_and_never_guesses_symbol_or_status():
+    lines, summarized = k.intraday_data_gap_lines("US-open", {
+        "BAD": "missing_quote", "DNASA": "stale_quote",
+        "DNYSB": "missing_quote", "DNASC": "no_confirmed_breakout",
+    }, limit=1)
+    assert lines == ["• A: 최신 호가 미확인", "• 외 1종목"]
+    assert summarized == {"DNASA"}
