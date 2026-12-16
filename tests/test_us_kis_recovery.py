@@ -85,6 +85,7 @@ def test_second_chart_request_is_anchored_to_exact_decision_window(monkeypatch):
     calls = []
     def get(client, path, tr_id, params, **kwargs):
         calls.append(params)
+        assert kwargs.get("tr_cont") == ("N" if params["NEXT"] == "1" else None)
         return {"output2": minute_rows() if params["NEXT"] == "1" else minute_rows()[1:]}
     monkeypatch.setattr(r, "_get", get)
     bars = {CODE: {}}

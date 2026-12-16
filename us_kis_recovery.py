@@ -68,7 +68,7 @@ def read_bars(client, code, opens, closes, *, anchored=False):
                     NMIN="1", PINC="1" if anchored else "0", NEXT="1" if anchored else "",
                     NREC="120", FILL="",
                     KEYB=closes.astimezone(NY).strftime("%Y%m%d%H%M%S") if anchored else ""),
-                   timeout=3)
+                   timeout=3, **({"tr_cont": "N"} if anchored else {}))
     return verified_bars(payload, opens, closes)
 
 

@@ -23,9 +23,11 @@ def _client():
     return Client()
 
 
-def _get(client, path, tr_id, params, *, timeout=6):
-    response = requests.get(BASE + path, headers={**client.headers, "tr_id": tr_id},
-                            params=params, timeout=timeout)
+def _get(client, path, tr_id, params, *, timeout=6, tr_cont=None):
+    headers = {**client.headers, "tr_id": tr_id}
+    if tr_cont is not None:
+        headers["tr_cont"] = tr_cont
+    response = requests.get(BASE + path, headers=headers, params=params, timeout=timeout)
     if response.status_code != 200:
         return {}
     body = response.json()
