@@ -263,7 +263,7 @@ class AlertSectionTests(unittest.TestCase):
         self.assertIn("R2 바닥반등", text)
         self.assertIn("눌림 지정가 시가 −2%", text)
         self.assertIn("갭하락 −1%면 취소", text)
-        self.assertIn("5일 보유", text)
+        self.assertIn("5일 모의평가", text)
         # The momentum heading must not claim the rebound plan as its own buy.
         self.assertNotIn("조건부 매수 계획", text.split("[반등 눌림 후보]")[0])
 
@@ -274,14 +274,14 @@ class AlertSectionTests(unittest.TestCase):
         self.assertIn("반등 후보 1종목은 아래", text)
         self.assertIn("[반등 눌림 후보]", text)
 
-    def test_the_line_states_the_track_and_the_waived_stop(self):
+    def test_the_line_labels_the_rebound_track_as_research(self):
         item = row(r3_values())
         evaluate_preopen(report(item), "2026-11-20", AT)
         line = telegram_candidate_line(item)
         self.assertIn("R3 과매도반등", line)
         self.assertIn("시가 −3%", line)
         self.assertIn("RSI 31.0", line)
-        self.assertIn("5일 보유", line)
+        self.assertIn("5일 모의평가", line)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -299,19 +299,20 @@ class ExecutionTests(unittest.TestCase):
         quote.update(quote_changes)
         return item, quote
 
-    def test_the_plan_becomes_trade_ready_at_the_dip_from_the_observed_open(self):
+    def test_the_observed_open_dip_remains_a_shadow_observation(self):
         item, quote = self.fixture()
         signal = validate_entry(item, quote, self.at, True)
-        self.assertTrue(signal["trade_ready"])
+        self.assertFalse(signal["trade_ready"])
+        self.assertEqual(signal["reason"], "rebound_research_only")
         self.assertEqual(signal["track"], "rebound")
         self.assertEqual(signal["entry_limit"], 10_190.0)
-        self.assertIsNone(signal["stop_price"])
-        self.assertEqual(signal["hold_sessions"], 5)
-        text = format_requested_report([], [signal], dict(completed=True), self.at)
+        self.assertEqual(signal["shadow_risk"]["hold_sessions"], 5)
+        plans = [dict(item["preopen_signal"], symbol=item["symbol"], name=item["name"],
+                      entry_limit=signal["entry_limit"])]
+        text = format_requested_report([], [signal], dict(completed=True), self.at, plans=plans)
         self.assertIn("R2 바닥반등", text)
-        self.assertIn("눌림 지정가 10,190원", text)
-        self.assertNotIn('익절 +6%', text)
-        self.assertIn('고정 손절·목표 없음', text)
+        self.assertIn("모의 진입 상한 10,190원", text)
+        self.assertNotIn("🟢 매수 신호", text)
 
     def test_above_the_dip_it_waits_and_on_a_gap_down_it_is_cancelled(self):
         item, quote = self.fixture(ask=10_300.0, bid=10_290.0)

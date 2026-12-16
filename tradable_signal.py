@@ -5,11 +5,11 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import asset_regime
 from entry_policy import reward_check, score_floor
 from catalyst_track import entry_gate, MIN_ENTRY_VOLUME_RATIO
-from exit_policy import classify_asset, exit_policy_for, exit_contract_for
+from exit_policy import classify_asset, exit_policy_for
 from strategy_router import route_strategies, allows, explanation
 from plan_rule import block_rule, shared_parts
 import today_buy
-from rebound_track import entry_state as rebound_entry_state
+from rebound_track import TRACKS as REBOUND_STRATEGIES, entry_state as rebound_entry_state
 from early_entry_track import entry_state as early_entry_state
 
 def krx_tick(price, *, fund=False):
@@ -78,7 +78,7 @@ def tighter_stock_stop_warning(row):
     return []
 
 
-def rebound_entry(plan,quote,at,result,seen,market='KR'):
+def rebound_entry(plan,quote,result,market='KR',instrument=None):
     """A rebound plan is priced from the observed open, never from the prior close.
 
     The preopen plan carries a rule (open -2% for R2, -3% for R3) and the prior close its
@@ -104,16 +104,26 @@ def rebound_entry(plan,quote,at,result,seen,market='KR'):
     if limit is None or limit<=0:return reject('entry_limit_missing')
     if ask>limit:return reject('waiting_for_entry_price')
     if ask<limit*.98:return reject('price_moved_requires_reanalysis')
-    return dict(result,trade_ready=True,reason='entry_conditions_met',track='rebound',
-        strategy=plan.get('strategy'),label=plan.get('label'),
-        hold_sessions=plan.get('hold_sessions'),stop_policy=plan.get('stop_policy'),
-        reference_price=plan.get('reference_price'),reference_date=plan.get('reference_date'),
-        indicative_entry=ask,entry_limit=limit,entry_floor=None,bid=bid,
-        day_open=number(quote.get('day_open')),gap_pct=state['gap_pct'],
-        stop_price=None,take_profit_price=None,quote_at=seen.isoformat(),
-        stop_pct=None,take_profit_pct=None,exit_policy=exit_contract_for({}, plan),
-        valid_until=(at+timedelta(seconds=30)).isoformat(),generated_at=at.isoformat(),
-        filled=False)
+    # The only existing measured exit for R2/R3 is five-session time-only.
+    # Compare a protected exit in shadow; reaching the old limit is not a live buy.
+    policy = exit_policy_for(instrument)
+    support = number(quote.get('pullback_support'))
+    stop_raw = Decimal(str(ask)) * (1 - Decimal(str(policy.stop_pct)))
+    tick = Decimal('.01') if market == 'US' else Decimal(krx_tick(
+        stop_raw, fund=classify_asset(instrument)[0] == 'fund'))
+    stop = float((stop_raw / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
+    shadow = dict(
+        basis='policy_scenario_not_forecast',
+        scenario_entry=ask, scenario_stop=stop,
+        scenario_take_profit_pct=policy.take_profit_pct,
+        hold_sessions=plan.get('hold_sessions') or 5,
+        support_status=support_stop_reason(bid, stop, support) or 'supported',
+        **reward_check(instrument, ask, ask * (1 + policy.take_profit_pct), bid),
+    )
+    # This is a policy scenario, not a verified target or actionable fill.
+    return dict(result,trade_ready=False,reason='rebound_research_only',
+        track='rebound',strategy=plan.get('strategy'),label=plan.get('label'),
+        entry_limit=limit,shadow_risk=shadow,filled=False)
 
 
 def early_entry(plan,quote,at,result,seen,market='KR',score=None,requirements=None):
@@ -195,8 +205,10 @@ def validate_entry(row,quote,at,session_open):
     strategy = plan.get('strategy') or 'trend'
     if not allows(routing, strategy):
         return dict(reject('strategy_market_mismatch'), detail=explanation(routing))
-    if plan.get('track')=='rebound':
-        return rebound_entry(plan,quote,at,result,seen,row.get('market') or 'KR')
+    if plan.get('track')=='rebound' or strategy in REBOUND_STRATEGIES:
+        if strategy not in REBOUND_STRATEGIES:
+            return reject('rebound_strategy_unverified')
+        return rebound_entry(plan,quote,result,row.get('market') or 'KR',row)
     score=number(forecast.get('composite_score'));created=stamp(forecast.get('generated_at'))
     strategy=plan.get('strategy') or ('early_ma_alignment' if plan.get('track')=='early_entry' else 'trend')
     required=score_floor(row, strategy)
@@ -280,6 +292,8 @@ HOLD_REASON_LABELS = {
     'wrong_plan_session': '계획 세션 아님 · 다음 세션 계획',
     'waiting_for_entry_price': '현재 호가가 매수 상한 초과',
     'price_moved_requires_reanalysis': '가격이 계획 밖으로 이동 · 재분석 필요',
+    'rebound_research_only': '반등 모의평가 · 손절·익절 전략 검증 전 매수 제외',
+    'rebound_strategy_unverified': '반등 전략 확인 불가 · 매수 제외',
     'rebound_open_unverified': '시가 확인 전 · 시가 −2~3% 지정가 대기',
     'early_entry_open_unverified': '시가 확인 전 · 시가 −1% 지정가 대기',
     'quote_unverified_or_stale': '호가 신선도 미확인',
@@ -325,6 +339,10 @@ def plan_line(plan, rule=None):
     if isinstance(score, (int, float)):
         head += f" · 종합 {score:.1f}"
     lines = [head]
+    if plan.get('strategy') in REBOUND_STRATEGIES or plan.get('track') == 'rebound':
+        lines.append('  ' + ' · '.join(
+            (['모의 진입 ' + band[0]] if band else []) + ['반등 모의평가 · 매수 신호 아님']))
+        return '\n'.join(lines)
     if plan.get('strategy_context'):
         lines.append('  ' + explanation(plan['strategy_context']))
     if plan.get('catalyst_summary'):
@@ -351,7 +369,8 @@ def plan_line(plan, rule=None):
 
 def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans=None,
                             market_note=None,plan_total=None):
-    ready=[row for row in signals if row.get('trade_ready') is True]
+    ready=[row for row in signals if row.get('trade_ready') is True
+           and row.get('track') != 'rebound' and row.get('strategy') not in REBOUND_STRATEGIES]
     # 당일 매수 종목: 지금 체결 조건을 통과한 신호가 먼저고, 없으면 오늘 계획을 쓴다.
     # 머리에 한 줄 요약, 종목 줄에는 배지(2026-12-01 지시: "당일매수한종목은 눈에잘띄게").
     today_entries=today_buy.signals([
@@ -396,12 +415,6 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
                     lines.extend(['',head,limit_line + (f" · {until}까지" if until else ""),
                         *tighter_stock_stop_warning(row)])
                 continue
-            if row.get('track')=='rebound':
-                # A rebound entry has no +6% target and no -2% stop on purpose.
-                lines.extend(['',f"• {row['name']} ({code}) · {row.get('label')} · 5일 보유",
-                    f"  눌림 지정가 {row['entry_limit']:,.0f}원 (시가 {row['day_open']:,.0f}원)"
-                    + (f" · {until}까지" if until else "")])
-                continue
             evidence=row.get('catalyst') or {}
             price_parts=[f"매수 {row['entry_limit']:,.0f}원"]
             if target is not None:
@@ -419,11 +432,8 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
             from telegram_text import rest_note
             lines.append(f"   {rest_note(len(ready), 5)} (분석자료 참고)")
         lines.append('')
-        if any(row.get('track') != 'rebound' for row in ready):
-            lines.append('※ 급등 시 트레일링 보유 · 실제 체결가 기준' if plan_rule
-                         else '※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
-        if any(row.get('track') == 'rebound' for row in ready):
-            lines.append('※ 반등 전략: 고정 손절·목표 없음 · 5거래일 만기 · 실제 체결 미확인')
+        lines.append('※ 급등 시 트레일링 보유 · 실제 체결가 기준' if plan_rule
+                     else '※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
     elif any(row.get('reason')=='waiting_for_entry_price' for row in signals):
         lines.extend([f'🟡 매수 대기 · {at:%m/%d %H:%M} KST','분석 조건 충족 · 현재 호가가 매수 상한 초과'])
     elif evaluation.get('decision_completed',0)>0 and not signals:

@@ -1331,7 +1331,7 @@ def telegram_rebound_line(item):
         numbers.append(f"거래량 {volume:.1f}배")
     return (f"• {name} ({code}) · {plan.get('label')}\n"
             + ("  " + " · ".join(numbers) + "\n" if numbers else "")
-            + f"  {entry} · 5일 보유 · 갭하락 −1%면 취소" + quote_note(item))
+            + f"  {entry} · 5일 모의평가 · 갭하락 −1%면 취소" + quote_note(item))
 
 
 def telegram_early_entry_line(item, rule=None):
@@ -1941,7 +1941,7 @@ def brief_preopen_message(report, market=None):
                  else f"시가 대비 {offset:+.0%} 지정가" if offset is not None else "진입가 장중 확인")
         policy = exit_policy_for(row)
         if plan.get("track") == "rebound":
-            rules = f"최대 {plan.get('hold_sessions') or 5}거래일 · 고정 목표·손절 없음"
+            rules = f"{plan.get('hold_sessions') or 5}거래일 모의평가 · 매수 신호 아님"
         else:
             rules = f"목표 +{policy.take_profit_pct:.0%} · 손절 −{policy.stop_pct:.0%}"
         lines.extend(["", f"• {title or row.get('name') or ticker} ({ticker})", f"  {entry} · {rules}"])
@@ -2166,7 +2166,7 @@ def detailed_telegram_message(report):
     if len(confirmed) > 5:
         lines.append(f"   {rest_note(len(confirmed), 5)} (분석자료 참고)")
     if rebound:
-        lines.extend(["", "🟡 [반등 눌림 후보]"])
+        lines.extend(["", "🟡 [반등 눌림 후보] · 모의평가, 매수 신호 아님"])
         for item in rebound[:5]:
             lines.extend(['', telegram_rebound_line(item)])
         if len(rebound) > 5:

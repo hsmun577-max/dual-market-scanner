@@ -216,3 +216,40 @@ def test_theme_override_requires_live_volume_before_buy():
     assert validate_entry(row, quote, AT, True)['reason'] == 'entry_volume_unverified'
     assert validate_entry(row, dict(quote, volume_ratio=0.5), AT, True)['reason'] == 'entry_volume_below_floor'
     assert validate_entry(row, dict(quote, volume_ratio=1.2), AT, True)['trade_ready']
+
+
+def test_rebounds_reach_limit_but_remain_research_for_both_strategies():
+    from unittest.mock import patch
+
+    for strategy, ask, stop in [('bottom_rebound', 9800, 9510),
+                                ('oversold_rebound', 9700, 9410)]:
+        row, quote = fixture()
+        row['preopen_signal'].update(track='rebound', strategy=strategy,
+                                     gap_reference_price=10000, hold_sessions=5)
+        quote.update(day_open=10000, ask=ask, bid=ask - 10, pullback_support=ask - 100)
+        with patch('tradable_signal.allows', return_value=True):
+            signal = validate_entry(row, quote, AT, True)
+        assert not signal['trade_ready']
+        assert signal['reason'] == 'rebound_research_only'
+        assert signal['shadow_risk']['scenario_stop'] == stop
+        assert signal['shadow_risk']['scenario_take_profit_pct'] == .06
+        assert signal['shadow_risk']['support_status'] == 'supported'
+        assert 1 < signal['shadow_risk']['net_reward_risk'] < 2
+        assert '🟢 매수 신호' not in format_requested_report([], [signal], {}, AT)
+
+        legacy = dict(signal, trade_ready=True)
+        assert '🟢 매수 신호' not in format_requested_report([], [legacy], {}, AT)
+
+
+def test_rebound_identity_without_track_is_not_executable_and_fund_stop_is_separate():
+    from unittest.mock import patch
+
+    row, quote = fixture()
+    row['asset_type'] = 'inverse_etf'
+    row['preopen_signal'].update(strategy='bottom_rebound', gap_reference_price=10000)
+    quote.update(day_open=10000, ask=9800, bid=9790)
+    with patch('tradable_signal.allows', return_value=True):
+        signal = validate_entry(row, quote, AT, True)
+    assert not signal['trade_ready']
+    assert signal['shadow_risk']['support_status'] == 'pullback_support_unverified'
+    assert signal['shadow_risk']['scenario_stop'] == 9605
