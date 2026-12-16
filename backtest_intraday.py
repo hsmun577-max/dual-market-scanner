@@ -153,8 +153,13 @@ def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fix
         overseas = row['market'].startswith('US')
         asset_class = row.get('asset_class') or intraday_asset_class(row.get('symbol', ''), overseas)
         evaluator = evaluate_resistance_hold if confirm_resistance_hold else evaluate_first_pullback
+        from kis_intraday import CATALYST_BREAKOUT_VOLUME_RATIO, valid_volume_baseline
+        recorded_floor = row.get("entry_volume_floor")
+        options = ({"volume_floor": recorded_floor}
+                   if asset_class == "stock" and valid_volume_baseline(volume_baseline)
+                   and recorded_floor == CATALYST_BREAKOUT_VOLUME_RATIO else {})
         status, _, limit = evaluator(indexed_bars, signal_quote, signal_at, volume_baseline,
-                                     overseas=overseas, fund=asset_class == 'fund')
+                                     overseas=overseas, fund=asset_class == 'fund', **options)
         if limit is None:
             return {"status": status, "volume_basis": basis}
         decision = row.get("entry_decision")

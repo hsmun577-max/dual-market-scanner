@@ -256,3 +256,46 @@ def test_gap_summary_limits_names_and_never_guesses_symbol_or_status():
     }, limit=1)
     assert lines == ["• A: 최신 호가 미확인", "• 외 1종목"]
     assert summarized == {"DNASA"}
+
+
+def test_only_confirmed_catalyst_with_same_clock_volume_unlocks_1_6x():
+    def verdict(volume, *, event, baseline=100, bid=None, extra=None):
+        bars, quote, context, company = sample()
+        bars[2].update(volume=volume, trade_value=bars[2]["close"]*volume)
+        if bid is not None:
+            quote.update(bid=bid)
+        with patch("catalyst_track.confirmed_catalyst", return_value={"eligible": event}), \
+                patch.object(k, "build_company_forecast", return_value=dict(composite_score=75, base_price=10700)):
+            status, row = k.evaluate_candidate(bars, quote, AT, "KRX", "005930", context, False,
+                           company=company, volume_baseline=baseline, require_pullback=True,
+                           allow_resistance_hold=True, **(extra or {}))
+        return status, row, company["intraday_volume_floor"]
+    accepted, row, floor = verdict(160, event=True)
+    assert accepted == "buy_signal" and row[1] == floor == 1.6
+    assert verdict(159, event=True)[0] != "buy_signal"
+    assert verdict(199, event=False) == ("no_confirmed_breakout", None, 2.)
+    assert verdict(200, event=False)[0] == "buy_signal"
+    assert verdict(160, event=True, baseline=None)[0] == "historical_volume_unverified"
+    assert verdict(160, event=True, bid=9990)[0] != "buy_signal"
+    assert verdict(160, event=True, extra={"continuation_watch": True})[2] == 2.0
+
+
+def test_replay_and_watch_use_the_recorded_catalyst_floor_not_legacy_two():
+    bars, q, _, _ = sample()
+    bars[2].update(volume=160, trade_value=bars[2]["close"]*160)
+    row = dict(market="KRX", symbol="005930", asset_class="stock", signal_at=AT.isoformat(),
+               daily_eligible=True, entry_rule="resistance_hold", volume_baseline=100,
+               bars=[dict(bar, start=(AT-timedelta(minutes=25-5*i)).isoformat())
+                     for i, bar in bars.items()],
+               quotes=[dict(at=q["event_time"], bid=q["bid"], ask=q["ask"])],
+               entry_decision="buy_signal")
+    assert replay(row, 10, confirm_resistance_hold=True)["status"] == "no_confirmed_breakout"
+    row["entry_volume_floor"] = 1.6
+    assert replay(row, 10, confirm_resistance_hold=True)["status"] == "missing_entry_quote"
+    audit = k.entry_gate_audit(bars,q,AT,100,"supported",volume_floor=1.6)
+    assert audit["slot_3_volume_passed"] is True and audit["slot_3_volume_2x"] is False
+    bars[2]["volume"] = 159
+    audit = k.entry_gate_audit(bars,q,AT,100,"supported",volume_floor=1.6)
+    result = k.named_watch_lines("KRX", {"005930":"no_confirmed_breakout"}, {"005930":audit},
+                               {}, {}, {}, set())
+    assert "기준 1.6배" in result[0] and "1.6배" in result[1]
