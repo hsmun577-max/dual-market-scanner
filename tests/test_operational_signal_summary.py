@@ -210,3 +210,21 @@ def test_impulse_route_requires_live_retest_and_does_not_override_ten_percent_ga
         opts['impulse_setup']['reference_close'] = 9100
         assert k.evaluate_candidate(*args, prior_highs=(10000,), **opts) == (
             'continuation_catalyst_unverified', None)
+
+
+def test_alert_user_can_distinguish_actionable_price_and_missing_data():
+    row = ("DNASABCD", 2.4, .05, 99, 100, 97, (106, "급락 뒤 회복·고점 돌파 지지"))
+    company = {row[0]: {"forecast": {"composite_score": 75}}}
+    live = k.brief_intraday_message("US-open", [row], AT, company)
+    deadline = (AT + timedelta(seconds=30)).astimezone(k.KST)
+    assert f"한국시간 {deadline:%m/%d %H:%M:%S}까지" in live
+    assert "새 매도호가가 진입 상한 이하면 지정가 검토" in live
+    assert "상한 초과·호가 미확인·시간 만료 시 매수 보류" in live
+    assert "급락 뒤 회복·고점 돌파 지지" in live
+    assert "주당 손절 거리 $3.00" in live and "2.0:1 (비용 제외)" in live
+    expired = k.brief_intraday_message("US-open", [row], AT, company, expired=True)
+    assert "이 메시지로 매수하지 말고" in expired and "$100.00" not in expired
+    missing = k.brief_intraday_message("NXT", [], AT, counts={
+        "missing_pullback_bars": 8, "no_confirmed_breakout": 6})
+    assert "감시 14종목" in missing and "자료 미확인으로 보류 8종목" in missing
+    assert "지금 매수할 확정 신호는 없어요" in missing

@@ -3284,7 +3284,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
     label = f"{at.astimezone(zone):%m/%d %H:%M:%S}" + (" 뉴욕" if overseas else " 한국")
     ready = confirmed_intraday_rows(candidates, companies)
     if expired:
-        return f"🟡 {area} · 매수 보류\n{label} 판정 · 호가 유효시간이 지나 재확인이 필요합니다."
+        return f"🟡 {area} · 매수 보류\n{label} 판정 · 유효시간 만료. 이 메시지로 매수하지 말고 새 신호를 기다리세요."
     if not ready:
         details = sorted((counts or {}).items(), key=lambda row: (-row[1], row[0]))
         no_data = {"subscription_failed", "missing_pullback_bars", "missing_quote", "stale_quote",
@@ -3300,14 +3300,20 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                                       "stale_quote","vwap_unverified","historical_volume_unverified"}
                             for status, _ in details):
             line = "확정 매수 없음 · 일부 시세 확인 안 됨"
-        lines = [f"🟡 {area} · {line}", label]
+        lines = [f"🟡 {area} · {line}", label, "지금 매수할 확정 신호는 없어요. 관찰 종목은 추가 확인이 필요해요."]
         if details:
+            gaps = sum(n for status, n in details if status in no_data)
+            if gaps:
+                lines.append(f"자료 미확인으로 보류 {gaps}종목 · 조건 미충족과 별도")
             lines.append(f"감시 {sum(n for _, n in details)}종목 · " + " · ".join(
                 f"{NO_SIGNAL_REASONS.get(status, '기타 진입 조건 미충족')} {n}" for status, n in details[:2]))
         return "\n".join(lines)
-    lines = [f"🟢 {area} · 매수 신호 {len(ready)}종목", f"{label} 판정 · 체결 미확인"]
+    deadline = (at + timedelta(seconds=30)).astimezone(KST)
+    lines = [f"🟢 {area} · 매수 신호 {len(ready)}종목", f"{label} 판정 · 체결 미확인",
+             f"한국시간 {deadline:%m/%d %H:%M:%S}까지 · 새 매도호가가 진입 상한 이하면 지정가 검토",
+             "상한 초과·호가 미확인·시간 만료 시 매수 보류. 지지선이나 손절가를 깨면 진입 금지"]
     shown = []
-    for symbol, ratio, _spread, _price, entry, stop, _scenario in ready[:5]:
+    for symbol, ratio, _spread, _price, entry, stop, scenario in ready[:5]:
         company = companies[symbol]
         ticker = symbol[4:] if overseas else symbol
         instrument = intraday_instrument(symbol, overseas, company)
@@ -3321,6 +3327,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
             lines.extend(["",f"• {instrument['name']} ({ticker}) · {label}",
                           f"  진입 상한 {price(entry)} · 최대 {starter['shares']}주",
                           f"  목표 {price(starter['target'])} · 손절 {price(stop)}",
+                          f"  상한에 체결 시 주당 손절 거리 {price(entry-stop)} (비용 제외)",
                           f"  같은 시간대 거래량 {ratio:.1f}배 · 비용 반영 손익비 {starter['actual_reward_risk']:.1f}:1"])
             if starter.get("rationale"):
                 lines.append(f"  상승 근거: {starter['rationale']}")
@@ -3335,11 +3342,17 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         target = entry * (1 + policy.take_profit_pct)
         reason = ("초반 고점 돌파 후 지지" if company.get("intraday_entry_rule") == "resistance_hold"
                   else "거래량 가중평균가 회복·첫 눌림 지지")
+        if (isinstance(scenario, (tuple, list)) and len(scenario) > 1
+                and isinstance(scenario[1], str) and scenario[1]):
+            reason = scenario[1]
         levels = f"  진입 상한 {price(entry)} · 목표 {price(target)}"
         if stop is not None:
             levels += f" · 손절 {price(stop)} (−{policy.stop_pct:.0%})"
         lines.extend(["", f"• {instrument['name']} ({ticker})", levels,
                       f"  {reason} · 거래량 {ratio:.1f}배"])
+        if stop is not None and 0 < stop < entry < target:
+            risk = entry - stop
+            lines.append(f"  상한에 체결 시 주당 손절 거리 {price(risk)} · 목표/손절 거리 {(target-entry)/risk:.1f}:1 (비용 제외)")
         if company.get("premarket_context"):
             from us_premarket_context import symbol_line
             context_line = symbol_line(company["premarket_context"])
@@ -3362,7 +3375,6 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         shown.append({"ticker": ticker, "name": instrument["name"]})
     if len(ready) > 5:
         lines.append(rest_note(len(ready), 5, "종목"))
-    lines.append(f"호가 재확인: {(at.astimezone(zone)+timedelta(seconds=30)):%H:%M:%S}까지")
     return today_buy.mark_text("\n".join(lines), today_buy.signals(shown))
 
 
