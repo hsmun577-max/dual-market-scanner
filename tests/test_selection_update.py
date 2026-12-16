@@ -122,3 +122,18 @@ class SelectionRegressionTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+def test_rank_audit_disambiguates_candidate_and_cap_without_changing_picks():
+    records = [
+        dict(mksc_shrn_iscd=code, hts_kor_isnm=code, acml_tr_pbmn=turnover, prdy_ctrt=gain)
+        for code, turnover, gain in [
+            ('005930', 2_000_000_000, 2), ('047810', 2_000_000_000, -1),
+            ('000660', 2_000_000_000, 3), ('035420', 1, 4), ('000270', 'bad', 2)
+        ]
+    ]
+    audit = {}
+    assert select_intraday_leaders(records, limit=1, outcomes=audit) == select_intraday_leaders(records, limit=1)
+    assert audit == {'005930': 'eligible', '047810': 'outside_live_rank_gain',
+                     '000660': 'rank_limit', '035420': 'below_live_rank_turnover',
+                     '000270': 'invalid_ranking_fields'}

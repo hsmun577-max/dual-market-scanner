@@ -61,6 +61,8 @@ DECISION_LABELS = {
     "invalid_price_targets": "목표가 근거 미확인",
     "catalyst_not_verified": "최신 호재 근거 미확인",
     "insufficient_catalyst_upside_room": "호재를 반영해도 목표가까지 여유 부족",
+    "rebound_research_only": "반등 모의평가 · 손절·익절 전략 검증 전 매수 제외",
+    "rebound_strategy_unverified": "반등 전략 확인 불가 · 매수 제외",
     "rebound_gap_down_cancelled": "시가 갭하락으로 반등 진입 취소",
     "rebound_reference_price_missing": "반등 기준가 미확인",
 }

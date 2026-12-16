@@ -1700,7 +1700,7 @@ def domestic_leader_listing(leaders, previous_session, path=Path("opening-scan/l
     return selected
 
 
-def korean_intraday_leaders(market, app_key, app_secret, watch=None):
+def korean_intraday_leaders(market, app_key, app_secret, watch=None, audit=None):
     base = "https://openapi.koreainvestment.com:9443"
     auth = requests.post(base + "/oauth2/tokenP", timeout=8, json={
         "grant_type": "client_credentials", "appkey": app_key, "appsecret": app_secret,
@@ -1722,7 +1722,7 @@ def korean_intraday_leaders(market, app_key, app_secret, watch=None):
     body = response.json()
     if body.get("rt_cd") != "0" or not isinstance(body.get("output"), list):
         raise RuntimeError("KIS 장중 거래대금 순위 응답 오류")
-    ranked = select_intraday_leaders(body["output"], limit=30)
+    ranked = select_intraday_leaders(body["output"], limit=30, outcomes=audit)
     INTRADAY_RANK_QUOTES[market] = turnover_quote_rows(body["output"], market)
     if watch is not None:
         watch.update(theme_watch.rank_watch(body["output"], fund_name=FUND_NAME))
@@ -1737,24 +1737,42 @@ def korean_intraday_leaders(market, app_key, app_secret, watch=None):
         except (requests.RequestException, ValueError, TypeError) as exc:
             print(f"{market} DART 계약 후보 조회 실패 ({type(exc).__name__})")
     selected = list(dict.fromkeys([*catalysts, *ranked]))[:len(SYMBOLS)]
+    if audit is not None:
+        for code in ranked:
+            audit[code] = "leader_selected" if code in selected else "leader_slot_limit"
     return {symbol: ranked[symbol] for symbol in selected}
 
 
-def select_intraday_leaders(rows, limit=None):
+def select_intraday_leaders(rows, limit=None, outcomes=None):
     limit = len(SYMBOLS) if limit is None else limit
     leaders = {}
     for row in rows:
         symbol = str(row.get("mksc_shrn_iscd") or "")
+        if not re.fullmatch(r"[0-9A-Z]{6}", symbol):
+            continue
+        name = str(row.get("hts_kor_isnm") or symbol)
         try:
             turnover = int(row.get("acml_tr_pbmn") or 0)
             gain = float(row.get("prdy_ctrt") or 0)
         except (ValueError, TypeError):
-            continue
-        name = str(row.get("hts_kor_isnm") or symbol)
-        if (re.fullmatch(r"[0-9A-Z]{6}", symbol) and turnover >= 1_000_000_000 and 0 < gain <= theme_watch.LEADER_GAIN_CAP
-                and instrument_rejection_reason(symbol, name) is None):
-            leaders.setdefault(symbol, name)
-        if len(leaders) >= limit:
+            reason = "invalid_ranking_fields"
+        else:
+            if turnover < 1_000_000_000:
+                reason = "below_live_rank_turnover"
+            elif not 0 < gain <= theme_watch.LEADER_GAIN_CAP:
+                reason = "outside_live_rank_gain"
+            elif instrument_rejection_reason(symbol, name) is not None:
+                reason = "instrument_excluded"
+            elif symbol in leaders or len(leaders) < limit:
+                leaders.setdefault(symbol, name)
+                reason = "eligible"
+            else:
+                reason = "rank_limit"
+        if outcomes is not None and symbol not in leaders:
+            outcomes.setdefault(symbol, reason)
+        elif outcomes is not None:
+            outcomes[symbol] = "eligible"
+        if outcomes is None and len(leaders) >= limit:
             break
     return leaders
 
@@ -2017,6 +2035,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     trigger = "vwap_first_pullback" if require_pullback else "breakout_v2"
     company.pop("intraday_entry_rule", None)
     company.pop("continuation", None)
+    company.pop("catalyst_entry_gate", None)
+    company.pop("catalyst_track", None)
     catalyst = {}
     if require_pullback:
         status, metrics, limit = evaluate_first_pullback(
@@ -2046,7 +2066,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
             tone = entry_gate((quote or {}).get("ask") or (quote or {}).get("price"),
                               (bars.get(0) or {}).get("open"),
                               bars[2]["volume"] / reference if reference and reference > 0 else None)
-            company["catalyst_entry_gate"] = tone
+            company["catalyst_entry_gate"] = dict(tone, technical_route=trigger if metrics is not None else None)
             company["catalyst_track"] = catalyst
             if not tone["allowed"]:
                 return tone["reason"], None
@@ -2323,6 +2343,14 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                  context_status(evidence or [],samples_path.stem,code,decision_at))
             for code in symbols
         }}
+        catalyst_conflicts = {}
+        for code, status in decisions.items():
+            gate = ((companies or {}).get(code) or {}).get("catalyst_entry_gate") or {}
+            route = gate.get("technical_route")
+            if not gate.get("allowed") and route and status == gate.get("reason"):
+                catalyst_conflicts[code] = dict(technical_route=route, blocked_by=status)
+        if catalyst_conflicts:
+            coverage["catalyst_route_conflicts"] = catalyst_conflicts
         used_rotation = {code: data for code in decisions
             if (data := ((companies or {}).get(code, {}).get("forecast") or {}).get("evidence", {}).get("theme_rotation"))}
         if used_rotation:
@@ -3735,11 +3763,13 @@ def main():
         theme_observations = {}
         us_discovery = None
         us_ranked = []
+        leader_audit = {}
         if args.intraday_leaders:
             lookup_at = scheduled_open - timedelta(minutes=15)
             sleep(max(0, (lookup_at - datetime.now(local_zone)).total_seconds()))
             try:
-                leaders = korean_intraday_leaders(market, app_key, app_secret, watch=theme_observations)
+                leaders = korean_intraday_leaders(market, app_key, app_secret, watch=theme_observations,
+                                                   audit=leader_audit)
             except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
                 raise RuntimeError(f"KIS 장중 순위 조회 실패 ({type(exc).__name__})") from None
             symbols = list(leaders)
@@ -3931,6 +3961,14 @@ def main():
                 print(f"{market} 주도테마 관찰(매수 아님): {', '.join(theme_codes)}", flush=True)
             if issuer_codes:
                 print(f"{market} 새 호재·거래량 급증 관찰(매수 아님): {', '.join(issuer_codes)}", flush=True)
+        if args.intraday_leaders:
+            # Ranked response only, not the whole exchange or proof of receipt.
+            dump(Path(f"{market}-leader-discovery-replay.json"), dict(
+                checked_at=datetime.now(local_zone).isoformat(),
+                market=market, scope="kis_volume_rank_response",
+                rank_outcomes=leader_audit,
+                assigned_symbols=[code for code in symbols if re.fullmatch(r"[0-9A-Z]{6}", code)],
+            ), indent=2)
         if symbols:
             opens = collection_open(opens, datetime.now(local_zone))
         # Observe the extra symbols on the same tape without adding costly entry research.

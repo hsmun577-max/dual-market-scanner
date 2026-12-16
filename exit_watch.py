@@ -30,6 +30,7 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 from exit_policy import FUND_STOP_PCT, ExitTracker, exit_policy_for, exit_contract_for
+from rebound_track import TRACKS as REBOUND_STRATEGIES
 from theme_sectors import session_progress
 import today_buy
 
@@ -78,14 +79,15 @@ def positions_from_report(report, market=None):
     """분석 보고서의 조건부 계획을 보유 감시 대상으로 바꾼다.
 
     진입은 계획이 가리키는 세션의 지정가(`entry_limit`)이고, 그 가격에 샀다는 것은 가정이다.
-    반등·단기 초입 트랙도 자기 진입가를 그대로 쓴다. 만기 세션은 진입 세션부터 다섯 거래일이다.
+    반등 모의계획은 제외한다. 만기 세션은 진입 세션부터 다섯 거래일이다.
     """
     report = report or {}
     positions = []
     entry_session = _day(report.get("preopen_session"))
     for row in report.get("results") or []:
         plan = (row or {}).get("preopen_signal") or {}
-        if plan.get("status") != "conditional_buy":
+        if (plan.get("status") != "conditional_buy" or plan.get("track") == "rebound"
+                or plan.get("strategy") in REBOUND_STRATEGIES):
             continue
         if market and row.get("market") != market:
             continue

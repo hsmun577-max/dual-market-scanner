@@ -174,7 +174,10 @@ def test_bar_stop_recovery_gap_and_both_barriers_are_not_optimistic(opening, hig
 def test_rebound_monitor_uses_its_time_exit_contract_and_cannot_read_future_bars():
     item = row()
     item['preopen_signal'].update(track='rebound', strategy='bottom_rebound', stop_pct=None, take_profit_pct=None)
-    position = positions_from_report(dict(results=[item]), 'KR')[0]
+    assert positions_from_report(dict(results=[item]), 'KR') == []
+    # Already persisted positions retain the legacy exit contract.
+    position = dict(symbol=item['symbol'], market='KR', entry=10000,
+                    entry_session='2026-12-04', exit_contract=exit_contract_for(item), stop_pct=None)
     assert position['exit_contract'] == exit_contract_for(item)
     assert position['stop_pct'] is None
     frame = pd.DataFrame(dict(Open=[10000, 9500], High=[10100, 9600], Low=[9400, 9000],
