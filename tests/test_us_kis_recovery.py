@@ -79,3 +79,29 @@ def test_mixed_results_do_not_call_data_gaps_failed_buy_criteria():
           counts={"missing_pullback_bars":7,"stale_quote":2,"no_confirmed_breakout":8})
     assert "확정 매수 없음 · 일부 시세 확인 안 됨" in text
     assert "시세 자료 부족" not in text
+
+
+def test_second_chart_request_is_anchored_to_exact_decision_window(monkeypatch):
+    calls = []
+    def get(client, path, tr_id, params, **kwargs):
+        calls.append(params)
+        assert kwargs.get("tr_cont") == ("N" if params["NEXT"] == "1" else None)
+        return {"output2": minute_rows() if params["NEXT"] == "1" else minute_rows()[1:]}
+    monkeypatch.setattr(r, "_get", get)
+    bars = {CODE: {}}
+    now = CLOSES + timedelta(seconds=1)
+    result = asyncio.run(r.repair(object(), [CODE], bars, {CODE: book(now)}, {},
+            set(), set(), OPENS, CLOSES, lambda: now,
+            fetch_quote=lambda *a: book(now)))
+    assert calls[0]["NEXT"] == "" and calls[0]["NREC"] == "120"
+    assert calls[1]["PINC"] == "1" and calls[1]["KEYB"] == "20261214102500"
+    assert result[CODE]["chart_retry"] == "window_cursor"
+    assert r.complete_bars(bars[CODE])
+
+
+def test_during_repair_accepts_delayed_arrival_but_not_stale_or_future_book():
+    now = CLOSES + timedelta(seconds=2)
+    assert r.late_stream_book_ok(book(CLOSES - timedelta(seconds=3)), CODE, now, OPENS)
+    assert not r.late_stream_book_ok(book(CLOSES - timedelta(seconds=11)), CODE, now, OPENS)
+    assert not r.late_stream_book_ok(book(now + timedelta(seconds=1)), CODE, now, OPENS)
+    assert not r.late_stream_book_ok(book(now, "NAS"), CODE, now, OPENS)

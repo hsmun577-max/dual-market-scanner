@@ -80,3 +80,21 @@ def test_requested_regular_history_remains_separate_from_premarket():
     assert fetch_slot(client,"DNYSRBLX",start,get=get) is None
     assert fetch_slot(client,"DNYSRBLX",start.replace(hour=8),get=get,regular=True) is None
     assert len(seen)==1
+
+
+def test_retry_only_transient_history_failures_after_other_symbols():
+    import requests
+    calls = []
+    def fetch(client, symbol, at):
+        key = (symbol, at.day)
+        calls.append(key)
+        if symbol == "DAMSSNDG" and at.day == 4 and calls.count(key) == 1:
+            raise requests.Timeout()
+        if at.day == 2:
+            return None
+        return 90
+    out = {}
+    load_baselines(None, ["DAMSSNDG", "DNASNVDA"], datetime(2026, 12, 8, 4, tzinfo=NY),
+                   [date(2026, 12, d) for d in [7, 4, 3, 2]], out, fetch=fetch)
+    assert calls[-1] == ("DAMSSNDG", 4) and calls.count(("DAMSSNDG", 2)) == 1
+    assert out == {"DNASNVDA": 90, "DAMSSNDG": 90}

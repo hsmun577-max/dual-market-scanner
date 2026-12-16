@@ -14,6 +14,10 @@ VENUES = {"DNAS": "NAS", "DNYS": "NYS", "DAMS": "AMS"}
 PATH = "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice"
 
 
+class RetryableVolumeError(requests.RequestException):
+    """Transient KIS throttling or server error, not an empty trading window."""
+
+
 def same_slot_shares(rows, start):
     """Use exact New York event time and one record per minute, never a missing zero."""
     end = start + timedelta(minutes=5)
@@ -65,6 +69,8 @@ def fetch_slot(client, feed_symbol, start, *, get=requests.get, regular=False):
                     PINC="1", NEXT="1", NREC="120", FILL="", KEYB=end.strftime("%Y%m%d%H%M%S")),
         timeout=5,
     )
+    if response.status_code == 429 or 500 <= response.status_code < 600:
+        raise RetryableVolumeError(f"KIS volume HTTP {response.status_code}")
     if response.status_code != 200:
         return None
     body = response.json()
@@ -81,20 +87,42 @@ def load_baselines(client, symbols, opens, prior_days, destination, *, minimum=3
         return
     days = sorted({day for day in prior_days if day < start.date()}, reverse=True)
     deadline = clock() + budget_seconds
+    pending = {}
+    options = {"regular": True} if regular else {}
     for symbol in symbols:
-        volumes = []
+        volumes, failed = {}, []
         for day in days:
             if clock() >= deadline:
                 return
+            at = datetime.combine(day, start.time(), tzinfo=NY)
             try:
-                value = fetch(client, symbol, datetime.combine(day, start.time(), tzinfo=NY),
-                              **({"regular": True} if regular else {}))
+                value = fetch(client, symbol, at, **options)
+            except (RetryableVolumeError, requests.Timeout, requests.ConnectionError):
+                failed.append(at)
+                continue
             except (requests.RequestException, ValueError, TypeError):
                 continue
             if value is not None and math.isfinite(value) and value > 0:
-                volumes.append(value)
+                volumes[at] = value
         if len(volumes) >= minimum:
-            destination[symbol] = sum(volumes) / len(volumes)
+            destination[symbol] = sum(volumes.values()) / len(volumes)
+        elif failed and len(volumes) + len(failed) >= minimum:
+            pending[symbol] = volumes, failed
+
+    # Retry only actual transport failures, after giving every symbol a first pass.
+    # Known empty or invalid bars are not replaced by zero or an older session.
+    for symbol, (volumes, failed) in pending.items():
+        for at in failed:
+            if clock() >= deadline:
+                return
+            try:
+                value = fetch(client, symbol, at, **options)
+            except (requests.RequestException, ValueError, TypeError):
+                continue
+            if value is not None and math.isfinite(value) and value > 0:
+                volumes[at] = value
+        if len(volumes) >= minimum:
+            destination[symbol] = sum(volumes.values()) / len(volumes)
 
 
 def start_history(symbols, opens, calendar, previous_session, destination, *, sessions=5, minimum=3, regular=False):

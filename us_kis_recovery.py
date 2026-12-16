@@ -58,13 +58,28 @@ def verified_bars(payload, opens, closes):
     return bars if complete_bars(bars) else {}
 
 
-def read_bars(client, code, opens, closes):
+def read_bars(client, code, opens, closes, *, anchored=False):
     if code[1:4] not in US_EXCHANGES or not code[4:] or not code.startswith("D"):
         return {}
+    # First read the latest page. On retry request the actual decision window
+    # instead of repeatedly reading a rolling page which may omit the window.
     payload = _get(client, "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice",
-                   "HHDFS76950200", dict(AUTH="",EXCD=code[1:4],SYMB=code[4:],
-                    NMIN="1",PINC="0",NEXT="",NREC="60",FILL="",KEYB=""), timeout=3)
+                   "HHDFS76950200", dict(AUTH="", EXCD=code[1:4], SYMB=code[4:],
+                    NMIN="1", PINC="1" if anchored else "0", NEXT="1" if anchored else "",
+                    NREC="120", FILL="",
+                    KEYB=closes.astimezone(NY).strftime("%Y%m%d%H%M%S") if anchored else ""),
+                   timeout=3, **({"tr_cont": "N"} if anchored else {}))
     return verified_bars(payload, opens, closes)
+
+
+def read_anchored_bars(client, code, opens, closes):
+    return read_bars(client, code, opens, closes, anchored=True)
+
+
+def late_stream_book_ok(book, code, received, opens):
+    """A valid book can arrive during REST repair with a pre-cutoff event time."""
+    from us_premarket_books import event_time
+    return verified(book, code, received) and event_time(book) >= opens
 
 
 def read_quote(client, symbol, exchange):
@@ -72,11 +87,14 @@ def read_quote(client, symbol, exchange):
 
 
 async def repair(client, symbols, bars, quotes, fallback, rejected, incomplete, opens, closes, now,
-                 *, fetch_bars=read_bars, fetch_quote=read_quote, parallel=4):
+                 *, fetch_bars=read_bars, fetch_quote=read_quote, retry_bars=None,
+                 pause=asyncio.sleep, parallel=4):
     """Up to two reads per gap, capped in wall clock. Mutate only from verified responses."""
     if client is None or not closes <= now() < closes+GRACE:
         return {}
     deadline = closes+GRACE
+    if retry_bars is None:
+        retry_bars = read_anchored_bars if fetch_bars is read_bars else fetch_bars
     diag = {}
     throttle = asyncio.Semaphore(parallel)
     timings = {}
@@ -85,11 +103,24 @@ async def repair(client, symbols, bars, quotes, fallback, rejected, incomplete, 
         state = diag.setdefault(code, {})
         async with throttle:
             while now() < deadline and state.get(kind+"_attempts",0) < 2:
-                state[kind+"_attempts"] = state.get(kind+"_attempts",0)+1
+                attempts = state.get(kind+"_attempts", 0)
+                if kind == "quote" and attempts:
+                    # Avoid reading the same stale snapshot twice in rapid succession.
+                    await pause(min(1.0, max(0., (deadline-now()).total_seconds()-2.5)))
+                    if now() >= deadline:
+                        state[kind] = "deadline"
+                        return
+                    if latest(quotes.get(code), fallback.get(code), code, now()):
+                        state[kind] = "fresh_book_available"
+                        return
+                state[kind+"_attempts"] = attempts + 1
                 state[kind] = "pending"
                 try:
                     if kind == "bars":
-                        found = await asyncio.to_thread(fetch_bars,client,code,opens,closes)
+                        reader = retry_bars if attempts else fetch_bars
+                        if attempts and reader is read_anchored_bars:
+                            state["chart_retry"] = "window_cursor"
+                        found = await asyncio.to_thread(reader,client,code,opens,closes)
                     else:
                         found = await asyncio.to_thread(fetch_quote,client,code[4:],code[1:4])
                     checked = now()
