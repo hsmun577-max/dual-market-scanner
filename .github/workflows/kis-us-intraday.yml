@@ -160,8 +160,11 @@ jobs:
           python -u kis_intraday.py "$WINDOW" "${context_args[@]}" 2>&1 | tee intraday-status.log
           result=${PIPESTATUS[0]}
           if [[ $result -ne 0 ]]; then
-            printf '### 장중 수집 실패 (%s)\n\n' "$WINDOW" >> "$GITHUB_STEP_SUMMARY"
-            tail -n 1 intraday-status.log >> "$GITHUB_STEP_SUMMARY"
+            if [[ -s "$WINDOW-delivery.json" && -s "$WINDOW-decisions-replay.json" ]]; then
+              printf '### 장중 판정 완료, 텔레그램 발송 미확인 (%s)\n\n' "$WINDOW" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '### 장중 수집·판정 미완료 (%s)\n\n' "$WINDOW" >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           exit "$result"
       - name: Save 04:15 candidates
@@ -196,5 +199,4 @@ jobs:
             *-scan-status.json
             *-launch-*.json
             *-intraday-entry-watch.json
-            intraday-status.log
           if-no-files-found: ignore

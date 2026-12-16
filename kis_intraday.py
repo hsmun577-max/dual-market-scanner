@@ -3622,38 +3622,75 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
                               decision=decision.splitlines(),observation=[*watch,*summary.splitlines()],
                               positions=tracked or (),at=closes)
 
-    for part in split_telegram_text(rendered(expired)):
-        allowed, reason = (delivery_status(market, datetime.now(KST)) if mode == "preopen"
-                           else intraday_delivery_status(market, datetime.now(KST), closes))
-        if not allowed:
-            result.update(suppressed_by_gate=True, reason=reason)
-            print(f"Telegram suppressed_by_gate {market} before send: {reason}", flush=True)
-            return result
-        if result["actionable_buys"] and datetime.now(KST) - closes > timedelta(seconds=30):
-            result.update(actionable_buys=0, reason="entry_quote_expired")
-            part = rendered(expired=True)
-        try:
-            response = requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": part},
-                timeout=10, allow_redirects=False,
-            )
-            if response.status_code != 200:
-                result["reason"] = f"telegram_http_{response.status_code}"
-                raise RuntimeError(f"Telegram 발송 실패 (HTTP {response.status_code})")
-            if response.json().get("ok") is not True:
-                result["reason"] = "telegram_not_accepted"
-                raise RuntimeError("Telegram이 발송을 확인하지 않았습니다")
-        except (requests.RequestException, ValueError, AttributeError, RuntimeError) as exc:
-            result["delivery_state"] = "partial" if result["parts_sent"] else "not_confirmed"
-            if not isinstance(exc,RuntimeError):
-                result["reason"] = "telegram_response_unconfirmed"
+    # Only repeat requests that are known not to have reached/been accepted
+    # by Telegram. A read timeout or a broken response can occur *after* send.
+    parts = split_telegram_text(rendered(expired))
+    index = 0
+    while index < len(parts):
+        retries = 0
+        while True:
+            current = datetime.now(KST)
+            allowed, reason = (delivery_status(market, current) if mode == "preopen"
+                               else intraday_delivery_status(market, current, closes))
+            if not allowed:
+                result.update(suppressed_by_gate=True, reason=reason)
+                if result["parts_sent"]:
+                    result["delivery_state"] = "partial"
+                return result
+            if result["actionable_buys"] and current - closes > timedelta(seconds=30):
+                result.update(actionable_buys=0, reason="entry_quote_expired")
+                if result["parts_sent"]:
+                    result.update(suppressed_by_gate=True, delivery_state="partial")
+                    return result
+                parts = split_telegram_text(rendered(expired=True))
+
+            retry_delay = None
+            attempts = result.get("requests_attempted", 0) + 1
+            result["requests_attempted"] = attempts
+            try:
+                response = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": chat_id, "text": parts[index]},
+                    timeout=(3, 7), allow_redirects=False,
+                )
+                status = response.status_code
+                if status != 200:
+                    failure = f"telegram_http_{status}"
+                    if status == 429:
+                        try:
+                            delay = response.json()["parameters"]["retry_after"]
+                            if type(delay) is int and 1 <= delay <= 5:
+                                retry_delay = delay
+                        except (ValueError, TypeError, KeyError):
+                            pass
+                elif response.json().get("ok") is not True:
+                    failure = "telegram_not_accepted"
+                else:
+                    break
+            except requests.ConnectTimeout:
+                failure = "telegram_connect_timeout"
+                retry_delay = 1
+            except requests.ReadTimeout:
+                failure = "telegram_read_timeout"
+            except requests.RequestException:
+                failure = "telegram_transport_unconfirmed"
+            except (ValueError, AttributeError):
+                failure = "telegram_invalid_response"
+
+            if retry_delay is not None and retries == 0:
+                # One bounded retry. Recheck trading window and freshness above
+                # before replaying this particular, not-yet-accepted part.
+                retries += 1
+                result["transport_retries"] = result.get("transport_retries", 0) + 1
+                sleep(retry_delay)
+                continue
+            result.update(reason=failure, delivery_state="partial" if index else "not_confirmed")
             if mode == "intraday":
                 dump(Path(f"{market}-delivery.json"), result)
-            if isinstance(exc,RuntimeError):
-                raise
-            raise RuntimeError("Telegram 발송 응답 오류") from None
+            detail = f"HTTP {status}" if failure.startswith("telegram_http_") else failure
+            raise RuntimeError(f"Telegram 발송 실패 ({detail})") from None
         result["parts_sent"] += 1
+        index += 1
         print(f"Telegram sent: {market} intraday candidates (part {result['parts_sent']})")
     SENT_INTRADAY.add(key)
     result["sent"] = True

@@ -57,3 +57,37 @@ def test_telegram_rejection_has_receipt_without_credentials(monkeypatch,tmp_path
     assert "secret-example" not in raw and "private-chat" not in raw
     assert json.loads(raw)["reason"]=="telegram_http_429"
     assert json.loads(raw)["parts_sent"]==0
+
+
+@pytest.mark.parametrize("first", ["connect", "rate_limit"])
+def test_telegram_retries_only_explicit_nonacceptance(monkeypatch, first):
+    monkeypatch.setattr(k, "intraday_delivery_status", lambda *a: (True, "test"))
+    delay = Mock()
+    monkeypatch.setattr(k, "sleep", delay)
+    first_result = (k.requests.ConnectTimeout("secret-url") if first == "connect" else
+                    Mock(status_code=429, **{"json.return_value": {"parameters": {"retry_after": 2}}}))
+    post = Mock(side_effect=[first_result, Mock(status_code=200, **{"json.return_value": {"ok": True}})])
+    monkeypatch.setattr(k.requests, "post", post)
+    at = datetime(2026, 12, 14, 10, 50, tzinfo=k.KST)
+    k.SENT_INTRADAY.clear()
+    try:
+        r = k.notify("US-late", [], at, "token", "chat")
+        assert r["sent"] and r["parts_sent"] == 1 and r["requests_attempted"] == 2
+        assert post.call_args_list[0] == post.call_args_list[1]
+        delay.assert_called_once_with(1 if first == "connect" else 2)
+    finally:
+        k.SENT_INTRADAY.clear()
+
+
+def test_read_timeout_not_retried_and_report_has_no_credentials(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(k, "intraday_delivery_status", lambda *a: (True, "test"))
+    post = Mock(side_effect=k.requests.ReadTimeout("secret-url"))
+    monkeypatch.setattr(k.requests, "post", post)
+    at = datetime(2026, 12, 14, 10, 50, tzinfo=k.KST)
+    with pytest.raises(RuntimeError, match="telegram_read_timeout"):
+        k.notify("US-late", [], at, "token", "chat")
+    post.assert_called_once()
+    raw = (tmp_path / "US-late-delivery.json").read_text()
+    assert "secret-url" not in raw
+    assert json.loads(raw)["delivery_state"] == "not_confirmed"
