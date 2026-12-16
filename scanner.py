@@ -396,6 +396,18 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
                     replacement[row["symbol"]] = row
         audit["accepted_into_screen"] = len(replacement)
         print(f"{market} KIS completed daily recovery: {audit}", flush=True)
+        from same_session_screen import load as saved_screens, recover as recover_screens
+        archived = recover_screens(saved_screens(), market, expected.isoformat(),
+                                   datetime.now(timezone.utc), (set(stale)|set(failed_symbols))-replacement.keys())
+        for code, row in archived.items():
+            # Never carry over news, scores, trade plans, or a stale risk decision.
+            row["name"] = names.get(code) or row.get("name")
+            row["selection_filter"] = ("same_session_index_unverified" if row.get("screen_context_unverified")
+                                       else candidate_rejection_reason(row, market) or "eligible")
+        replacement.update(archived)
+        audit["same_session_saved_screens"] = len(archived)
+        audit["same_session_screen_context_unverified"] = sum(bool(row.get("screen_context_unverified"))
+                                                               for row in archived.values())
     selected = daily_price_retry.choose([c for c in stale if c not in replacement],
                                         [c for c in failed_symbols if c not in replacement], expected)
     if selected:
@@ -1010,7 +1022,8 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             funnel["expected_session"] = expected
             fresh = [row for row in pool if row["indicators"].get("data_date") == expected]
             funnel["stale_excluded_from_entry_research"] = len(pool) - len(fresh)
-            pool = fresh
+            funnel["index_context_unverified"] = sum(bool(row.get("screen_context_unverified")) for row in fresh)
+            pool = [row for row in fresh if not row.get("screen_context_unverified")]
         funnel["entry_research_pool"] = len(pool)
         funnel["screen_reasons"] = dict(Counter(r.get("selection_filter", "not_recorded") for r in pool))
         report["candidate_funnel"][market] = funnel
@@ -1076,7 +1089,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             if report.get("asset_regime"):
                 company.setdefault("strategy_market_context",report["asset_regime"])
             observed_prices = company.get('price_indicators', {})
-            if (item.get("price_source") != "kis_daily_recovery"
+            if (item.get("price_source") not in {"kis_daily_recovery", "same_session_screen_reuse"}
                     and observed_prices.get('price') and observed_prices.get('data_date')
                     and observed_prices['data_date'] >= item['indicators'].get('data_date', '')):
                 indicators = {**item['indicators'], **observed_prices}
@@ -2392,6 +2405,12 @@ def main():
             except Exception as exc:
                 benchmark_errors.append({"market": market, "symbol": symbol, "error": str(exc)})
             frames[symbol], source = recover(frame, symbol, target)
+            if market == "US" and symbol == "SPY" and (frames[symbol] is None or
+                    not len(frames[symbol]) or frames[symbol].index[-1].date() != target):
+                from kis_daily_recovery import benchmark
+                recovered, provider = benchmark(target)
+                if recovered is not None:
+                    frames[symbol], source = recovered, provider
             print(f"{symbol} index daily source: {source} (expected {target})", flush=True)
         benchmarks[market] = frames
 
@@ -2461,7 +2480,7 @@ def main():
         rows = [r for r in all_results if r["market"] == market]
         aligned = sum(r["indicators"].get("data_date") == day for r in rows)
         freshness[market] = dict(expected_session=day, fresh=aligned, stale=len(rows)-aligned,
-                                 restored=sum(r.get("price_source") in {"yahoo_chart_retry", "kis_daily_recovery"} for r in rows),
+                                 restored=sum(r.get("price_source") in {"yahoo_chart_retry", "kis_daily_recovery", "same_session_screen_reuse"} for r in rows),
                                  no_usable_history=len(set(tickers))-len(rows))
     report = {
         "price_freshness": freshness,

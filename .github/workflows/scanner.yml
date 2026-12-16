@@ -58,6 +58,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python profile_universe.py --restore
 
+      - name: Recover recent approved scan snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh run list --workflow scanner.yml --branch main --status success --limit 4 --json databaseId --jq '.[].databaseId') || exit 0
+          i=0
+          for run in $runs; do
+            [[ $i -ge 3 ]] && break
+            mkdir -p "prior-daily/$i"
+            gh run download "$run" --name scan-results --dir "prior-daily/$i" || true
+            i=$((i+1))
+          done
+
       - name: Run scanner
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}

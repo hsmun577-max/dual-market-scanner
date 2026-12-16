@@ -100,3 +100,12 @@ def recover(stale, failed, routes, session, *, load_client=_client, read=history
     report.update(status="sampled", attempted=sum(outcomes.values())-outcomes["budget_not_attempted"],
                   restored=len(frames), outcomes=dict(outcomes))
     return frames, report
+
+
+def benchmark(session, *, load_client=_client, read=history):
+    """The configured broad US benchmark is SPY, not a substituted different index."""
+    try:
+        frame, reason = read(load_client(), ("AMS", "SPY"), session)
+        return frame, ("kis_spy" if frame is not None else reason)
+    except ERRORS:
+        return None, "kis_spy_unavailable"
