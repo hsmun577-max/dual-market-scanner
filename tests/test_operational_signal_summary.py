@@ -299,3 +299,13 @@ def test_replay_and_watch_use_the_recorded_catalyst_floor_not_legacy_two():
     result = k.named_watch_lines("KRX", {"005930":"no_confirmed_breakout"}, {"005930":audit},
                                {}, {}, {}, set())
     assert "기준 1.6배" in result[0] and "1.6배" in result[1]
+
+
+def test_nxt_pending_recovery_sends_status_without_a_buy(monkeypatch):
+    monkeypatch.setattr(k, "intraday_delivery_status", lambda *a: (True, "accepted_window"))
+    response = Mock(status_code=200, json=lambda: {"ok": True})
+    with patch.object(k.requests, "post", return_value=response) as post:
+        report = k.notify("NXT", [], AT, "test-token", "test-chat", recovery_pending=True,
+                          counts={"missing_quote": 1}, watch_decisions={"005930": "missing_quote"})
+    assert report["sent"] and report["recovery_pending"] and report["confirmed_buys"] == 0
+    assert "실시간 자료 재조회 중" in post.call_args.kwargs["json"]["text"]

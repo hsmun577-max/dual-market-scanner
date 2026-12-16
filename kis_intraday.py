@@ -2712,8 +2712,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         alerted.update(r[0] for r in ordered if r[4] is not None)
         start_nxt_recovery()
         if nxt_retry_task is not None and not ordered:
-            # No intermediate insufficient-data Telegram. Preserve the artifact.
-            return None
+            # Send the factual opening status once; a later verified recovery can
+            # still send a distinct fresh signal through the existing retry path.
+            payload["recovery_pending"] = True
         args = (ordered, payload) if decision_diagnostics else (ordered,)
         return asyncio.create_task(asyncio.to_thread(on_signal, *args))
 
@@ -3545,7 +3546,7 @@ def named_watch_lines(market, decisions, audits, companies, catalysts, triggers,
 
 def notify(market, candidates, closes, token, chat_id, companies=None, sectors=None,
            mode="intraday", themes=None, urgent=None, premarket=None, kr_premarket=None,
-           regime=None, counts=None, us_discovery=None, trigger_observations=None, tracked=None, catalyst_watch=None, watch_decisions=None, watch_audit=None, bearish_watch=None):
+           regime=None, counts=None, us_discovery=None, trigger_observations=None, tracked=None, catalyst_watch=None, watch_decisions=None, watch_audit=None, bearish_watch=None, recovery_pending=False):
     """Send a decision alert under the gate that belongs to its own stage.
 
     ``mode='preopen'`` keeps the plan window (ten minutes before an opening ±2 minutes).
@@ -3569,6 +3570,8 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
     if not allowed:
         print(f"Telegram suppressed_by_gate {market}: {reason}", flush=True)
         return result
+    if recovery_pending:
+        result["recovery_pending"] = True
     expired = bool(result["confirmed_buys"] and now - closes > timedelta(seconds=30))
     result["actionable_buys"] = 0 if expired else result["confirmed_buys"]
     if expired:
@@ -3577,6 +3580,8 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
 
     def rendered(expired=False):
         decision = brief_intraday_message(market, candidates, closes, companies, counts, expired=expired)
+        if recovery_pending:
+            decision += "\n실시간 자료 재조회 중 · 재조회 결과는 아직 반영되지 않았어요."
         ready = {row[0] for row in confirmed_intraday_rows(candidates, companies or {})} if not expired else set()
         if watch_decisions is not None:
             gap_lines, summarized_holds = intraday_data_gap_lines(market, watch_decisions)
@@ -4127,6 +4132,7 @@ def main():
                                   catalyst_watch=catalyst_watch,watch_decisions=diagnostics.get("decisions"),
                                   watch_audit=diagnostics.get("entry_gates"),
                                   bearish_watch=diagnostics.get("bearish_watch"),
+                                  recovery_pending=diagnostics.get("recovery_pending", False),
                                   **({"us_discovery": us_discovery} if us_discovery else {}),
                                   **({"trigger_observations": live_observations} if live_observations else {}))
             else:

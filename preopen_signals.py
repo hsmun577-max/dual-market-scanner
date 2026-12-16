@@ -221,7 +221,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         row.pop('preopen_signal',None)
         row.pop('advance_signal',None)
         row.pop('preopen_shadow',None)
-        if 'company_analysis' not in row:
+        if 'company_analysis' not in row or row.get('after_close_research_only'):
             continue
         company=row['company_analysis']; forecast=row.get('company_forecast',{})
         if report.get('asset_regime'):
