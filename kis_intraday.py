@@ -3331,7 +3331,8 @@ def intraday_data_gap_lines(market, decisions, *, limit=8):
     for code, status in (decisions or {}).items():
         if status not in DATA_GAP_REASONS:
             continue
-        if not re.fullmatch(r"D(?:NAS|NYS|AMS)[A-Z][A-Z0-9]{0,9}" if overseas else r"[A-Z0-9]{6}", code):
+        if not isinstance(code, str) or not re.fullmatch(
+                r"D(?:NAS|NYS|AMS)[A-Z][A-Z0-9]{0,9}" if overseas else r"[A-Z0-9]{6}", code):
             continue
         if len(held) >= limit:
             omitted += 1
@@ -3556,7 +3557,7 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
             gap_lines, summarized_holds = intraday_data_gap_lines(market, watch_decisions)
             if gap_lines:
                 decision += "\n" + "\n".join([
-                    "판정 보류 종목 · 아래 자료 재확인 후 다시 판정", *gap_lines,
+                    "판정 보류 종목 · 매수 신호 아님", *gap_lines,
                 ])
             catalyst_rows = (catalyst_watch or {}).get("rows") or {}
             bearish_rows = (bearish_watch or {}).get("rows") or {}
