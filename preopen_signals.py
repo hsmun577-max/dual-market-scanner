@@ -111,6 +111,78 @@ def catalyst_plan(row, forecast, evidence, at, reference_date, expires_session, 
     return 'conditional_buy',plan
 
 
+def early_lane(row, forecast, at, reference_date, expires_session, score):
+    """Existing early-entry gates, shared by production and comparison."""
+    reason = early_entry_block_reason(row, row['market'])
+    if reason:
+        return reason, None
+    qualifier = early_entry_track.qualifier(row)
+    if not qualifier:
+        return 'early_entry_qualifier_missing', None
+    if score < score_floor(row, 'early_ma_alignment'):
+        return 'composite_score_below_policy', None
+    status, plan = early_entry_track.entry_plan(
+        row, forecast, reference_date, expires_session, at, row['market'],
+        next_open=early_entry_track.observed_open(row['indicators']),
+        qualifier_reason=qualifier)
+    if plan:
+        price = plan.get('entry_limit') or plan.get('flat_open_entry_limit')
+        risk = reward_check(row, price, forecast.get('base_price'))
+        if not risk['allowed']:
+            return 'insufficient_expected_reward', None
+        plan['entry_requirements'] = dict(min_score=score_floor(row, 'early_ma_alignment'), **risk)
+    return status, plan
+
+
+def trend_gate(row, trend_reason, event_support, score):
+    if trend_reason and (not event_support or trend_reason not in EVENT_SUPPORT_LIFTABLE_REASONS):
+        return trend_reason
+    return 'composite_score_below_policy' if score < score_floor(row) else None
+
+
+def parallel_plan_checks(row, forecast, at, reference_date, expires_session, *,
+                         routing, score, rebound, early, trend_reason, event_support,
+                         reward, catalyst, lift_reason, ready_evidence, catalyst_evidence):
+    """Independent checks on the same point-in-time inputs; not an execution path."""
+    values = row['indicators']
+    checks = {}
+    def checked(lane, applicable, fn, *, observation_only=False):
+        if not applicable:
+            status, plan_ready = 'setup_not_present', False
+        elif not allows(routing, lane):
+            status, plan_ready = 'strategy_market_mismatch', False
+        else:
+            status, plan_ready = fn()
+        checks[lane] = dict(status=status, conditional=bool(plan_ready and status=='conditional_buy'),
+                            observation_only=observation_only)
+
+    def disclosure(kind, evidence):
+        if kind=='earnings_catalyst' and score<score_floor(row, kind):
+            return 'catalyst_score_below_policy', False
+        if kind=='event_catalyst' and score<score_floor(row):
+            return 'composite_score_below_policy', False
+        return catalyst_plan(row, forecast, evidence, at, reference_date, expires_session, score, kind)
+
+    checked('earnings_catalyst', lift_reason and ready_evidence,
+            lambda:disclosure('earnings_catalyst',catalyst_evidence))
+    checked('event_catalyst', catalyst,
+            lambda:disclosure('event_catalyst',forecast.get('catalyst_context',{})))
+    checked('early_ma_alignment', early,
+            lambda:early_lane(row,forecast,at,reference_date,expires_session,score))
+    if rebound:
+        checked(rebound['strategy'], True, lambda:rebound_track.rebound_plan(
+            rebound,values,reference_date,expires_session,at,row['market'],
+            next_open=rebound_track.observed_open(values),caveats=forecast.get('caveats',[])),
+            observation_only=True)
+    def trend():
+        blocked = trend_gate(row,trend_reason,event_support,score)
+        if not blocked and not reward['allowed']:
+            blocked = 'insufficient_expected_reward'
+        return (blocked, False) if blocked else ('conditional_buy', True)
+    checked('trend', True, trend)
+    return checks
+
+
 def session_dates(report,at=None):
     """Use the calendar's completed session and let evaluation reject stale rows."""
     at=at or datetime.now(timezone.utc)
@@ -143,10 +215,12 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
     at=at or datetime.now(timezone.utc)
     if at.utcoffset() is None: raise ValueError('Timezone-aware decision time required')
     counts=Counter(); missing=Counter(); caveats=Counter(); recommendations=[]; advance=[]; catalyst_picks=[]; rebound_picks=[]; early_picks=[]; observations=[]; watch=[]; risk_exclusions=[]
+    shadow_alternatives=[]; shadow_checked=0
     for row in report.get('results',[]):
         if market is not None and row.get('market')!=market: continue
         row.pop('preopen_signal',None)
         row.pop('advance_signal',None)
+        row.pop('preopen_shadow',None)
         if 'company_analysis' not in row:
             continue
         company=row['company_analysis']; forecast=row.get('company_forecast',{})
@@ -230,6 +304,9 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         # sessions. A catalyst can soften chart criteria, never this demand floor.
         elif values['volume_ratio'] < MIN_DEMAND_VOLUME_RATIO:
             status='below_daily_volume_floor'
+        shared_block = status
+        if shared_block:
+            pass
         elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst') and score<score_floor(row, 'earnings_catalyst'):
             status='catalyst_score_below_policy'
         elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst'):
@@ -242,38 +319,12 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 next_open=rebound_track.observed_open(values),
                 caveats=forecast.get('caveats',[]))
             if plan: strategy=plan['strategy']
-        elif early and allows(routing, 'early_ma_alignment') and early_entry_block_reason(row,row['market']):
-            # Not liftable by this track: the momentum gate's safety blocks and the market
-            # regime stay exactly as they are for every other entry.
-            status=early_entry_block_reason(row,row['market'])
-        elif early and allows(routing, 'early_ma_alignment') and not early_entry_track.qualifier(row):
-            # The chart alone carried no edge in the study; without a measured inflow or a
-            # 61+ fundamental score there is no early entry to plan.
-            status='early_entry_qualifier_missing'
-        elif early and allows(routing, 'early_ma_alignment') and score<score_floor(row, 'early_ma_alignment'):
-            status='composite_score_below_policy'
         elif early and allows(routing, 'early_ma_alignment'):
-            status,plan=early_entry_track.entry_plan(row,forecast,reference_date,
-                report.get('preopen_session'),at,row.get('market') or market or 'KR',
-                next_open=early_entry_track.observed_open(values),
-                qualifier_reason=early_entry_track.qualifier(row),
-                caveats=forecast.get('caveats',[]))
+            status,plan=early_lane(row,forecast,at,reference_date,report.get('preopen_session'),score)
             if plan:
-                planned_price = plan.get('entry_limit') or plan.get('flat_open_entry_limit')
-                early_reward = reward_check(row, planned_price, forecast.get('base_price'))
-                if early_reward['allowed']:
-                    strategy = plan['strategy']
-                    plan['entry_requirements'] = dict(min_score=score_floor(row, strategy), **early_reward)
-                else:
-                    status, plan = 'insufficient_expected_reward', None
-        elif trend_reason and (not event_support or trend_reason not in EVENT_SUPPORT_LIFTABLE_REASONS):
-            # 규칙 기반 가설(event_support)이 차트를 부드럽게 할 수 있는 범위는 수요(거래량)
-            # 쪽으로 좁힌다. 추세 확인(`unconfirmed_uptrend`·`weak_relative_trend`)은 이 가설로
-            # 넘기지 않는다 — 그 둘을 넘기는 길은 단기 초입 트랙 하나이고, 그 트랙은 자기
-            # 안전 목록을 갖는다. 2026-11-26 점검이 찾은 구멍: event_support가 참이면 두 사유가
-            # 채택되지 않고 점수·손익비만 보게 됐다.
-            status=trend_reason
-        elif score<score_floor(row): status='composite_score_below_policy'
+                strategy=plan['strategy']
+        elif blocked := trend_gate(row,trend_reason,event_support,score):
+            status=blocked
         elif catalyst and allows(routing, 'event_catalyst'):
             status,plan=catalyst_plan(row,forecast,forecast.get('catalyst_context',{}),at,
                 reference_date,report.get('preopen_session'),score,'event_catalyst')
@@ -311,6 +362,21 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 row['preopen_signal']['require_live_volume'] = True
             recommendations.append(row['symbol'])
         counts[status]+=1; row['preopen_decision']=status
+        if not shared_block:
+            checks = parallel_plan_checks(
+                row,forecast,at,reference_date,report.get('preopen_session'),
+                routing=routing,score=score,rebound=rebound,early=early,trend_reason=trend_reason,
+                event_support=event_support,reward=reward,catalyst=catalyst,lift_reason=lift_reason,
+                ready_evidence=ready_evidence,catalyst_evidence=catalyst_evidence)
+            selected=(row.get('preopen_signal') or {}).get('strategy')
+            alternatives=[lane for lane,c in checks.items() if lane!=selected and c['conditional']
+                          and not c['observation_only']]
+            row['preopen_shadow']=dict(mode='comparison_only',baseline_decision=status,
+                                      baseline_strategy=selected,alternatives=alternatives,lanes=checks)
+            shadow_checked+=1
+            if alternatives:
+                shadow_alternatives.append(dict(symbol=row['symbol'],market=row['market'],
+                    baseline_decision=status,baseline_strategy=selected,alternatives=alternatives))
         if status=='risk_disclosure_excluded':
             risk=row.get('nonchart_risk') or {}
             risk_exclusions.append(dict(symbol=row.get('symbol'),market=row.get('market'),
@@ -343,6 +409,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         generated_at=at.isoformat(),evaluated=evaluated,
         counts=dict(counts),missing_dimensions=dict(missing),caveats=dict(caveats),
         recommendations=recommendations,
+        strategy_shadow=dict(checked=shadow_checked, alternatives=shadow_alternatives, live=False),
         advance_candidates=advance,
         catalyst_candidates=catalyst_picks,
         catalyst_observation=observations,
@@ -397,6 +464,9 @@ def _merge(parts):
         markets=sorted(parts),generated_at=next(iter(parts.values()))['generated_at'] if parts else None,
         evaluated=evaluated,counts=dict(counts),missing_dimensions=dict(missing),
         caveats=dict(caveats),recommendations=recommendations,advance_candidates=advance,
+        strategy_shadow=dict(live=False,
+            checked=sum(p.get('strategy_shadow',{}).get('checked',0) for p in parts.values()),
+            alternatives=[r for p in parts.values() for r in p.get('strategy_shadow',{}).get('alternatives',[])]),
         catalyst_candidates=catalyst,early_entry_candidates=early,rebound_candidates=rebound,
         catalyst_observation=observations,headwind_watch=watch,policy=policy,
         risk_disclosure_exclusions=risk_exclusions,

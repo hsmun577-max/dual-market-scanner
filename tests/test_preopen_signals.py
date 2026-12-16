@@ -253,3 +253,31 @@ class MarketHeadwindGateTests(unittest.TestCase):
         self.assertEqual(row['preopen_decision'],'unconfirmed_uptrend')
 
 if __name__=='__main__':unittest.main()
+
+
+def test_failed_priority_lane_does_not_hide_parallel_trend_in_research():
+    fixture=PreopenTests()
+    row=fixture.row()
+    with patch('preopen_signals.liftable_reason',return_value='unconfirmed_uptrend'), \
+         patch('preopen_signals.confirmed_catalyst',return_value={'eligible':True}), \
+         patch('preopen_signals.catalyst_observation',return_value={}), \
+         patch('preopen_signals.catalyst_plan',return_value=('entry_tick_missing',None)):
+        result=evaluate_preopen(fixture.report(row),'2026-11-18',AT)
+    # The production selection is unchanged. The alternative is not a plan or live buy.
+    assert row['preopen_decision']=='entry_tick_missing'
+    assert 'preopen_signal' not in row and result['recommendations']==[]
+    assert result['strategy_shadow']['live'] is False
+    assert row['preopen_shadow']['alternatives']==['trend']
+    assert row['preopen_shadow']['lanes']['earnings_catalyst']['status']=='entry_tick_missing'
+
+
+def test_shared_risk_exclusion_skips_every_parallel_lane_and_clears_stale_shadow():
+    fixture=PreopenTests()
+    row=fixture.row()
+    evaluate_preopen(fixture.report(row),'2026-11-18',AT)
+    assert 'preopen_shadow' in row
+    row['nonchart_risk']={'kind':'dilution'}
+    result=evaluate_preopen(fixture.report(row),'2026-11-18',AT)
+    assert row['preopen_decision']=='risk_disclosure_excluded'
+    assert 'preopen_shadow' not in row
+    assert result['strategy_shadow']['checked']==0
