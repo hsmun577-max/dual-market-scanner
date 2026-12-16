@@ -1,0 +1,48 @@
+name: US overflow observation
+on:
+  workflow_run:
+    workflows: ['US premarket Telegram']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: us-overflow-observation
+  cancel-in-progress: false
+
+jobs:
+  sample:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && startsWith(github.event.workflow_run.display_title, 'US premarket US-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Retrieve upstream ranking without reranking or resubscribing
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: intraday-replay
+          path: rank-source
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Observe a bounded batch of unassigned US symbols
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python us_overflow_watch.py rank-source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: us-overflow-watch
+          path: us-overflow-watch.json
+          if-no-files-found: error
+          retention-days: 10
