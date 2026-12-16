@@ -3687,6 +3687,8 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
             result.update(reason=failure, delivery_state="partial" if index else "not_confirmed")
             if mode == "intraday":
                 dump(Path(f"{market}-delivery.json"), result)
+            if failure == "telegram_not_accepted":
+                raise RuntimeError("Telegram이 발송을 확인하지 않았습니다") from None
             detail = f"HTTP {status}" if failure.startswith("telegram_http_") else failure
             raise RuntimeError(f"Telegram 발송 실패 ({detail})") from None
         result["parts_sent"] += 1
