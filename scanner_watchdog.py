@@ -6,14 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scanner_launch import WINDOWS
+from scanner_launch import KR_LEADERS_FRESH_AFTER, KR_LEADERS_FRESH_UNTIL, WINDOWS
 
 SEOUL = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
 QUEUE_AGE = timedelta(minutes=22)
 CHECK_LEAD = timedelta(minutes=85)
 WITHHOLD_AFTER = timedelta(minutes=12)
-# An independent new US regular-session window after the opening is missed.
+# Independent new regular-session windows after a scheduled collection is missed.
 FRESH_AFTER = timedelta(minutes=15)
 FRESH_UNTIL = timedelta(minutes=120)
 FRESH_SUFFIX = "[fresh regular session]"
@@ -102,7 +102,9 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None):
     results=[]
     for file,key,market,title,target in today_slots(now):
         scheduled = target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER
-        fresh = market=="US-open" and target+FRESH_AFTER <= now <= target+FRESH_UNTIL
+        fresh_until = KR_LEADERS_FRESH_UNTIL if market == "KRX-leaders" else FRESH_UNTIL
+        fresh_after = KR_LEADERS_FRESH_AFTER if market == "KRX-leaders" else FRESH_AFTER
+        fresh = market in {"US-open", "KRX-leaders"} and target+fresh_after <= now <= target+fresh_until
         if not (scheduled or fresh):
             continue
         row={"workflow":file,"window":market,"target":target.isoformat(),
@@ -112,8 +114,13 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None):
                 cache[file]=get_runs(file,now-timedelta(hours=7))
             if fresh:
                 row["reason"]=fresh_regular_reason(cache[file],title,now,target)
+                if market == "KRX-leaders" and any(
+                    prior.get("status") in ACTIVE | {"queued", "pending"}
+                    for prior, _, _ in observed_runs(cache[file], "Korea intraday KRX", now, target)
+                ):
+                    row["reason"] = "krx_morning_runner_active"
                 if row["reason"]=="recover_fresh_regular_session" and enabled:
-                    if (clock() if clock else now)+timedelta(minutes=1) > target+FRESH_UNTIL:
+                    if (clock() if clock else now)+timedelta(minutes=1) > target+fresh_until:
                         row["reason"]="cutoff_elapsed_during_check"
                     else:
                         row["dispatch_run"]=dispatch(file,{key:market,"requested_now":True})

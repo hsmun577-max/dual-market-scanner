@@ -1,5 +1,5 @@
 name: Korea intraday Telegram
-run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 21 * * 0-4' || github.event.schedule == '37 21 * * 0-4') && 'NXT' || (github.event.schedule == '18 23 * * 0-4' || github.event.schedule == '11 0 * * 1-5') && 'KRX-leaders' || (github.event.schedule == '22 1 * * 1-5' || github.event.schedule == '38 2 * * 1-5') && 'KRX-afternoon' || 'KRX') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }}
+run-name: Korea intraday ${{ inputs.market || ((github.event.schedule == '2 21 * * 0-4' || github.event.schedule == '37 21 * * 0-4') && 'NXT' || (github.event.schedule == '18 23 * * 0-4' || github.event.schedule == '11 0 * * 1-5') && 'KRX-leaders' || (github.event.schedule == '22 1 * * 1-5' || github.event.schedule == '38 2 * * 1-5') && 'KRX-afternoon' || 'KRX') }} ${{ inputs.automatic_recovery && '[recovery]' || '' }} ${{ inputs.requested_now && '[fresh regular session]' || '' }}
 
 on:
   schedule:
@@ -14,6 +14,10 @@ on:
     - cron: '38 2 * * 1-5'   # 11:38 KST KRX afternoon backup
   workflow_dispatch:
     inputs:
+      requested_now:
+        type: boolean
+        default: false
+        description: Fresh KRX-leaders collection after a missed scheduled window
       automatic_recovery:
         type: boolean
         default: false
@@ -43,6 +47,7 @@ jobs:
     timeout-minutes: 290
     env:
       SLOT: ${{ inputs.market || ((github.event.schedule == '2 21 * * 0-4' || github.event.schedule == '37 21 * * 0-4') && 'NXT' || (github.event.schedule == '18 23 * * 0-4' || github.event.schedule == '11 0 * * 1-5') && 'KRX-leaders' || (github.event.schedule == '22 1 * * 1-5' || github.event.schedule == '38 2 * * 1-5') && 'KRX-afternoon' || 'KRX') }}
+      REQUESTED_NOW: ${{ inputs.requested_now }}
       SCANNER_AUTO_RECOVERY: ${{ inputs.automatic_recovery }}
     steps:
       - uses: actions/checkout@v4
@@ -114,6 +119,16 @@ jobs:
           fi
           if [[ "$CANDIDATE_SOURCE" == leaders ]]; then
             context_args+=(--intraday-leaders)
+          fi
+          if [[ "$REQUESTED_NOW" == true ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$SLOT" != KRX-leaders ||
+                  "$SCANNER_AUTO_RECOVERY" == true || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+              echo 'Fresh recovery requires first-attempt KRX-leaders dispatch' >&2
+              exit 1
+            fi
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+            python scanner_launch.py KRX-leaders fresh "$started" || exit 1
+            context_args+=(--requested-now)
           fi
           if [[ "$AFTERNOON" == true ]]; then
             context_args+=(--afternoon)

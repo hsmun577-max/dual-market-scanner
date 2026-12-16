@@ -10,6 +10,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # Venue-local clock: (hour, minute, existing collector's maximum advance).
+KR_LEADERS_FRESH_AFTER = timedelta(minutes=15)
+KR_LEADERS_FRESH_UNTIL = timedelta(minutes=110)
 WINDOWS = {
     "NXT": (8, 0, 100),
     "KRX": (9, 0, 100),
@@ -40,6 +42,16 @@ def plan(window: str, now: datetime) -> dict:
     }
 
 
+
+def kr_leaders_fresh_ready(now: datetime, created: datetime) -> bool:
+    if now.utcoffset() is None or created.utcoffset() is None:
+        return False
+    record = plan("KRX-leaders", now)
+    target = datetime.fromisoformat(record["collection_at"])
+    return (target.weekday() < 5
+            and target + KR_LEADERS_FRESH_AFTER <= created <= now <= target + KR_LEADERS_FRESH_UNTIL
+            and now - created <= timedelta(minutes=15))
+
 def feed_is_silent(now, opened, closes, connected, last_market_frame=None):
     """No global stall before session open, near decision, or for one quiet ticker."""
     alive_since = max(opened, connected, last_market_frame or opened)
@@ -66,6 +78,13 @@ def run(window: str, phase: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("window", choices=WINDOWS)
-    parser.add_argument("phase", choices=("prep", "collect"))
+    parser.add_argument("phase", choices=("prep", "collect", "fresh"))
+    parser.add_argument("created", nargs="?")
     args = parser.parse_args()
-    run(args.window, args.phase)
+    if args.phase == "fresh":
+        if args.window != "KRX-leaders" or args.created is None or not kr_leaders_fresh_ready(
+            datetime.now(ZoneInfo("UTC")), datetime.fromisoformat(args.created.replace("Z", "+00:00"))
+        ):
+            raise SystemExit("Fresh KRX-leaders request is outside its bounded recovery window")
+    else:
+        run(args.window, args.phase)
