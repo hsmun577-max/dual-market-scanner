@@ -89,6 +89,8 @@ RECONNECT_BACKOFF_SECONDS = (2, 5, 10, 20)
 MAX_QUOTE_AGE = 10
 MAX_SPREAD_PCT = 0.5
 MIN_VOLUME_RATIO = 1.5
+STANDARD_BREAKOUT_VOLUME_RATIO = 2.0
+CATALYST_BREAKOUT_VOLUME_RATIO = 1.6
 # Korean and US openings front-load volume. Measured on eight KRX large caps
 # (2026-10~11, five-minute bars) the third opening bar traded at a median 0.50 of the
 # first two bars' average, so a rule that asks the third bar to beat that average by
@@ -1901,7 +1903,7 @@ def volume_reference(bars, volume_baseline=None):
     return average * OPENING_VOLUME_REFERENCE_SHARE, "opening_share_fallback"
 
 
-def entry_gate_audit(bars,quote,at,baseline,context):
+def entry_gate_audit(bars,quote,at,baseline,context, *, volume_floor=STANDARD_BREAKOUT_VOLUME_RATIO):
     """Independent input/trigger checks. None means untested, never a failed strategy."""
     bars_ready=(set(bars)==OPENING_SLOTS and all(b.get("trade_value") and b.get("volume",0)>0
                                                  for b in bars.values()))
@@ -1913,7 +1915,9 @@ def entry_gate_audit(bars,quote,at,baseline,context):
                 spread_ok=(0<quote["bid"]<=quote["ask"] and quote["spread_pct"]<=MAX_SPREAD_PCT) if quote else None,
                 slot_3_break=bars[2]["close"]>max(bars[0]["high"],bars[1]["high"]) if bars_ready else None,
                 same_slot_volume=round(ratio,3) if ratio is not None else None,
-                slot_3_volume_2x=ratio>=2 if ratio is not None else None,context=context)
+                slot_3_volume_2x=ratio>=STANDARD_BREAKOUT_VOLUME_RATIO if ratio is not None else None,
+                slot_3_volume_floor=volume_floor,
+                slot_3_volume_passed=ratio>=volume_floor if ratio is not None else None,context=context)
 
 
 def evaluate_breakout(bars, quote, close_time, volume_baseline=None):
@@ -1938,7 +1942,8 @@ def candidate_metrics(bars, quote, close_time, volume_baseline=None):
     return evaluate_breakout(bars, quote, close_time, volume_baseline)[1]
 
 
-def evaluate_first_pullback(bars, quote, at, volume_baseline=None, *, overseas=False, fund=False):
+def evaluate_first_pullback(bars, quote, at, volume_baseline=None, *, overseas=False, fund=False,
+                            volume_floor=STANDARD_BREAKOUT_VOLUME_RATIO):
     """Require a VWAP recovery, then the first completed retest and a confirming close."""
     if set(bars) != OPENING_SLOTS:
         return "missing_pullback_bars", None, None
@@ -1963,7 +1968,7 @@ def evaluate_first_pullback(bars, quote, at, volume_baseline=None, *, overseas=F
     resistance = max(bars[0]["high"], prior["high"])
     reference, _ = volume_reference(bars, volume_baseline)
     ratio = breakout["volume"] / reference if reference > 0 else 0
-    if ratio < 2 or breakout["close"] <= resistance:
+    if ratio < volume_floor or breakout["close"] <= resistance:
         return "no_confirmed_breakout", None, None
     if prior["close"] > vwap[1] or breakout["close"] <= vwap[2]:
         return "vwap_not_recovered", None, None
@@ -1981,7 +1986,8 @@ def evaluate_first_pullback(bars, quote, at, volume_baseline=None, *, overseas=F
     return "first_pullback_confirmed", (ratio, quote["spread_pct"], confirmation["close"]), limit
 
 
-def evaluate_resistance_hold(bars, quote, at, volume_baseline=None, *, overseas=False, fund=False):
+def evaluate_resistance_hold(bars, quote, at, volume_baseline=None, *, overseas=False, fund=False,
+                             volume_floor=STANDARD_BREAKOUT_VOLUME_RATIO):
     """A separate volume-confirmed resistance break that does not require a pullback.
 
     The move must still hold the broken level and be tradable without chasing.
@@ -1992,7 +1998,7 @@ def evaluate_resistance_hold(bars, quote, at, volume_baseline=None, *, overseas=
     status, metrics = evaluate_breakout({i: bars[i] for i in range(3)}, quote, at, volume_baseline)
     if metrics is None:
         return status, None, None
-    if metrics[0] < 2:
+    if metrics[0] < volume_floor:
         return "no_confirmed_breakout", None, None
     resistance = max(bars[0]["high"], bars[1]["high"])
     limit = floor_order_price(Decimal(str(resistance)) * (1 + Decimal(str(MAX_BREAKOUT_EXTENSION))),
@@ -2038,14 +2044,23 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     company.pop("catalyst_entry_gate", None)
     company.pop("catalyst_track", None)
     catalyst = {}
+    volume_floor = STANDARD_BREAKOUT_VOLUME_RATIO
+    if not observation_only:
+        from catalyst_track import confirmed_catalyst, entry_gate
+        catalyst = confirmed_catalyst(company, closes, market_code) if company else {}
+        if (require_pullback and evidence is not None and catalyst.get("eligible") is True
+                and classify_asset(instrument)[0] == "stock" and valid_volume_baseline(volume_baseline)
+                and not (theme_observation or continuation_watch or impulse_setup)):
+            volume_floor = CATALYST_BREAKOUT_VOLUME_RATIO
+    company["intraday_volume_floor"] = volume_floor
     if require_pullback:
         status, metrics, limit = evaluate_first_pullback(
             bars, quote, closes, volume_baseline,
-            overseas=overseas, fund=classify_asset(instrument)[0] == 'fund')
+            overseas=overseas, fund=classify_asset(instrument)[0] == 'fund', volume_floor=volume_floor)
         if metrics is None and allow_resistance_hold:
             alternative, alt_metrics, alt_limit = evaluate_resistance_hold(
                 bars, quote, closes, volume_baseline, overseas=overseas,
-                fund=classify_asset(instrument)[0] == 'fund')
+                fund=classify_asset(instrument)[0] == 'fund', volume_floor=volume_floor)
             if alt_metrics is not None:
                 trigger, status, metrics, limit = "resistance_hold", alternative, alt_metrics, alt_limit
         if metrics is None:
@@ -2055,8 +2070,6 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     if not observation_only and metrics is not None and not valid_volume_baseline(volume_baseline):
         return "historical_volume_unverified", None
     if not observation_only:
-        from catalyst_track import confirmed_catalyst, entry_gate
-        catalyst = confirmed_catalyst(company, closes, "US" if overseas else "KR") if company else {}
         if catalyst.get("eligible"):
             # A confirmed catalyst is not an entry: it must be held above the session's open
             # on expanding same-time volume, or the market is selling the news.
@@ -2088,6 +2101,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
             return "continuation_reference_unverified", None
         over_cap = surge_continuation.above_gain_cap(max(limit, quote['ask']), indicators['price'])
     continuation = over_cap or continuation_watch
+    if continuation and volume_floor == CATALYST_BREAKOUT_VOLUME_RATIO and metrics[0] < STANDARD_BREAKOUT_VOLUME_RATIO:
+        return "continuation_volume_unconfirmed", None
     if continuation and (not require_pullback or classify_asset(instrument)[0] != 'stock'):
         return "continuation_observation_only", None
     if impulse_setup:
@@ -2340,7 +2355,9 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         coverage = {"entry_gates": {
             code: entry_gate_audit(bars[code] if code not in rejected_set and code not in incomplete_tape else {},
                  quotes.get(code),decision_at,(volume_baseline or {}).get(code),
-                 context_status(evidence or [],samples_path.stem,code,decision_at))
+                 context_status(evidence or [],samples_path.stem,code,decision_at),
+                 volume_floor=((companies or {}).get(code) or {}).get("intraday_volume_floor",
+                                                                    STANDARD_BREAKOUT_VOLUME_RATIO))
             for code in symbols
         }}
         if source=="stream" and samples_path.stem in {"KRX","US-open"}:
@@ -2972,6 +2989,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 # The same clock-slot volume the live decision used, so a replay applies
                 # the operating rule instead of its opening-share fallback.
                 "volume_baseline": (volume_baseline or {}).get(symbol),
+                "entry_volume_floor": (companies or {}).get(symbol, {}).get(
+                    "intraday_volume_floor", STANDARD_BREAKOUT_VOLUME_RATIO),
                 "prior_highs": resistance.get(symbol, []),
                 "bars": [
                     {"start": (opens + timedelta(minutes=5 * slot)).isoformat(),
@@ -3281,6 +3300,7 @@ NO_SIGNAL_REASONS = {
     "continuation_evidence_unverified": "익일 강세 판단 자료 미확인",
     "continuation_liquidity": "익일 예외 거래대금 미달",
     "continuation_previous_volume": "익일 예외 전일 거래량 미달",
+    "continuation_volume_unconfirmed": "익일 예외 동시간대 거래량 미달",
     "continuation_catalyst_unverified": "익일 강세 재료 미확인",
     "continuation_demand_unconfirmed": "돌파 뒤 거래량·가격 지지 미확인",
     "theme_entry_evidence_unverified": "테마 관찰 · 종목 자료 미확인",
@@ -3499,11 +3519,14 @@ def named_watch_lines(market, decisions, audits, companies, catalysts, triggers,
             if audit.get("slot_3_break") is False:
                 checks.append("초반 고점 미돌파")
             ratio = audit.get("same_slot_volume")
-            if ratio is not None and audit.get("slot_3_volume_2x") is False:
-                checks.append(f"돌파 구간 거래량 {ratio:.2f}배(기준 2배)")
+            volume_floor = audit.get("slot_3_volume_floor", STANDARD_BREAKOUT_VOLUME_RATIO)
+            if ratio is not None and audit.get("slot_3_volume_passed", audit.get("slot_3_volume_2x")) is False:
+                checks.append(f"돌파 구간 거래량 {ratio:.2f}배(기준 {volume_floor:g}배)")
             if checks:
                 reason = " · ".join(checks)
         next_check = WATCH_NEXT.get(status, "해당 전략의 진입·위험 기준을 충족하는지 재판정")
+        if status == "no_confirmed_breakout" and audit.get("slot_3_volume_floor") == CATALYST_BREAKOUT_VOLUME_RATIO:
+            next_check = "확인된 호재형은 동시간 거래량 1.6배와 초반 고점 돌파 후 지지"
         level = audit.get("opening_resistance")
         if status == "no_confirmed_breakout" and valid_volume_baseline(level):
             price = f"${level:,.2f}" if overseas else f"{level:,.0f}원"
