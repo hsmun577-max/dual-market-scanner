@@ -2343,6 +2343,18 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                  context_status(evidence or [],samples_path.stem,code,decision_at))
             for code in symbols
         }}
+        if source=="stream" and samples_path.stem in {"KRX","US-open"}:
+            # Diagnostics only; failure must not affect the existing decision or send.
+            try:
+                from alternative_live_evidence import feed_observations
+                observation=feed_observations(
+                    window=samples_path.stem,market=market,opens=opens,at=decision_at,symbols=symbols,
+                    bars=bars,quotes=quotes,gates=coverage["entry_gates"],rejected=rejected_set,
+                    incomplete=incomplete_tape,companies=companies or {},max_quote_age=MAX_QUOTE_AGE)
+                if observation is not None:
+                    coverage["alternative_feed_observation"]=observation
+            except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+                print("Alternative feed diagnostics unavailable",flush=True)
         catalyst_conflicts = {}
         for code, status in decisions.items():
             gate = ((companies or {}).get(code) or {}).get("catalyst_entry_gate") or {}
