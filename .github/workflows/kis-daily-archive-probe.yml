@@ -1,0 +1,38 @@
+name: Read-only KIS daily archive coverage
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kis-daily-archive-probe.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: scan-results
+          path: baseline
+          run-id: 49790358521
+          github-token: ${{ github.token }}
+      - name: Compare identical cases and completed dates, never send a signal
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python probe_kis_daily_recovery.py baseline/latest.json 2026-12-15
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kis-daily-coverage-probe
+          path: kis-daily-coverage-probe.json
+          if-no-files-found: error
+          retention-days: 10

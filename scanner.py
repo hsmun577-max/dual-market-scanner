@@ -193,6 +193,7 @@ def parse_us_master(lines):
 # Tail widths exclude the newline counted by the KIS examples.
 KR_MASTER_FILES = (("kospi_code.mst", "KS", 227), ("kosdaq_code.mst", "KQ", 221))
 US_MASTER_FILES = ("nasmst.cod", "nysmst.cod", "amsmst.cod")
+US_DAILY_ROUTES = {}
 
 def load_universe(markets=("KR", "US"), workers=5):
     """Symbol names for the requested markets; the downloads are fetched in parallel.
@@ -215,6 +216,7 @@ def load_universe(markets=("KR", "US"), workers=5):
     masters = dict(zip(files, bodies))
 
     names = {"KR": {}, "US": {}}
+    venue_routes = {}
     for market in wanted:
         UNIVERSE_FUNDS[market].clear()
         entries = (KR_MASTER_FILES if market == "KR"
@@ -224,10 +226,22 @@ def load_universe(markets=("KR", "US"), workers=5):
                 instruments, funds = parse_kr_master(masters[filename], suffix, width)
             else:
                 instruments, funds = parse_us_master(masters[filename])
+                venue = filename[:3].upper()
+                for line in masters[filename]:
+                    fields = line.split("\t")
+                    if len(fields) < 23:
+                        continue
+                    provider_code = fields[4].strip()
+                    symbol = provider_code.replace(".", "-")
+                    if symbol in instruments:
+                        venue_routes.setdefault(symbol, set()).add((venue, provider_code))
             if not instruments:
                 raise ValueError(f"종목 목록을 읽을 수 없음: {filename}")
             names[market].update(instruments)
             UNIVERSE_FUNDS[market].update(funds)
+    if "US" in wanted:
+        US_DAILY_ROUTES.clear()
+        US_DAILY_ROUTES.update({s: next(iter(routes)) for s, routes in venue_routes.items() if len(routes) == 1})
     return names
 
 
@@ -320,7 +334,7 @@ def clean_prices(data):
     return data
 
 
-def scan_batches(market, names, benchmark, inverse_prices=None):
+def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audit=None):
     symbols = list(names)
     selection_now = datetime.now(timezone.utc)
     results, errors = [], []
@@ -367,24 +381,57 @@ def scan_batches(market, names, benchmark, inverse_prices=None):
     ranked = {row["symbol"]: row for row in results}
     stale = [symbol for symbol, row in ranked.items()
              if row["indicators"].get("data_date") != expected.isoformat()]
-    selected = daily_price_retry.choose(stale, [row["symbol"] for row in errors], expected)
+    failed_symbols = [row["symbol"] for row in errors]
     replacement = {}
+    audit = {}
+    if market == "US" and (stale or failed_symbols):
+        from kis_daily_recovery import recover
+        frames, audit = recover([ranked[c] for c in stale], failed_symbols, US_DAILY_ROUTES, expected)
+        if frames:
+            found, _ = scan_market(market, list(frames), benchmark, names=names, prices=frames,
+                                   inverse_prices=inverse_prices, selection_now=selection_now)
+            for row in found:
+                if row["indicators"].get("data_date") == expected.isoformat():
+                    row["price_source"] = "kis_daily_recovery"
+                    replacement[row["symbol"]] = row
+        audit["accepted_into_screen"] = len(replacement)
+        print(f"{market} KIS completed daily recovery: {audit}", flush=True)
+        from same_session_screen import load as saved_screens, recover as recover_screens
+        archived = recover_screens(saved_screens(), market, expected.isoformat(),
+                                   datetime.now(timezone.utc), (set(stale)|set(failed_symbols))-replacement.keys())
+        for code, row in archived.items():
+            # Never carry over news, scores, trade plans, or a stale risk decision.
+            row["name"] = names.get(code) or row.get("name")
+            row["selection_filter"] = ("same_session_index_unverified" if row.get("screen_context_unverified")
+                                       else candidate_rejection_reason(row, market) or "eligible")
+        replacement.update(archived)
+        audit["same_session_saved_screens"] = len(archived)
+        audit["same_session_screen_context_unverified"] = sum(bool(row.get("screen_context_unverified"))
+                                                               for row in archived.values())
+    selected = daily_price_retry.choose([c for c in stale if c not in replacement],
+                                        [c for c in failed_symbols if c not in replacement], expected)
     if selected:
         recovered_prices = daily_price_retry.batch(selected, market)
         found, _ = scan_market(market, list(recovered_prices), benchmark, names=names,
                                prices=recovered_prices, inverse_prices=inverse_prices,
                                selection_now=selection_now)
+        restored = 0
         for row in found:
             symbol = row["symbol"]
             if row["indicators"].get("data_date") != expected.isoformat():
                 continue
             row["price_source"] = "yahoo_chart_retry"
             replacement[symbol] = row
+            restored += 1
+        audit["yahoo_retry"] = dict(attempted=len(selected), restored=restored)
+        print(f"{market} missing/stale day-bar retry: attempted={len(selected)} "
+              f"restored_on_expected_session={restored} target={expected}", flush=True)
+    if replacement:
         results = [replacement.get(row["symbol"], row) for row in results]
         results.extend(row for symbol, row in replacement.items() if symbol not in ranked)
         errors = [row for row in errors if row["symbol"] not in replacement]
-        print(f"{market} missing/stale day-bar retry: attempted={len(selected)} "
-              f"restored_on_expected_session={len(replacement)} target={expected}", flush=True)
+    if recovery_audit is not None:
+        recovery_audit[market] = audit
     return results, errors
 
 
@@ -956,13 +1003,30 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
     from theme_priority import prioritize as prioritize_theme_research
     report["theme_research_priority"] = {}
     report["timing_company_evidence"] = {}
+    report["candidate_funnel"] = {}
+    report["after_close_watch"] = []
+    import after_close_watch
     for item in report["results"]:
         item.pop("official_filing_watch", None)
         item.pop("issuer_catalyst_watch", None)
         item.pop("discovery_tracks", None)
+        item.pop("after_close_research_only", None)
     for market in ("KR", "US"):
         pool = [item for item in report["results"] if item["market"] == market
                 and (not is_fund(item) or item["symbol"] in promoted_sets.get(market,set()))]
+        from collections import Counter
+        expected = (report.get("price_freshness") or {}).get(market, {}).get("expected_session")
+        funnel = dict(loaded=len(pool), expected_session=expected)
+        if report.get("full_market_scan") and expected:
+            expected = last_completed_session(market, event_at).isoformat()
+            funnel["expected_session"] = expected
+            fresh = [row for row in pool if row["indicators"].get("data_date") == expected]
+            funnel["stale_excluded_from_entry_research"] = len(pool) - len(fresh)
+            funnel["index_context_unverified"] = sum(bool(row.get("screen_context_unverified")) for row in fresh)
+            pool = [row for row in fresh if not row.get("screen_context_unverified")]
+        funnel["entry_research_pool"] = len(pool)
+        funnel["screen_reasons"] = dict(Counter(r.get("selection_filter", "not_recorded") for r in pool))
+        report["candidate_funnel"][market] = funnel
         event_symbols = [item["symbol"] for item in pool for symbol in linked
             if (item["symbol"] == (registry.get(symbol,{}).get("source_symbol") or symbol.removeprefix("DNAS"))
                 or (market=="KR" and item["symbol"].split(".")[0]==symbol))]
@@ -980,6 +1044,17 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                         key=lambda r:(-(r["indicators"].get("average_turnover_20d") or 0),r["symbol"]))
         included = {r["symbol"] for r in selected}
         selected = [*selected, *(r for r in ranked if r["symbol"] not in included)][:len(selected)+2]
+        overnight = after_close_watch.window(market, expected, event_at) if expected else None
+        overnight_events = {}
+        if overnight:
+            previous_close, target_session = overnight
+            original = {item["symbol"] for item in selected}
+            for item, events in after_close_watch.seeds(pool, issuer_discovery["items"], market,
+                                                       expected, previous_close, event_at):
+                overnight_events[item["symbol"]] = events
+                if item["symbol"] not in original:
+                    item["after_close_research_only"] = True
+                    selected.append(item)
         watched=[item['symbol'] for item in selected if item.get('selection_reason')=='catalyst_watch']
         if watched:
             # Research budget spent before any news is read; the promotion itself only
@@ -995,6 +1070,10 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                 context_kr_names[symbol + ".KS"] = item.get("name") or symbol
             else:
                 context_us_names[item["symbol"]] = item.get("name") or item["symbol"]
+        funnel["selected_for_company_analysis"] = len(keys)
+        funnel["not_selected_for_company_analysis"] = len(pool) - len(keys)
+        funnel["selected_by_lane"] = dict(Counter(
+            item.get("selection_reason") or "rank_or_event" for item in selected))
         if not keys:
             continue
         try:
@@ -1002,6 +1081,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         except Exception as exc:
             companies, risks = {}, []
             print(f"{market} daily company analysis failed ({type(exc).__name__})")
+        funnel["company_context_returned"] = sum(bool(companies.get(code)) for code in keys)
         timing_research = report["timing_company_evidence"].setdefault(market,{})
         revision_budget = 3
         for symbol, item in keys.items():
@@ -1009,7 +1089,8 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             if report.get("asset_regime"):
                 company.setdefault("strategy_market_context",report["asset_regime"])
             observed_prices = company.get('price_indicators', {})
-            if (observed_prices.get('price') and observed_prices.get('data_date')
+            if (item.get("price_source") not in {"kis_daily_recovery", "same_session_screen_reuse"}
+                    and observed_prices.get('price') and observed_prices.get('data_date')
                     and observed_prices['data_date'] >= item['indicators'].get('data_date', '')):
                 indicators = {**item['indicators'], **observed_prices}
                 if (is_inverse(item['symbol'], item.get('name'), item.get('asset_type'))
@@ -1019,6 +1100,13 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                 item['indicators'] = indicators
             item["company_analysis"] = company
             item["company_analysis_at"] = company.get("checked_at", checked.isoformat())
+            if overnight and (item["symbol"] in overnight_events or not item.get("after_close_research_only")):
+                observed = after_close_watch.attest(item, overnight_events.get(item["symbol"], []),
+                                   market, expected, previous_close, target_session, checked)
+                if (observed and not any(r.get("symbol") == symbol and r.get("assessment") not in
+                                        {"clear", "supportive"} for r in risks)
+                        and sum(r["market"] == market for r in report["after_close_watch"]) < after_close_watch.LIMIT):
+                    report["after_close_watch"].append(observed)
             margin = company.get("operating_margin_pct")
             if is_fund(item):
                 # A listed fund has no issuer income statement, so there is no margin to read
@@ -1957,6 +2045,8 @@ def brief_preopen_message(report, market=None):
         if not exit_lines and report.get("exit_watch_reference_loaded"):
             exit_lines = ["불러온 기록에 보유·매도 신호 없음 · 실제 체결 아님"]
     observations = domestic_observation_lines(report) if market != "US" else []
+    from after_close_watch import lines as after_close_lines
+    observations.extend(after_close_lines(report,market))
     from kr_opening_context import message_lines as opening_lines
     if market=="KR":
         from thematic_evidence import render
@@ -2315,6 +2405,12 @@ def main():
             except Exception as exc:
                 benchmark_errors.append({"market": market, "symbol": symbol, "error": str(exc)})
             frames[symbol], source = recover(frame, symbol, target)
+            if market == "US" and symbol == "SPY" and (frames[symbol] is None or
+                    not len(frames[symbol]) or frames[symbol].index[-1].date() != target):
+                from kis_daily_recovery import benchmark
+                recovered, provider = benchmark(target)
+                if recovered is not None:
+                    frames[symbol], source = recovered, provider
             print(f"{symbol} index daily source: {source} (expected {target})", flush=True)
         benchmarks[market] = frames
 
@@ -2329,10 +2425,11 @@ def main():
 
     all_results = []
     all_errors = []
+    recovery_audit = {}
 
     for market, tickers in watchlist.items():
         if full_scan:
-            results, errors = scan_batches(market, names[market], benchmarks[market], inverse_prices[market])
+            results, errors = scan_batches(market, names[market], benchmarks[market], inverse_prices[market], recovery_audit=recovery_audit)
         else:
             results, errors = scan_market(market, tickers, benchmarks[market], names=names[market],
                                           inverse_prices=inverse_prices[market])
@@ -2383,9 +2480,11 @@ def main():
         rows = [r for r in all_results if r["market"] == market]
         aligned = sum(r["indicators"].get("data_date") == day for r in rows)
         freshness[market] = dict(expected_session=day, fresh=aligned, stale=len(rows)-aligned,
-                                 restored=sum(r.get("price_source") == "yahoo_chart_retry" for r in rows))
+                                 restored=sum(r.get("price_source") in {"yahoo_chart_retry", "kis_daily_recovery", "same_session_screen_reuse"} for r in rows),
+                                 no_usable_history=len(set(tickers))-len(rows))
     report = {
         "price_freshness": freshness,
+        "daily_recovery": recovery_audit,
         "generated_at": datetime.now(
             timezone.utc
         ).isoformat(),

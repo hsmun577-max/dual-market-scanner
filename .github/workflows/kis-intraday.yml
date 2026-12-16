@@ -171,3 +171,19 @@ jobs:
             *-launch-*.json
             intraday-status.log
           if-no-files-found: ignore
+
+      - name: Mark a missed trading window as unsuccessful
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          from os import environ
+          for phase in ("prep", "collect"):
+              p = pathlib.Path(f"{environ['SLOT']}-launch-{phase}.json")
+              if not p.exists():
+                  continue
+              row = json.loads(p.read_text())
+              if row.get("eligible") is False and row.get("reason") == "collection_window_already_started":
+                  print("::error::Trading window missed; collector and Telegram were not run.")
+                  sys.exit(1)
+          PY
