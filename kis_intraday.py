@@ -2746,8 +2746,10 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                         continue
                     last_market_frame = received
                     if flags["evaluated"] or (market == "US" and received >= closes):
-                        if not flags["evaluated"] and item["kind"] == "quote" and closes <= event_time <= received:
-                            if symbol not in quotes or item["event_time"] >= quotes[symbol]["event_time"]:
+                        if not flags["evaluated"] and item["kind"] == "quote":
+                            from us_kis_recovery import late_stream_book_ok
+                            if (late_stream_book_ok(item, symbol, received, opens)
+                                    and (symbol not in quotes or item["event_time"] >= quotes[symbol]["event_time"])):
                                 quotes[symbol] = item
                         if item["kind"] == "quote" and event_time >= closes and received <= flags["deadline"]:
                             followup[symbol].append({"at": received.isoformat(), "bid": item["bid"], "ask": item["ask"]})
