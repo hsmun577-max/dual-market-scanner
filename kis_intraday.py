@@ -1195,7 +1195,7 @@ def dart_quarterly_financials(api_key, corp_code, filings, yfinance_revenue=None
     return snapshot
 
 
-def sec_company_financials(ticker_symbol, now, price=None):
+def sec_company_financials(ticker_symbol, now, price=None, *, verified_cik=None):
     """US fundamentals from SEC XBRL when the Yahoo statement is unavailable.
 
     Yahoo answers 404 or a rate limit for valid tickers often enough that the whole US
@@ -1205,7 +1205,7 @@ def sec_company_financials(ticker_symbol, now, price=None):
     """
     from sec_financials import cik_for_ticker, fetch_companyfacts, financials
     try:
-        cik = provider_call(cik_for_ticker, ticker_symbol, attempts=2, backoff=(3,))
+        cik = verified_cik or provider_call(cik_for_ticker, ticker_symbol, attempts=2, backoff=(3,))
         if cik is None:
             return {}
         document = provider_call(fetch_companyfacts, cik, attempts=2, backoff=(3,))
@@ -1233,7 +1233,12 @@ def apply_sec_financial_recovery(snapshot, ticker_symbol, now):
     current = quarter_is_current(snapshot, now.date())
     if current and not financial_period_missing(snapshot, explicit_only=True):
         return False
-    fallback = sec_company_financials(ticker_symbol, now)
+    ids = {cik for filing in snapshot.get("filings") or ()
+           if filing.get("source") == "SEC EDGAR" and (cik := sec_index_cik(str(filing.get("url") or "")))}
+    # SEC EDGAR is attached by us_company_filings only after exact issuer/ticker
+    # verification of the submissions response. Yahoo date-only rows cannot seed this.
+    identity = {"verified_cik": next(iter(ids))} if len(ids) == 1 else {}
+    fallback = sec_company_financials(ticker_symbol, now, **identity)
     if not quarter_is_current(fallback, now.date()):
         if fallback:
             snapshot["sec_recovery_status"] = "only_older_quarter_found"

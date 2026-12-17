@@ -84,3 +84,14 @@ Only an adequately recent matching period replaces the older values; mixed
 quarter growth/EPS fields are cleared. Validate the issuer identifier and
 ticker before using the direct submissions response. These changes do not
 loosen any volume, execution price, or risk condition.
+
+### SEC shared issuer lookup
+
+US financial rechecks no longer download the same SEC ticker directory for each
+parallel candidate. The verified issuer ID from an already validated SEC
+submission skips that lookup. Otherwise the financial workers share a bounded
+in-process directory cache; conflicting ticker mappings remain unresolved.
+Company-facts documents must match the expected issuer ID. HTTP 403/429,
+including Retry-After, cool down new requests in the SEC financial reader
+rather than multiplying failing requests across candidates. This does not
+change whether missing financial evidence is required for the decision.
