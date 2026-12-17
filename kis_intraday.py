@@ -3494,7 +3494,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                                       "stale_quote","vwap_unverified","historical_volume_unverified"}
                             for status, _ in details):
             line = ("실시간 시세 검증 실패 · 매수 판정 보류" if only_data_gaps else
-                    "판정 완료 종목 중 확정 매수 없음 · 일부 시세 재확인 필요")
+                    "확정 매수 없음 · 일부 시세 확인 안 됨")
         lines = [f"🟡 {area} · {line}", label, "지금 매수할 확정 신호는 없어요. 관찰 종목은 추가 확인이 필요해요."]
         if details:
             gaps = sum(n for status, n in details if status in DATA_GAP_REASONS)

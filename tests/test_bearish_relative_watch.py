@@ -93,9 +93,10 @@ def test_each_market_report_decision_and_telegram_ack(market,local,ack):
     shadow=b.assess(p,t,q,v,idx,START,AT) if market=="KRX" else None
     with patch.object(k,"datetime",Frozen),patch.object(k,"SENT_INTRADAY",set()),          patch.object(k.requests,"post",return_value=Mock(status_code=200,
                       json=lambda:dict(ok=ack))) as post, patch.object(k,"dump") as artifact:
+        status = "missing_quote" if shadow else "no_confirmed_breakout"
         def fire():
-            return k.notify(market,[],local,"test-token","test-chat",{}, counts={"missing_quote":1},
-                            watch_decisions={code:"missing_quote"},bearish_watch=shadow)
+            return k.notify(market,[],local,"test-token","test-chat",{}, counts={status:1},
+                            watch_decisions={code:status},bearish_watch=shadow)
         if ack:
             result=fire()
         else:
