@@ -2026,9 +2026,10 @@ def delivery_regime_market(market=None):
     return None
 
 
-def brief_preopen_plans(report, market=None):
+def brief_preopen_plans(report, market=None, *, include_simulation=False):
     plans = [r for r in report.get("results", []) if (not market or r.get("market") == market)
-             and (r.get("preopen_signal") or {}).get("status") == "conditional_buy"]
+             and (r.get("preopen_signal") or {}).get("status") == "conditional_buy"
+             and (include_simulation or (r.get("preopen_signal") or {}).get("track") != "rebound")]
     return sorted(plans, key=lambda r: (-(r.get("company_forecast", {}).get("composite_score") or 0), r["symbol"]))
 
 
@@ -2057,14 +2058,28 @@ def brief_preopen_message(report, market=None):
     done = evaluation.get("decision_completed", 0)
     market_label = {"KR": "국내", "US": "미국"}.get(market, "국내·미국")
     lines = [f"🟡 {market_label} 장전 · 조건부 계획" if plans else f"🟡 {market_label} 장전 · 매수 대기"]
-    lines.append("장중 확인 전에는 매수 신호가 아닙니다. 지금은 주문하지 말고 장중 신호를 기다리세요." if plans else (
-        f"{done}종목 판정 · 조건 충족 없음" if done else
-        "조건 충족 종목 없음" if evaluation.get("completed") is True else "판정에 필요한 자료 미확인"))
-    if evaluation.get("data_excluded"):
-        lines.append(f"자료 부족 {evaluation['data_excluded']}종목")
-    low_volume = (evaluation.get("counts") or {}).get("below_daily_volume_floor", 0)
+    if plans:
+        lines.append("장중 확인 전에는 매수 신호가 아닙니다. 지금은 주문하지 말고 장중 신호를 기다리세요.")
+    elif done:
+        lines.append(f"{done}종목 판정 · 실전용 계획 없음")
+    elif evaluation.get("completed") is True:
+        lines.append("실전용 계획 없음")
+    else:
+        lines.append("이번 장전 판정을 완료하지 못했습니다. 매수 기회가 없다는 뜻은 아닙니다.")
+    counts = evaluation.get("counts") or {}
+    reasons = [label + f" {counts[key]}종목" for key, label in (
+        ("analysis_incomplete", "기업 재무·공시 검증 보류"),
+        ("price_session_mismatch", "최신 거래일 시세 불일치"),
+        ("inverse_underlying_unverified", "인버스 ETF 기초자산 검증 보류"),
+        ("analysis_stale_or_missing", "이번 분석에서 갱신되지 않음"),
+    ) if counts.get(key)]
+    if reasons:
+        lines.append("판정 제외: " + " · ".join(reasons))
+    elif evaluation.get("data_excluded"):
+        lines.append(f"판정 제외 {evaluation['data_excluded']}종목 · 세부 사유가 기록되지 않음")
+    low_volume = counts.get("below_daily_volume_floor", 0)
     if low_volume:
-        lines.append(f"거래량 부족으로 매수 보류 {low_volume}종목")
+        lines.append(f"거래량 기준 미충족 {low_volume}종목")
     entries = today_buy.entries({"results": plans, "preopen_session": report.get("preopen_session")}, market)
     for row in plans[:5]:
         plan = row["preopen_signal"]
@@ -2094,6 +2109,13 @@ def brief_preopen_message(report, market=None):
         if not exit_lines and report.get("exit_watch_reference_loaded"):
             exit_lines = ["불러온 기록에 보유·매도 신호 없음 · 실제 체결 아님"]
     observations = domestic_observation_lines(report) if market != "US" else []
+    if market == "US" and report.get("preopen_session"):
+        from premarket_signals import dated_observation_lines
+        observations.extend(dated_observation_lines(report.get("premarket_watch"), report["preopen_session"]))
+    for row in (row for row in brief_preopen_plans(report, market, include_simulation=True)
+                if row["preopen_signal"].get("track") == "rebound"):
+        observations.append(f"• {row.get('name') or row['symbol']} ({row['symbol']}) · 반등 모의평가, 주문 대상 아님")
+
     from after_close_watch import lines as after_close_lines
     observations.extend(after_close_lines(report,market))
     from sec_overnight_watch import lines as sec_overnight_lines
@@ -2108,7 +2130,8 @@ def brief_preopen_message(report, market=None):
             line.startswith("• ") and any(f"({code})" in line for code in plan_codes if code))]
     return ordered_report(report.get("asset_regime"),report.get("theme_sectors"),market,
                   decision=today_buy.mark_lines(lines,entries), observation=observations,
-                  positions=exit_lines,session=report.get("preopen_session"))
+                  positions=exit_lines,session=report.get("preopen_session"),
+                  previous_session=evaluation.get("previous_session"), concise_gaps=True)
 
 
 
@@ -2142,6 +2165,15 @@ def send_telegram_summary(report, *, brief=False):
         return result
 
     message = brief_preopen_message(report, delivery_regime_market()) if brief else detailed_telegram_message(report)
+    # Do not send an empty decision recap when all required inputs failed.
+    # Keep verified market context and concrete observations/exits when present.
+    if brief and "④ 매수 신호" in message and message.startswith("④ 매수 신호"):
+        evaluation = evaluation_view(report, delivery_regime_market())
+        if (not evaluation.get("decision_completed") and evaluation.get("completed") is not True
+                and not brief_preopen_plans(report, delivery_regime_market())
+                and "⑤ 관찰 대상" not in message and "⑥ 보유/매도 종목" not in message):
+            result.update(suppressed_by_gate=True, reason="no_verified_content")
+            return result
     messages = split_telegram_text(message)
     for message in messages:
         allowed,reason=delivery_status(os.getenv('DELIVERY_MARKET'),datetime.now(timezone.utc))

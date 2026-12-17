@@ -105,7 +105,7 @@ def test_confirmed_delivery_and_expired_status_are_not_confused():
 def test_no_signal_labels_missing_inputs_and_preserves_sell_notifications():
     missing = k.brief_intraday_message("KRX", [], AT, {}, {"missing_quote": 3})
     zero = k.brief_intraday_message("KRX", [], AT, {}, {"no_confirmed_breakout": 3})
-    assert "자료 미확인" in missing and "호가 미확인 3" in missing
+    assert "필수 입력 검증 실패" in missing and "호가 미확인 3" in missing
     assert "조건 충족 없음" in zero and "no_confirmed_breakout" not in zero
     summary = scanner.brief_preopen_message(
         {"exit_watch_lines": ["🔴 매도 신호 · 체결 미확인", "• 예시 (005930) · 손절"], "results": [],
@@ -226,7 +226,7 @@ def test_alert_user_can_distinguish_actionable_price_and_missing_data():
     assert "이 메시지로 매수하지 말고" in expired and "$100.00" not in expired
     missing = k.brief_intraday_message("NXT", [], AT, counts={
         "missing_pullback_bars": 8, "no_confirmed_breakout": 6})
-    assert "감시 14종목" in missing and "자료 미확인으로 보류 8종목" in missing
+    assert "감시 14종목" in missing and "재판정 대상 8종목" in missing
     assert "지금 매수할 확정 신호는 없어요" in missing
 
 
@@ -242,7 +242,7 @@ def test_telegram_reports_saved_data_holds_separately_from_rejected_candidates()
     assert result["sent"] and result["confirmed_buys"] == 0
     msg = "\n".join(c.kwargs["json"]["text"] for c in post.call_args_list)
     buy_section = msg.split("④ 매수 신호", 1)[1].split("⑤ 관찰 대상", 1)[0]
-    assert "자료 미확인으로 보류 3종목" in buy_section
+    assert "재판정 대상 3종목" in buy_section
     assert "ORCL: 최신 호가 미확인" in buy_section
     assert "SPUS, SNDG: 체결봉 확인 안 됨" in buy_section
     assert "NVDA" not in buy_section and "NVDA" in msg
@@ -301,11 +301,12 @@ def test_replay_and_watch_use_the_recorded_catalyst_floor_not_legacy_two():
     assert "기준 1.6배" in result[0] and "1.6배" in result[1]
 
 
-def test_nxt_pending_recovery_sends_status_without_a_buy(monkeypatch):
+def test_nxt_pending_recovery_does_not_send_unverified_only_status(monkeypatch):
     monkeypatch.setattr(k, "intraday_delivery_status", lambda *a: (True, "accepted_window"))
     response = Mock(status_code=200, json=lambda: {"ok": True})
     with patch.object(k.requests, "post", return_value=response) as post:
         report = k.notify("NXT", [], AT, "test-token", "test-chat", recovery_pending=True,
                           counts={"missing_quote": 1}, watch_decisions={"005930": "missing_quote"})
-    assert report["sent"] and report["recovery_pending"] and report["confirmed_buys"] == 0
-    assert "실시간 자료 재조회 중" in post.call_args.kwargs["json"]["text"]
+    assert not report["sent"] and report["recovery_pending"] and report["confirmed_buys"] == 0
+    assert report["reason"] == "no_verified_decision"
+    post.assert_not_called()
