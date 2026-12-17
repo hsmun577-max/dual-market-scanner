@@ -211,3 +211,25 @@ def test_krx_leaders_fresh_window_recovers_missing_scan_but_never_duplicates():
     assert not kr_leaders_fresh_ready(at, at-timedelta(minutes=16))
     assert not kr_leaders_fresh_ready(at+timedelta(days=1), at)
     assert not kr_leaders_fresh_ready(target+timedelta(minutes=111), target+timedelta(minutes=109))
+
+
+def test_proven_late_krx_run_can_be_replaced_but_only_before_fresh_cutoff():
+    from scanner_watchdog import missed_krx_collection, fresh_regular_reason
+    target = datetime.fromisoformat("2026-12-17T13:15:00+09:00")
+    now = target + timedelta(minutes=16)
+    title = "Korea intraday KRX-afternoon"
+    row = dict(event="schedule", status="completed", conclusion="failure", run_attempt=1,
+               display_title=title, created_at=now.isoformat())
+    jobs = [dict(name="collect", status="completed", steps=[
+        dict(name="Audit scheduled launch before preparation", status="completed", conclusion="success"),
+        dict(name="Collect opening data and notify", status="completed", conclusion="skipped"),
+        dict(name="Mark a missed trading window as unsuccessful", status="completed", conclusion="failure"),
+    ])]
+    probe = lambda run: missed_krx_collection(run, jobs)
+    assert fresh_regular_reason([row], title, now, target, proven_missed=probe) == "recover_fresh_regular_session"
+    assert fresh_regular_reason([row, dict(row, event="workflow_dispatch")], title, now, target,
+                                proven_missed=probe) == "regular_attempt_already_exists"
+    assert not missed_krx_collection(row, [])
+    assert not missed_krx_collection(dict(row, run_attempt=2), jobs)
+    jobs[0]["steps"][1]["conclusion"] = "success"
+    assert fresh_regular_reason([row], title, now, target, proven_missed=probe) == "regular_attempt_already_exists"

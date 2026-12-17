@@ -3,7 +3,7 @@ on:
   schedule:
     - cron: '7,22,37,52 * * * 0-5'
   workflow_run:
-    workflows: ['Dual Market Scanner', 'Policy event early discovery index']
+    workflows: ['Dual Market Scanner', 'Policy event early discovery index', 'Korea intraday Telegram']
     branches: [main]
     types: [completed]
   push:

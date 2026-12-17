@@ -2027,7 +2027,7 @@ def intraday_asset_class(symbol, overseas, company=None):
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
                        require_pullback=False, allow_resistance_hold=False, theme_observation=False,
                        continuation_watch=False, enforce_gain_cap=False, impulse_setup=None, rotation_allowed=True,
-                       volume_alert_pilot=False, phase_volume_reference=None):
+                       volume_alert_pilot=False, phase_volume_reference=None, technical_only_shadow=False):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -2048,7 +2048,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     company.pop("catalyst_track", None)
     catalyst = {}
     volume_floor = STANDARD_BREAKOUT_VOLUME_RATIO
-    if not observation_only:
+    if not observation_only and not technical_only_shadow:
         from catalyst_track import confirmed_catalyst, entry_gate
         catalyst = confirmed_catalyst(company, closes, market_code) if company else {}
         if (require_pullback and evidence is not None and catalyst.get("eligible") is True
@@ -2056,7 +2056,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
                 and not (theme_observation or continuation_watch or impulse_setup)):
             volume_floor = CATALYST_BREAKOUT_VOLUME_RATIO
     pilot = None
-    if (volume_alert_pilot and not observation_only and require_pullback and evidence
+    if (volume_alert_pilot and not technical_only_shadow and not observation_only and require_pullback and evidence
             and not (theme_observation or continuation_watch or impulse_setup)
             and set(bars) == OPENING_SLOTS and valid_volume_baseline(volume_baseline)):
         from volume_alert_pilot import decision as trial_decision
@@ -2334,6 +2334,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         candidates = []
         decisions = {}
         composite_scores = {}
+        technical_conflict_shadow = {}
         for symbol in symbols:
             if symbol in rejected_set:
                 decisions[symbol] = "subscription_failed"
@@ -2356,9 +2357,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 rotation_allowed = confirm_us_premarket(
                     ((companies or {}).get(symbol) or {}).get("theme_rotation"),
                     (sector_snapshot or {}).get("themes"), symbol[4:], decision_at)
-            status, candidate = evaluate_candidate(
+            evaluation_args = (
                 observed_bars, quotes.get(symbol), decision_at, samples_path.stem, symbol,
                 evidence, market == "US", restricted, resistance.get(symbol, ()),
+            )
+            evaluation_options = dict(
                 company=(companies or {}).get(symbol),
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
@@ -2374,6 +2377,26 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                    if volume_alert_pilot and source == "stream" else {}),
                 **({"rotation_allowed": False} if not rotation_allowed else {}),
             )
+            status, candidate = evaluate_candidate(*evaluation_args, **evaluation_options)
+            company = evaluation_options["company"] or {}
+            gate = company.get("catalyst_entry_gate") or {}
+            if (source == "stream" and not restricted and not gate.get("allowed")
+                    and gate.get("technical_route") in {"vwap_first_pullback", "resistance_hold"}
+                    and gate.get("reason") == status
+                    and not any(evaluation_options[k] for k in
+                                ("continuation_watch", "theme_observation", "impulse_setup"))):
+                # The alternate route uses the ordinary volume floor and all shared quote,
+                # event, stop and reward gates. Its candidate is never published or persisted
+                # as a position; only the comparison outcome reaches the audit.
+                from copy import deepcopy
+                shadow = dict(evaluation_options, company=deepcopy(company),
+                              technical_only_shadow=True, volume_alert_pilot=False)
+                try:
+                    alternate, _ = evaluate_candidate(*evaluation_args, **shadow)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    alternate = "shadow_error"
+                technical_conflict_shadow[symbol] = dict(
+                    baseline=status, alternate=alternate, live=False, alternate_volume_floor=STANDARD_BREAKOUT_VOLUME_RATIO)
             decisions[symbol] = status
             composite_scores[symbol] = (companies or {}).get(symbol, {}).get("forecast", {}).get("composite_score")
             if candidate is not None:
@@ -2406,6 +2429,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 catalyst_conflicts[code] = dict(technical_route=route, blocked_by=status)
         if catalyst_conflicts:
             coverage["catalyst_route_conflicts"] = catalyst_conflicts
+        if technical_conflict_shadow:
+            coverage["technical_conflict_shadow"] = technical_conflict_shadow
         used_rotation = {code: data for code in decisions
             if (data := ((companies or {}).get(code, {}).get("forecast") or {}).get("evidence", {}).get("theme_rotation"))}
         if used_rotation:
@@ -2657,6 +2682,10 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 coverage["trigger_observations"] = live_observations
         counts = {status: sum(value == status for value in decisions.values())
                   for status in sorted(set(decisions.values()))}
+        from zero_signal_audit import live as signal_audit, volume_sensitivity
+        coverage["signal_funnel_audit"] = signal_audit(
+            decisions, coverage["entry_gates"], conflicts=catalyst_conflicts, assigned=symbols)
+        coverage["volume_gate_sensitivity"] = volume_sensitivity(coverage["entry_gates"])
         print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
         for symbol, status in decisions.items():
             print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
@@ -4300,6 +4329,8 @@ def main():
                 delivery["collection_lane"] = "afternoon"
             if themes.get("mode") == "premarket":
                 delivery["premarket_context"] = themes
+            from zero_signal_audit import mail_status
+            delivery["telegram_acceptance_status"] = mail_status(delivery)
             with watch_save_lock:
                 if diagnostics.get("retry"):
                     recovery_deliveries.append(delivery)

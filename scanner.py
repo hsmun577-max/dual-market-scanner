@@ -2597,6 +2597,10 @@ def main():
         print(f"Asset regime unavailable ({type(exc).__name__})")
         report["asset_regime_error"] = type(exc).__name__
 
+    from zero_signal_audit import full as daily_signal_audit
+    report["signal_funnel_audit"] = daily_signal_audit(
+        report["price_freshness"], report.get("candidate_funnel") or {},
+        report.get("buy_evaluation_by_market") or {})
     output = REPORT_DIR / "latest.json"
 
     with output.open(
