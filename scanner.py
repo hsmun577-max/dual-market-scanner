@@ -1037,6 +1037,15 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                 or (market=="KR" and item["symbol"].split(".")[0]==symbol))]
         selected = select_analysis_candidates(pool, market, event_symbols,
                                               pinned=promoted_sets.get(market,()))
+        if report.get("full_market_scan") and os.getenv("SCANNER_CANDIDATE_BUDGET_SHADOW") == "1":
+            try:
+                from candidate_budget_shadow import compare
+                # Isolated rows and scanner inputs only: no extra provider/alert calls.
+                funnel["base_budget_shadow"] = compare(pool, market, event_symbols,
+                                                       pinned=promoted_sets.get(market,()))
+            except Exception as exc:
+                funnel["base_budget_shadow"] = {
+                    "state": "research_unavailable", "reason": type(exc).__name__}
         selected = merge_candidates(selected, pool, issuer_discovery["items"], market)
         if pool and report.get("theme_sectors"):
             reference = (kr_reference if market == "KR" else last_completed_session("US", event_at).isoformat())
