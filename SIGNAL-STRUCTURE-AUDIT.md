@@ -29,3 +29,15 @@ then requires a fresh regular-session decision. Liquidity, risk, order-book and 
 criteria remain unchanged. The archived Dec 17 report retained no publisher-timed articles
 and cannot reproduce whether the old deduplication dropped any. The after-close audit
 records seeds, body-read outcomes and confirmed observations on subsequent runs.
+
+### US EDGAR backup
+
+When the overnight news feed is unavailable or supplies no matching shortlist, the
+daily run probes SEC submissions for up to 12 dynamically turnover-ranked, liquid
+US issuers. It can resolve an issuer from a previous official SEC link or the SEC
+ticker directory, and verifies returned CIK and ticker membership. It logs successes,
+resolution failures, request limits and observed filings. Official acceptance and local
+retrieval timestamps are separate. The capped SEC review block can flag adverse item
+codes, but the form alone cannot establish a positive catalyst, produce a buy, or widen
+the live buy roster. The provider's coverage is never treated as complete; if access is
+denied or rate limited the backup stops rather than routing around the restriction.
