@@ -38,3 +38,58 @@ def test_kr_backup_starts_stay_on_monday_after_utc_conversion():
         assert now.astimezone(ZoneInfo("Asia/Seoul")).strftime("%A") == "Monday"
         assert plan(windows[i//2], now)["eligible"]
     assert workflow["concurrency"]["cancel-in-progress"] == "false"
+
+
+@pytest.mark.parametrize(("slot", "event", "attempt", "automatic", "fresh_rc", "expected"), [
+    ("KRX-afternoon", "workflow_dispatch", "1", "false", 0, True),
+    ("KRX-leaders", "workflow_dispatch", "1", "false", 0, True),
+    ("KRX-afternoon", "workflow_dispatch", "1", "false", 1, False),
+    ("KRX-afternoon", "workflow_dispatch", "2", "false", 0, False),
+    ("KRX-afternoon", "workflow_dispatch", "1", "true", 0, False),
+    ("KRX-afternoon", "schedule", "1", "false", 0, False),
+    ("KRX", "workflow_dispatch", "1", "false", 0, False),
+    ("NXT", "workflow_dispatch", "1", "false", 0, False),
+])
+def test_watchdog_fresh_payload_reaches_real_workflow_collector_step(
+    tmp_path, slot, event, attempt, automatic, fresh_rc, expected
+):
+    import os
+    import subprocess
+
+    from scanner_watchdog import dispatch_inputs
+
+    workflow = yaml.load(Path(".github/workflows/kis-intraday.yml").read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in workflow["jobs"]["collect"]["steps"] if s.get("name") == "Collect opening data and notify")
+    payload = dispatch_inputs("kis-intraday.yml", "market", slot, True)
+    # Use the workflow's actual shell block. Stub only external commands / live I/O.
+    assert "env.SLOT == 'KRX-afternoon'" in step["env"]["AFTERNOON"]
+    assert "env.SLOT == 'KRX-afternoon'" in step["env"]["CANDIDATE_SOURCE"]
+    fake_bash_functions = """
+    gh() { echo 2026-12-17T04:35:00Z; }
+    python() {
+        if [[ "$1" == signal_context.py ]]; then return 1; fi
+        printf '%s\\n' "$*" >> "$CALLS"
+        if [[ "$1" == scanner_launch.py ]]; then return "$FRESH_RC"; fi
+        return 0
+    }
+    """
+    calls = tmp_path / "calls"
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", fake_bash_functions + step["run"]],
+        cwd=tmp_path, capture_output=True, text=True,
+        env={**os.environ, "SLOT": payload["market"], "REQUESTED_NOW": str(payload["requested_now"]).lower(),
+             "CANDIDATE_SOURCE": "leaders" if slot.startswith("KRX-") else "daily",
+             "AFTERNOON": str(slot == "KRX-afternoon").lower(), "MARKET": "NXT" if slot == "NXT" else "KRX",
+             "GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": attempt, "SCANNER_AUTO_RECOVERY": automatic,
+             "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "SWING_RESEARCH_MODE": "",
+             "FRESH_RC": str(fresh_rc), "CALLS": str(calls)},
+    )
+    recorded = calls.read_text().splitlines() if calls.exists() else []
+    if expected:
+        suffix = " --afternoon" if slot == "KRX-afternoon" else ""
+        assert result.returncode == 0, result.stderr
+        assert recorded == [f"scanner_launch.py {slot} fresh 2026-12-17T04:35:00Z",
+                            "-u kis_intraday.py KRX --intraday-leaders --requested-now" + suffix]
+    else:
+        assert result.returncode != 0
+        assert not any("kis_intraday.py" in call for call in recorded)
