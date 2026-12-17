@@ -4163,7 +4163,7 @@ def main():
             print(f"{market} 스윙 별도 평가 {len(swing_pool)}종목 검토 · 감시 {len(symbols)}종목", flush=True)
         recheck = {}
         if market == "KRX":
-            from kr_watch_handoff import allocate, compact, fetch, validated
+            from kr_watch_handoff import allocate, compact, fetch, fetch_progress, prioritize, validated
             if not args.intraday_leaders and not args.requested_now and os.getenv("GH_TOKEN"):
                 # Let the 08:50 report finish without waiting into the collection window.
                 ready = scheduled_open - timedelta(minutes=9)
@@ -4179,10 +4179,11 @@ def main():
                     handoff.extend(row for row in backup or () if row["symbol"][:6] not in known)
                 except (OSError, AttributeError, TypeError, ValueError, KeyError):
                     pass
-                symbols, recheck = allocate(symbols, handoff, protected=set(economic_symbols) |
+                progress = fetch_progress(today, at) if args.intraday_leaders and handoff else None
+                symbols, recheck = allocate(symbols, prioritize(handoff, progress), protected=set(economic_symbols) |
                                             set(opening_strength) | {code for code, item in theme_observations.items()
                                                                      if item.get("source") != "swing_research_only"},
-                                            wave=2 if args.afternoon else int(args.intraday_leaders))
+                                            wave=0 if progress is not None else (2 if args.afternoon else int(args.intraday_leaders)))
                 for code, item in recheck.items():
                     if item["status"] != "not_assigned":
                         KR_SYMBOL_NAMES[item["symbol"]] = item["name"]

@@ -117,6 +117,123 @@ def fetch(session, previous, at, budget=12):
     return "same_session_handoff_missing", []
 
 
+# Only compare actual earlier decision artifacts, never an initial/preparation-only file.
+# These are decisions, not proof an alert was accepted for a particular symbol.
+# Only use prior decisions to order a fresh collection, never to assume a buy/execution.
+RETRYABLE = {"missing_bars", "missing_quote", "stale_quote", "historical_volume_unverified",
+             "missing_pullback_bars", "subscription_failed", "incomplete_tape"}
+WATCH_ARTIFACTS = {
+    "KRX": "intraday-replay",
+    "KRX-leaders": "intraday-replay-leaders",
+    "KRX-afternoon": "intraday-replay-afternoon",
+}
+
+
+def read_progress(snapshot, session, at):
+    if not isinstance(snapshot, dict) or snapshot.get("session") != session:
+        return None
+    decision = timestamp(snapshot.get("decision_at"))
+    scheduled = timestamp(snapshot.get("scheduled_at"))
+    watch = snapshot.get("watch")
+    if (not decision or not scheduled or not scheduled < decision < at
+            or decision.astimezone(KST).date().isoformat() != session
+            or scheduled.astimezone(KST).date().isoformat() != session
+            or not isinstance(watch, dict) or len(watch) > 2 * NAME_CAP):
+        return None
+    rows = {}
+    for code, item in watch.items():
+        if not isinstance(item, dict):
+            return None
+        symbol = str(item.get("symbol") or "")
+        status, outcome = item.get("status"), item.get("outcome")
+        if (not LISTING.fullmatch(symbol) or symbol[:6] != code
+                or status not in ("already_assigned", "reserved_for_recheck", "not_assigned")
+                or not isinstance(outcome, str) or not re.fullmatch(r"[a-z0-9_]{1,80}", outcome)):
+            return None
+        if outcome != "not_evaluated" and status != "not_assigned":
+            rows[symbol] = (status, outcome, decision)
+            continue
+        older = timestamp(item.get("previous_decision_at"))
+        prior_status = item.get("previous_assignment")
+        prior_outcome = item.get("previous_outcome")
+        if (older and older < decision and older.astimezone(KST).date().isoformat() == session
+                and prior_status in ("already_assigned", "reserved_for_recheck")
+                and isinstance(prior_outcome, str) and prior_outcome != "not_evaluated"
+                and re.fullmatch(r"[a-z0-9_]{1,80}", prior_outcome)):
+            rows[symbol] = (prior_status, prior_outcome, older)
+    return decision, rows
+
+
+def fetch_progress(session, at, budget=6):
+    """Read most recent actual same-day watch decisions from trusted branch only."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not repo or not os.environ.get("GH_TOKEN"):
+        return None
+    deadline = monotonic() + budget
+
+    def gh(*args):
+        return subprocess.check_output(["gh", *args, "--repo", repo],
+                                       timeout=max(0.1, deadline - monotonic()), stderr=subprocess.DEVNULL)
+
+    completed = []
+    try:
+        runs = json.loads(gh("run", "list", "--workflow", "kis-intraday.yml", "--branch", "main",
+                             "--limit", "14", "--json", "databaseId,displayTitle,createdAt,status"))
+        with TemporaryDirectory() as work:
+            for row in runs:
+                if not isinstance(row, dict):
+                    continue
+                seen = timestamp(row.get("createdAt"))
+                title = str(row.get("displayTitle") or "").split()
+                slot = title[2] if title[:2] == ["Korea", "intraday"] and len(title) > 2 else None
+                rid = row.get("databaseId")
+                if (slot not in WATCH_ARTIFACTS or row.get("status") != "completed"
+                        or not seen or seen >= at or seen.astimezone(KST).date().isoformat() != session
+                        or type(rid) is not int or str(rid) == os.getenv("GITHUB_RUN_ID")
+                        or monotonic() >= deadline):
+                    continue
+                path = Path(work) / str(rid)
+                try:
+                    gh("run", "download", str(rid), "--name", WATCH_ARTIFACTS[slot], "--dir", str(path))
+                    f = path / "KRX-watch-recheck.json"
+                    if f.stat().st_size > 32_000:
+                        continue
+                    checked = read_progress(json.loads(f.read_text(encoding="utf-8")), session, at)
+                    if checked is not None:
+                        completed.append(checked)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+    if not completed:
+        return None
+    accumulated = {}
+    for decision, rows in sorted(completed, key=lambda block: block[0]):
+        for symbol, row in rows.items():
+            if symbol not in accumulated or row[2] > accumulated[symbol][2]:
+                accumulated[symbol] = row
+    return max(decision for decision, _ in completed), accumulated
+
+
+def prioritize(rows, progress):
+    """Keep all current watch names visible; preferentially recheck pending over completed."""
+    if progress is None:
+        return rows
+    _, prior = progress
+    pending = []
+    for row in rows:
+        item = dict(row)
+        status, reason, decision = prior.get(item["symbol"], ("not_assigned", "not_evaluated", None))
+        if item["symbol"] in prior:
+            item.update(previous_decision_at=decision.isoformat(), previous_outcome=reason)
+        item["previous_assignment"] = status
+        pending.append(item)
+    return sorted(pending, key=lambda row: (
+        0 if "previous_outcome" not in row else 1 if row["previous_outcome"] in RETRYABLE else 2,
+        row.get("previous_decision_at", ""),
+    ))
+
+
 def allocate(symbols, rows, protected=(), wave=0):
     """At most three new slots per scan; retain the top ranked and protected names."""
     chosen = list(dict.fromkeys(symbols))
