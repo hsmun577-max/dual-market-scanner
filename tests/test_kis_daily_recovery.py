@@ -44,3 +44,29 @@ def test_bounded_recovery_reserves_failed_rotation_and_reports_unmapped():
                          load_client=object, read=lambda *args: (None,"target_bar_missing"))
     assert not out
     assert stats["attempted"] == 1 and stats["no_verified_venue"] == 3
+
+
+def test_korean_daily_recovery_exact_completed_session():
+    from datetime import date, timedelta
+    from kis_daily_recovery import history
+
+    day = date(2026, 12, 17)
+    rows = [
+        {"stck_bsop_date": (day - timedelta(days=i)).strftime("%Y%m%d"),
+         "stck_oprc": "100", "stck_hgpr": "103", "stck_lwpr": "99",
+         "stck_clpr": "102", "acml_vol": "10000"}
+        for i in range(-1, 70)
+    ]
+
+    def fake(client, path, tr_id, params, **kwargs):
+        assert tr_id == "FHKST03010100"
+        assert params["FID_INPUT_ISCD"] == "005930"
+        assert params["FID_COND_MRKT_DIV_CODE"] == "J"
+        assert params["FID_INPUT_DATE_2"] == "20261217"
+        return {"output2": rows}
+
+    frame, reason = history(None, ("KRX", "005930"), day, get=fake)
+    assert reason == "restored"
+    assert len(frame) == 70 and frame.index[-1].date() == day
+    rows.pop(1)
+    assert history(None, ("KRX", "005930"), day, get=fake) == (None, "target_bar_missing")

@@ -1,5 +1,7 @@
-"""Bounded independent KIS source for US completed daily histories."""
+"""Bounded independent KIS source for KRX and US completed daily histories."""
 from collections import Counter
+from datetime import timedelta
+import re
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 
@@ -18,12 +20,33 @@ ERRORS = (requests.RequestException, RuntimeError, ValueError, TypeError, KeyErr
 
 def history(client, route, session, *, get=_get):
     venue, symbol = route
+    if venue == "KRX":
+        if not re.fullmatch(r"[0-9]{6}", symbol or ""):
+            return None, "route_unverified"
+        payload = get(client, "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+                      "FHKST03010100", {
+                          "FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": symbol,
+                          "FID_INPUT_DATE_1": (session - timedelta(days=160)).strftime("%Y%m%d"),
+                          "FID_INPUT_DATE_2": session.strftime("%Y%m%d"),
+                          "FID_PERIOD_DIV_CODE": "D", "FID_ORG_ADJ_PRC": "0",
+                      }, timeout=4)
+        return parse_history(payload, session, "stck_bsop_date",
+                             ("stck_oprc", "stck_hgpr", "stck_lwpr", "stck_clpr", "acml_vol"))
+    return us_history(client, route, session, get=get)
+
+
+def us_history(client, route, session, *, get=_get):
+    venue, symbol = route
     if venue not in VENUES or not symbol:
         return None, "route_unverified"
     payload = get(client, PATH, "HHDFS76240000", {
         "AUTH": "", "EXCD": venue, "SYMB": symbol, "GUBN": "0",
         "BYMD": session.strftime("%Y%m%d"), "MODP": "1",
     }, timeout=4)
+    return parse_history(payload, session, "xymd", FIELDS)
+
+
+def parse_history(payload, session, date_field, fields):
     if not payload:
         return None, "provider_unavailable"
     source = payload.get("output2") or ()
@@ -31,14 +54,14 @@ def history(client, route, session, *, get=_get):
     for row in source:
         if not isinstance(row, dict):
             continue
-        raw_date = str(row.get("xymd") or "")
+        raw_date = str(row.get(date_field) or "")
         try:
             at = pd.to_datetime(raw_date, format="%Y%m%d", errors="raise")
         except (ValueError, OverflowError):
             continue
         if pd.isna(at) or at.date() > session:
             continue
-        values = tuple(_number(row.get(key)) for key in FIELDS)
+        values = tuple(_number(row.get(key)) for key in fields)
         if None in values:
             continue
         opening, high, low, closing, volume = values
