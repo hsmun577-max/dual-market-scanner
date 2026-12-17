@@ -139,6 +139,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SCANNER_VOLUME_ALERT_PILOT: ${{ vars.SCANNER_VOLUME_ALERT_PILOT || 'true' }}
           SIGNAL_CONTEXT_JSON: ${{ vars.SIGNAL_CONTEXT_JSON }}
         run: |
           context_args=()

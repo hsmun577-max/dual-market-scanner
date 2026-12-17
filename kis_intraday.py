@@ -1920,7 +1920,7 @@ def entry_gate_audit(bars,quote,at,baseline,context, *, volume_floor=STANDARD_BR
                 slot_3_volume_passed=ratio>=volume_floor if ratio is not None else None,context=context)
 
 
-def evaluate_breakout(bars, quote, close_time, volume_baseline=None):
+def evaluate_breakout(bars, quote, close_time, volume_baseline=None, *, min_volume_ratio=MIN_VOLUME_RATIO):
     if set(bars) != {0, 1, 2}:
         return "missing_bars", None
     if quote is None:
@@ -1931,7 +1931,7 @@ def evaluate_breakout(bars, quote, close_time, volume_baseline=None):
     if quote["spread_pct"] > MAX_SPREAD_PCT:
         return "wide_spread", None
     reference, _basis = volume_reference(bars, volume_baseline)
-    if reference <= 0 or bars[2]["volume"] / reference < MIN_VOLUME_RATIO:
+    if reference <= 0 or bars[2]["volume"] / reference < min_volume_ratio:
         return "low_volume", None
     if bars[2]["close"] <= max(bars[0]["high"], bars[1]["high"]):
         return "no_price_breakout", None
@@ -1995,7 +1995,8 @@ def evaluate_resistance_hold(bars, quote, at, volume_baseline=None, *, overseas=
     """
     if set(bars) != OPENING_SLOTS or any(not bar.get("trade_value") for bar in bars.values()):
         return "breakout_data_unverified", None, None
-    status, metrics = evaluate_breakout({i: bars[i] for i in range(3)}, quote, at, volume_baseline)
+    status, metrics = evaluate_breakout({i: bars[i] for i in range(3)}, quote, at, volume_baseline,
+                                        min_volume_ratio=min(MIN_VOLUME_RATIO, volume_floor))
     if metrics is None:
         return status, None, None
     if metrics[0] < volume_floor:
@@ -2025,7 +2026,8 @@ def intraday_asset_class(symbol, overseas, company=None):
 
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
                        require_pullback=False, allow_resistance_hold=False, theme_observation=False,
-                       continuation_watch=False, enforce_gain_cap=False, impulse_setup=None, rotation_allowed=True):
+                       continuation_watch=False, enforce_gain_cap=False, impulse_setup=None, rotation_allowed=True,
+                       volume_alert_pilot=False):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -2039,6 +2041,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
     company = company if company is not None else {}
     limit = None
     trigger = "vwap_first_pullback" if require_pullback else "breakout_v2"
+    company.pop("volume_alert_experiment", None)
     company.pop("intraday_entry_rule", None)
     company.pop("continuation", None)
     company.pop("catalyst_entry_gate", None)
@@ -2052,6 +2055,18 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
                 and classify_asset(instrument)[0] == "stock" and valid_volume_baseline(volume_baseline)
                 and not (theme_observation or continuation_watch or impulse_setup)):
             volume_floor = CATALYST_BREAKOUT_VOLUME_RATIO
+    pilot = None
+    if (volume_alert_pilot and not observation_only and require_pullback and evidence
+            and not (theme_observation or continuation_watch or impulse_setup)
+            and set(bars) == OPENING_SLOTS and valid_volume_baseline(volume_baseline)):
+        from volume_alert_pilot import decision as trial_decision
+        volume = bars[2].get("volume")
+        trial_ratio = volume / volume_baseline if valid_volume_baseline(volume) else None
+        pilot = trial_decision(enabled=True, window=window, kind=classify_asset(instrument)[0],
+                               company=company, session=last_completed_session(market_code, closes).isoformat(),
+                               ratio=trial_ratio, original=volume_floor, catalyst=catalyst.get("eligible") is True)
+        if pilot:
+            volume_floor = pilot["floor"]
     company["intraday_volume_floor"] = volume_floor
     if require_pullback:
         status, metrics, limit = evaluate_first_pullback(
@@ -2101,7 +2116,7 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
             return "continuation_reference_unverified", None
         over_cap = surge_continuation.above_gain_cap(max(limit, quote['ask']), indicators['price'])
     continuation = over_cap or continuation_watch
-    if continuation and volume_floor == CATALYST_BREAKOUT_VOLUME_RATIO and metrics[0] < STANDARD_BREAKOUT_VOLUME_RATIO:
+    if continuation and volume_floor < STANDARD_BREAKOUT_VOLUME_RATIO and metrics[0] < STANDARD_BREAKOUT_VOLUME_RATIO:
         return "continuation_volume_unconfirmed", None
     if continuation and (not require_pullback or classify_asset(instrument)[0] != 'stock'):
         return "continuation_observation_only", None
@@ -2211,6 +2226,8 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         if reason:
             return reason, None
     company["intraday_entry_rule"] = trigger
+    if pilot:
+        company["volume_alert_experiment"] = pilot
     if continuation_evidence:
         company["continuation"] = continuation_evidence
     label = {"resistance_hold": "초반 고점 돌파 후 지지",
@@ -2255,7 +2272,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                   reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
                   trigger_reference=None, prebreak_hours=None, early_recoveries=None,
                   swing_pool=None, swing_alerts=False, swing_volume=None, retry_nxt=False, require_session_context=False,
-                  catalyst_volume=None, bearish_pool=None):
+                  catalyst_volume=None, bearish_pool=None, volume_alert_pilot=False):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2346,6 +2363,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 continuation_watch=theme_observations.get(symbol, {}).get("source")
                                    in {"rank_continuation", "intraday_theme"},
                 enforce_gain_cap=True,
+                **({"volume_alert_pilot": True} if volume_alert_pilot and source == "stream" else {}),
                 **({"rotation_allowed": False} if not rotation_allowed else {}),
             )
             decisions[symbol] = status
@@ -2360,6 +2378,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                                                                     STANDARD_BREAKOUT_VOLUME_RATIO))
             for code in symbols
         }}
+        if volume_alert_pilot:
+            coverage["volume_alert_experiment"] = {
+                code: item["volume_alert_experiment"] for code, item in (companies or {}).items()
+                if code in decisions and item.get("volume_alert_experiment")
+            }
         if source=="stream" and samples_path.stem in {"KRX","US-open"}:
             # Diagnostics only; failure must not affect the existing decision or send.
             try:
@@ -2704,7 +2727,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     def publish(rejected_set, source, decision_at=None):
         payload = decide(rejected_set, source, decision_at)
         ordered = sorted(payload["candidates"],
-                         key=lambda row: (payload["decisions"].get(row[0]) == "prebreak_starter",
+                         key=lambda row: (bool(((companies or {}).get(row[0]) or {}).get("volume_alert_experiment")),
+                                          payload["decisions"].get(row[0]) == "prebreak_starter",
                                           -(payload["composite_scores"].get(row[0]) or 0), -row[1], row[0]))
         flags["published"] = payload
         flags["evaluated"] = True
@@ -3437,8 +3461,14 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         levels = f"  진입 상한 {price(entry)} · 목표 {price(target)}"
         if stop is not None:
             levels += f" · 손절 {price(stop)} (−{policy.stop_pct:.0%})"
-        lines.extend(["", f"• {instrument['name']} ({ticker})", levels,
-                      f"  {reason} · 거래량 {ratio:.1f}배"])
+        pilot = company.get("volume_alert_experiment")
+        label = f"• {instrument['name']} ({ticker})"
+        if pilot:
+            label += " · 실험 매수 알림 (수익성 미검증)"
+        volume_label = f"{ratio:.2f}" if pilot else f"{ratio:.1f}"
+        lines.extend(["", label, levels, f"  {reason} · 거래량 {volume_label}배"])
+        if pilot:
+            lines.append(f"  실험 거래량 문턱 {pilot['floor']:g}배 (기존 {pilot['baseline_floor']:g}배) · 동시간대 비교")
         if stop is not None and 0 < stop < entry < target:
             risk = entry - stop
             lines.append(f"  상한에 체결 시 주당 손절 거리 {price(risk)} · 목표/손절 거리 {(target-entry)/risk:.1f}:1 (비용 제외)")
@@ -3570,6 +3600,11 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
     if not allowed:
         print(f"Telegram suppressed_by_gate {market}: {reason}", flush=True)
         return result
+    if companies is not None:
+        count = sum(bool((companies.get(row[0]) or {}).get("volume_alert_experiment"))
+                    for row in confirmed_intraday_rows(candidates, companies)[:5])
+        if count:
+            result["experimental_candidates_in_message"] = count
     if recovery_pending:
         result["recovery_pending"] = True
     expired = bool(result["confirmed_buys"] and now - closes > timedelta(seconds=30))
@@ -4330,6 +4365,7 @@ def main():
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
                                 swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume,
                                 catalyst_volume=catalyst_volume, bearish_pool=bearish_pool, require_session_context=True,
+                                volume_alert_pilot=os.getenv("SCANNER_VOLUME_ALERT_PILOT") == "true",
                                 retry_nxt=args.nxt_retry, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
                                     if market == "KRX" else None)))

@@ -475,6 +475,8 @@ def save_intraday_watch(market, decision_at, candidates, companies=None, *, comp
             stop_pct=contract["stop_pct"], take_profit_pct=contract["take_profit_pct"],
             hold_sessions=contract["hold_sessions"], exit_contract=contract,
             entry_assumption="signal_limit_not_confirmed_fill"))
+        if (company or {}).get("volume_alert_experiment"):
+            positions[-1]["volume_alert_experiment"] = company["volume_alert_experiment"]
     path = Path(f"{market}-intraday-entry-watch.json")
     persisted={"positions": [], "sent_exits": {}}
     if append and path.is_file():
