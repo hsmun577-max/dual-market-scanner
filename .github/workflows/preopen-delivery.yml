@@ -53,6 +53,12 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -u preopen_delivery.py "$MARKET"
       - uses: actions/upload-artifact@v4
+        if: always() && env.MARKET == 'KRX' && hashFiles('kr-watch-handoff.json') != ''
+        with:
+          name: kr-watch-handoff
+          path: kr-watch-handoff.json
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: preopen-delivery-${{ env.MARKET }}

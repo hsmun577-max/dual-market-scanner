@@ -166,6 +166,7 @@ jobs:
           name: ${{ env.SLOT == 'KRX-afternoon' && 'intraday-replay-afternoon' || env.SLOT == 'KRX-leaders' && 'intraday-replay-leaders' || 'intraday-replay' }}
           path: |
             *-replay.json
+            KRX-watch-recheck.json
             *-delivery.json
             *-intraday-entry-watch.json
             *-launch-*.json

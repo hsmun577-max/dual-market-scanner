@@ -34,3 +34,17 @@ def test_market_windows_are_separate_and_duplicate_decisions_fail():
     with pytest.raises(ValueError, match="duplicate"):
         audit([("KRX", payload), ("KRX", deepcopy(payload))])
     assert not audit([("KRX", {"signal_at": payload["signal_at"]})])["by_window"]
+
+
+def test_requested_strategy_ranges_are_research_only():
+    result = audit([("KRX", snap())])
+    plan = result["strategy_research_plan"]
+    assert plan["research_only"] and plan["no_volume_control"]
+    assert not plan["operating_rules_changed"]
+    assert result["strategy_results"] is None
+    assert len(plan["strategies"]) == 12
+    assert plan["strategies"]["first_pullback"]["priority_grid"] == [
+        "0.5", "0.6", "0.7", "0.8", "0.9", "1.0"]
+    assert plan["strategies"]["pullback_resumption"]["priority_grid"][-1] == "1.6"
+    assert plan["strategies"]["strong_catalyst"]["priority_grid"][-1] == "2.5"
+    assert plan["strategies"]["post_crash_rebound"]["priority_grid"] == []
