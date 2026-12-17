@@ -58,3 +58,15 @@ annual total minus a filed 10-Q nine-month total for the same fiscal year: both
 concepts must agree on both accession numbers. This does not reconstruct a
 missing release timestamp, supply an unrelated company's results, or widen any
 price, liquidity, or execution condition.
+
+### Same-session overnight watch continuity
+
+A new preopen pass used to discard independently confirmed overnight watch rows
+before updating the publisher feed. A transient feed failure could therefore
+remove an already-confirmed observation, including from the KRX recheck handoff.
+The preopen pass now preserves eligible rows from its existing full-scan artifact
+only for the identical completed/target session pair and approved source. The
+original publication and verification times stay unchanged. Fresh attestations
+take priority, and subsequent adverse evidence removes the watch. The bounded
+observation-only capacity remains four per market. A carried row never provides
+an entry price, a quote, or permission to trade.

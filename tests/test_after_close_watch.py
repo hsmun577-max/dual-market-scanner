@@ -86,7 +86,7 @@ def test_full_scan_sends_low_volume_new_catalyst_to_handoff_not_entry(monkeypatc
     event = dict(symbol=ticker, market="KR", available_at="2026-12-17T09:00:00+00:00",
                  source="thebionews", headline="가나다, 500억원 공급계약 체결", url=url)
     report = dict(results=[item], sectors=[], full_market_scan=True,
-                  price_freshness={"KR": {"expected_session": prior}})
+                  generated_at=actual_at.isoformat(), price_freshness={"KR": {"expected_session": prior}})
     with patch("issuer_catalyst_discovery.discover", return_value={"items": [], "timed_news": [event]}), \
          patch("event_impact_analysis._read_article_text", return_value=("가나다 500억 계약 체결. " * 50, "public_body")), \
          patch("kis_intraday.company_context", return_value=({"012300": {}}, [])) as context, \
@@ -100,10 +100,50 @@ def test_full_scan_sends_low_volume_new_catalyst_to_handoff_not_entry(monkeypatc
          patch("live_quote.attach"), patch("supply_flow.evidence_for", return_value={}), \
          patch("issuer_consensus.consensus_for", return_value={}):
         scanner.prepare_selected_analysis(report)
+        assert context.call_args.args[1] == ["012300"]
+        assert report["candidate_funnel"]["KR"]["after_close_watch_audit"] == {
+            "seeded": 1, "body_status": {"public_body": 1}, "confirmed": 1}
+        first = report["after_close_watch"][0].copy()
+        actual_at += timedelta(hours=12)
+        # The official publisher feed is missing during the next preopen pass.
+        with patch("issuer_catalyst_discovery.discover", return_value={"items": [], "timed_news": [], "coverage": {}}):
+            scanner.prepare_selected_analysis(report)
+            assert context.call_args.args[1] == ["012300"]
+            assert report["candidate_funnel"]["KR"]["after_close_watch_audit"]["retained"] == 1
+            assert report["after_close_watch"][0]["published_at"] == first["published_at"]
+            assert report["after_close_watch"][0]["verified_at"] == first["verified_at"]
+            assert "이전 확인 근거" in scanner.brief_preopen_message(report, "KR")
+            snap = {**report, "after_close_watch": list(report["after_close_watch"])}
+            with patch("nonchart_evidence.attach_candidate_evidence", side_effect=lambda *_: item.update(
+                    nonchart_risk={"kind":"dilution"})):
+                scanner.prepare_selected_analysis(report)
+                assert report["after_close_watch"] == []
+                assert report["candidate_funnel"]["KR"]["after_close_watch_audit"]["later_risk_block"] == 1
+            report = snap
     assert context.call_args.args[1] == ["012300"]
-    assert report["candidate_funnel"]["KR"]["after_close_watch_audit"] == {
-        "seeded": 1, "body_status": {"public_body": 1}, "confirmed": 1}
     assert item["after_close_research_only"] and not item.get("preopen_signal")
     assert report["after_close_watch"][0]["buy_eligible"] is False
     preopen = datetime(2026, 12, 17, 23, 50, tzinfo=timezone.utc)
     assert compact(report, nxt, prior, preopen)["rows"][0]["symbol"] == ticker
+
+
+def test_carry_provenance_stays_within_same_window_and_exact_source():
+    from after_close_watch import prior_observations
+
+    target = "2026-12-16"
+    src = "https://www.globenewswire.com/news/company"
+    published = CLOSE + timedelta(hours=1)
+    base = dict(market="US", symbol="ACME", source=src, summary="Contract",
+                published_at=published.isoformat(), verified_at=(published+timedelta(minutes=5)).isoformat(),
+                previous_session=PREVIOUS, target_session=target, status="conditional_watch",
+                buy_eligible=False)
+
+    def read(obs):
+        return prior_observations([row()], [obs], "US", PREVIOUS, CLOSE, target, AT,
+                                  generated_at=(published+timedelta(minutes=6)).isoformat())
+    assert read(base)["ACME"][1]["retained"]
+    assert not read(dict(base,target_session="2026-12-17"))
+    assert not read(dict(base,verified_at=(AT+timedelta(seconds=1)).isoformat()))
+    assert not read(dict(base,source="https://www.globenewswire.com.example.org/news/company"))
+    assert not read(dict(base,source="https://www.sec.gov/careers"))
+    assert not read(dict(base,buy_eligible=True))

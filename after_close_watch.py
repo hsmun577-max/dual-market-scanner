@@ -3,6 +3,7 @@ import math
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
+import re
 
 from candidate_selection import MIN_AVERAGE_TURNOVER, average_turnover, instrument_rejection_reason, meets_price_floor
 from catalyst_track import confirmed_catalyst, quantified_catalyst
@@ -134,9 +135,58 @@ def attest(row, events, market, previous, close, target, at, *, body_checks=None
         return None
     return dict(symbol=row["symbol"],name=row.get("name") or row["symbol"],market=market,
                 source=event["source"],summary=event["summary"],published_at=event["observed_at"],
+                verified_at=at.isoformat(),
                 previous_session=previous,target_session=target,status="conditional_watch",
                 buy_eligible=False,
                 next_check="당일 실제 거래대금·동시간 거래량과 지지, 최신 호가·비용 반영 손익비 확인")
+
+
+def _source_eligible(source, market):
+    from issuer_catalyst_discovery import FEEDS
+
+    if not isinstance(source, str) or len(source) > 2048:
+        return False
+    try:
+        link = urlparse(source)
+        if link.scheme != "https" or link.username or link.password or link.port not in (None, 443) or not link.path.strip("/"):
+            return False
+        host = link.hostname
+    except ValueError:
+        return False
+    if market == "US" and host == "www.sec.gov":
+        return bool(re.fullmatch(r"/Archives/edgar/data/[0-9]+/[0-9]{18}/[^/]+", link.path))
+    return any(feed[0] == market and host in (urlparse(feed[1]).hostname, urlparse(feed[1]).hostname.removeprefix("www."))
+               for feed in FEEDS.values())
+
+
+def prior_observations(pool, observations, market, previous, close, target, at, *, generated_at):
+    """Only rows from the trusted existing full-scan report and the same overnight window."""
+    generated = exact_time(generated_at)
+    if generated is None or not close < generated <= at:
+        return {}
+    rows = {r["symbol"]: r for r in pool if eligible(r, market, previous)}
+    carried = {}
+    for obs in observations:
+        if not isinstance(obs, dict) or obs.get("market") != market:
+            continue
+        code = obs.get("symbol")
+        published = exact_time(obs.get("published_at"))
+        known = exact_time(obs["verified_at"]) if "verified_at" in obs else generated
+        if (not isinstance(code, str) or code not in rows or obs.get("target_session") != target
+                or obs.get("previous_session") != previous or obs.get("status") != "conditional_watch"
+                or obs.get("buy_eligible") is not False or not published or not known
+                or not close < published <= known <= at or not _source_eligible(obs.get("source"), market)
+                or not isinstance(obs.get("summary"), str) or not obs["summary"].strip()):
+            continue
+        if code not in carried or published > exact_time(carried[code][1]["published_at"]):
+            carried[code] = (rows[code], dict(symbol=code, name=rows[code].get("name") or code,
+                    market=market, source=obs["source"], summary=" ".join(obs["summary"].split())[:200],
+                    published_at=published.isoformat(), verified_at=known.isoformat(),
+                    previous_session=previous, target_session=target, status="conditional_watch",
+                    buy_eligible=False, retained=True,
+                    next_check="당일 실제 거래대금·동시간 거래량과 지지, 최신 호가·비용 반영 손익비 확인"))
+    order = sorted(carried, key=lambda code: (-exact_time(carried[code][1]["published_at"]).timestamp(), code))
+    return {code: carried[code] for code in order[:LIMIT]}
 
 
 def lines(report, market=None):
@@ -144,4 +194,5 @@ def lines(report, market=None):
     if not rows:
         return []
     return ["장 마감 후 확인된 호재 · 다음 세션 관찰 (매수 아님)",
-            *(f"• {r['name']} ({r['symbol']}) · {r['summary']}\n  재판정: {r['next_check']}" for r in rows)]
+            *(f"• {r['name']} ({r['symbol']}) · {r['summary']}" + (" · 이전 확인 근거" if r.get("retained") else "")
+              + f"\n  재판정: {r['next_check']}" for r in rows)]
