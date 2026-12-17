@@ -105,3 +105,39 @@ def test_during_repair_accepts_delayed_arrival_but_not_stale_or_future_book():
     assert not r.late_stream_book_ok(book(CLOSES - timedelta(seconds=11)), CODE, now, OPENS)
     assert not r.late_stream_book_ok(book(now + timedelta(seconds=1)), CODE, now, OPENS)
     assert not r.late_stream_book_ok(book(now, "NAS"), CODE, now, OPENS)
+
+
+def test_missing_chart_ahead_of_still_usable_earlier_rank_books():
+    now = CLOSES + timedelta(seconds=2)
+    chart = r.verified_bars({"output2": minute_rows()},OPENS,CLOSES)
+    codes = ["DNYSAAA","DNYSBBB","DNYSCCC",CODE]
+    bars = dict.fromkeys(codes,chart) | {CODE:{}}
+    asks = {c:book(CLOSES-timedelta(seconds=3)) for c in codes}
+    calls = []
+
+    def get_chart(*_):
+        calls.append("missing chart")
+        return chart
+
+    def quote(*_):
+        calls.append("refresh book")
+        return book(now)
+    out = asyncio.run(r.repair(object(), codes,bars,asks,{},set(),set(),OPENS,CLOSES,
+                      lambda:now,fetch_bars=get_chart, fetch_quote=quote,parallel=1))
+    assert calls[0] == "missing chart"
+    assert out[CODE]["bars"] == "recovered"
+
+
+def test_elapsed_budget_records_unattempted_and_stalled_separately(monkeypatch):
+    monkeypatch.setattr(r, "GRACE", timedelta(milliseconds=30))
+    codes = [CODE,"DNYSNEXT"]
+    bars = {code:{} for code in codes}
+    def chart(*_):
+        import time
+        time.sleep(.09)
+        return {}
+    out=asyncio.run(r.repair(object(),codes,bars,{}, {},set(),set(),OPENS,CLOSES,
+             lambda:CLOSES,fetch_bars=chart,fetch_quote=lambda *_:{},parallel=1))
+    assert out[CODE]["bars"] == "deadline"
+    assert out["DNYSNEXT"]["bars"] == "budget_not_started"
+    assert out["DNYSNEXT"]["bars_attempts"] == 0

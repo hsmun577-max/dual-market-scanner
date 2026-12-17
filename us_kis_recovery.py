@@ -98,10 +98,18 @@ async def repair(client, symbols, bars, quotes, fallback, rejected, incomplete, 
     diag = {}
     throttle = asyncio.Semaphore(parallel)
     timings = {}
+    planned = set()
 
     async def query(code, kind):
         state = diag.setdefault(code, {})
+        planned.add((code,kind))
         async with throttle:
+            # While waiting for a REST worker, a valid streaming quote may
+            # already have arrived. Do not spend a worker on a book that will
+            # remain usable for the entire remaining verification window.
+            if kind == "quote" and latest(quotes.get(code),fallback.get(code),code,deadline):
+                state[kind] = "fresh_book_available"
+                return
             while now() < deadline and state.get(kind+"_attempts",0) < 2:
                 attempts = state.get(kind+"_attempts", 0)
                 if kind == "quote" and attempts:
@@ -144,24 +152,45 @@ async def repair(client, symbols, bars, quotes, fallback, rejected, incomplete, 
                     break
 
     chart_codes = [c for c in symbols if c in rejected or c in incomplete or not complete_bars(bars[c])]
-    quote_codes = [c for c in symbols if latest(quotes.get(c),fallback.get(c),c,deadline) is None]
-    if not chart_codes and all(latest(quotes.get(c),fallback.get(c),c,now()) for c in quote_codes):
+    started_at = now()
+    quote_codes = [c for c in symbols if latest(quotes.get(c),fallback.get(c),c,started_at) is None]
+    if not chart_codes and not quote_codes:
         return {}
-    jobs = [(c,kind) for kind,codes in (("bars",chart_codes),("quote",quote_codes)) for c in codes]
-    # Interleave endpoints so one slow chart doesn't bury all the book requests.
-    jobs.sort(key=lambda job:(symbols.index(job[0]), job[1]))
+    ranks = {code: rank for rank, code in enumerate(symbols)}
+    first = [(c,kind) for kind,codes in (("bars",chart_codes),("quote",quote_codes)) for c in codes]
+    first.sort(key=lambda job:(ranks[job[0]], job[1]))
+    planned.update(first)
 
     async def batches():
-        await asyncio.gather(*(query(c,k) for c,k in jobs))
-        await asyncio.gather(*(query(c,k) for c,k in jobs if diag.get(c,{}).get(k)!="recovered"))
+        # A still-usable book does not take a worker from an actual chart or
+        # book gap. Re-evaluate the remaining books from the live stream
+        # after this pass, rather than blindly using the old snapshots.
+        await asyncio.gather(*(query(c,k) for c,k in first))
+        at = now()
+        missing = [(c,"quote") for c in symbols if not latest(quotes.get(c),fallback.get(c),c,at)]
+        missing_set = set(missing)
+        retries = [(c,k) for c,k in first if k == "bars" and diag.get(c,{}).get(k)!="recovered"]
+        endangered = [(c,"quote") for c in symbols if
+                      (c,"quote") not in missing_set and diag.get(c,{}).get("quote") != "recovered"
+                      and latest(quotes.get(c),fallback.get(c),c,deadline) is None]
+        essential = sorted([*missing,*retries],
+                           key=lambda job:(diag.get(job[0],{}).get(job[1]+"_attempts",0), ranks[job[0]], job[1]))
+        next_jobs = [*essential,*endangered]
+        planned.update(next_jobs)
+        await asyncio.gather(*(query(c,k) for c,k in next_jobs))
 
     try:
         await asyncio.wait_for(batches(),max(0,(deadline-now()).total_seconds()))
     except TimeoutError:
-        for state in diag.values():
-            for kind in ("bars","quote"):
-                if state.get(kind) == "pending":
-                    state[kind] = "deadline"
+        pass
+    for code, kind in sorted(planned):
+        state = diag.setdefault(code,{})
+        attempts = state.get(kind+"_attempts",0)
+        if not attempts and kind not in state:
+            state[kind+"_attempts"] = 0
+            state[kind] = "budget_not_started"
+        elif state.get(kind) == "pending":
+            state[kind] = "deadline"
     at = now()
     for c in symbols:
         if c in timings and latest(quotes.get(c),fallback.get(c),c,at):
