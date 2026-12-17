@@ -15,3 +15,17 @@
 재현: 09:25·10:30 국내 실시간 기록 모두 초반 고점 돌파 표식 0. 두 회차에서 거래량 기준만 바꿔도 돌파 조건 동시 충족은 0. 시장 전체 또는 다른 진입 전략의 0건을 의미하지 않는다.
 
 검증 한계: 과거 2년의 당시 거래대상·공시 및 재무 공개 시점·동시간대 거래량과 호가·체결 대용 가격 자료가 없어 생존편향 없는 워크포워드와 비용 차감 수익률을 산출하지 않음. 남은 연구: 전략별 가격 진입 시점, 관찰 재판정 주기·순환 커버리지, 강세·실패 사례의 매칭 비교, 당일 급등 미포착에 대한 시점 정합성, 자동 예약 및 Telegram 실운영 검증.
+
+### Overnight issuer evidence
+
+The overnight lane keeps publisher-timed feed articles separately from the legacy issuer
+promotion list, where date-only DART entries retain their existing priority. A same-day
+DART date or retrieval time does not prove publication after the market closed. At most
+one qualifying public article per seeded issuer (four per market) is fetched through its
+publisher domain, without inserting it into shared scoring. The existing quantitative
+catalyst criterion remains; this does not broaden English headline classification. A
+successful check creates a next-session observation, not a buy. The domestic watch handoff
+then requires a fresh regular-session decision. Liquidity, risk, order-book and entry
+criteria remain unchanged. The archived Dec 17 report retained no publisher-timed articles
+and cannot reproduce whether the old deduplication dropped any. The after-close audit
+records seeds, body-read outcomes and confirmed observations on subsequent runs.

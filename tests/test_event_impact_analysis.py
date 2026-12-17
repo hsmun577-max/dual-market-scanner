@@ -112,3 +112,17 @@ class EventImpactTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+
+def test_overnight_scoped_reader_refuses_off_publisher_redirects():
+    from unittest.mock import patch
+    from event_impact_analysis import _read_article_text, allowed_url
+
+    seed = "https://www.thebionews.net/news/contract"
+    assert not allowed_url(seed)
+    with patch("event_impact_analysis.requests.get") as get:
+        response = get.return_value
+        response.status_code = 302
+        response.headers = {"Location": "https://www.sec.gov/unrelated"}
+        assert _read_article_text(seed, domains=("thebionews.net",))[1] == "redirect_or_unavailable"
+        get.assert_called_once()

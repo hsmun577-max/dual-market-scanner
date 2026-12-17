@@ -177,7 +177,14 @@ def discover(rows, at):
               datetime.fromisoformat(event['available_at']).timestamp()),
             event['symbol'], event['headline'])):
         unique.setdefault((event['market'], event['symbol'], event.get('filing_kind')), event)
-    return {'items': list(unique.values()), 'coverage': coverage, 'complete_news_coverage': False}
+    # A date-only DART row can keep its existing research priority, but must not
+    # overwrite a publisher-timed article for the same issuer in the overnight lane.
+    timed = {}
+    for event in events:
+        if event['source'] in FEEDS:
+            timed.setdefault((event['market'], event['symbol'], event['url']), event)
+    return {'items': list(unique.values()), 'timed_news': list(timed.values()),
+            'coverage': coverage, 'complete_news_coverage': False}
 
 
 def merge_candidates(selected, pool, events, market):
