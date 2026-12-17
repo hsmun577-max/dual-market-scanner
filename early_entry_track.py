@@ -73,7 +73,7 @@ def _tick_size(price, market):
     return krx_tick(price)
 
 
-def setup(values):
+def setup(values, *, minimum_volume=MIN_VOLUME_RATIO):
     """The early-entry setup these daily indicators qualify for, or ``None``.
 
     Every condition has to be observed: a frame without the candle's open, without the
@@ -97,7 +97,7 @@ def setup(values):
     # A bullish bar holds its close above its own open.
     if price <= opening:
         return None
-    if volume_ratio < MIN_VOLUME_RATIO:
+    if volume_ratio < minimum_volume:
         return None
     if price <= ma20 or price / ma20 - 1 > MAX_ABOVE_MA20:
         return None

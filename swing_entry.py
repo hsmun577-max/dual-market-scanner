@@ -178,7 +178,7 @@ def rotation(symbol, pool, tapes, baselines, at):
 
 
 def assess(symbol, instrument, company, levels, tape, book, baseline, at, previous,
-           venue, *, supported, peer=None, max_spread=.5, max_age=10):
+           venue, *, supported, peer=None, max_spread=.5, max_age=10, volume_pilot=False):
     """Return independent diagnostics plus a ready plan only after all gates pass."""
     from catalyst_track import confirmed_catalyst, entry_gate
     from strategy_router import route_strategies, allows
@@ -238,7 +238,16 @@ def assess(symbol, instrument, company, levels, tape, book, baseline, at, previo
     lens = {"fundamental": (fundamental, "earnings_catalyst" if event.get("kind")=="earnings_surprise" else "event_catalyst",1.8),
             "rotation": (bool(peer) and compressed, "trend",1.8),
             "rebound": (reversal, "bottom_rebound",2.5), "demand": (standalone,"trend",2.5)}
+    if volume_pilot:
+        from volume_alert_pilot import verified_stock, in_band
+        volume_pilot = verified_stock(venue, classify_asset(instrument)[0], company, previous)
     for path, (eligible, strategy, minimum) in lens.items():
+        original = minimum
+        trial = {"rotation": 1.2, "rebound": 1.1}.get(path)
+        pilot = (volume_pilot and trial is not None and ratio is not None and ratio < minimum
+                 and in_band("sector_rotation" if path == "rotation" else "bottom_reversal", ratio))
+        if pilot:
+            minimum = trial
         checks = {"setup": eligible, "market_route": allows(route,strategy),
                   "volume": ratio is not None and ratio >= minimum}
         result["paths"][path] = checks
@@ -275,6 +284,8 @@ def assess(symbol, instrument, company, levels, tape, book, baseline, at, previo
             checks["plan"] = dict(evidence=path, entry=ask, exit_stop=stop, target=target,
                                   volume_ratio=ratio, actual_reward_risk=score, shares=shares,
                                   book_at=book["event_time"], route=strategy, rationale=rationale[path])
+            if pilot:
+                checks["plan"]["volume_alert_experiment"] = dict(route=path, floor=minimum, baseline_floor=original)
     return result
 
 
