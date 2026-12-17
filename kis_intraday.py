@@ -2027,7 +2027,7 @@ def intraday_asset_class(symbol, overseas, company=None):
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
                        require_pullback=False, allow_resistance_hold=False, theme_observation=False,
                        continuation_watch=False, enforce_gain_cap=False, impulse_setup=None, rotation_allowed=True,
-                       volume_alert_pilot=False):
+                       volume_alert_pilot=False, phase_volume_reference=None):
     ticker = symbol[4:] if overseas else symbol
     instrument = intraday_instrument(symbol, overseas, company)
     name = instrument["name"]
@@ -2072,6 +2072,13 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         status, metrics, limit = evaluate_first_pullback(
             bars, quote, closes, volume_baseline,
             overseas=overseas, fund=classify_asset(instrument)[0] == 'fund', volume_floor=volume_floor)
+        if pilot and metrics is not None:
+            from phase_volume import matches, ratios
+            phases = ratios(bars, phase_volume_reference)
+            if matches(phases):
+                pilot.update(phases=phases)
+            else:
+                status, metrics, limit = "experimental_pullback_volume_unconfirmed", None, None
         if metrics is None and allow_resistance_hold:
             alternative, alt_metrics, alt_limit = evaluate_resistance_hold(
                 bars, quote, closes, volume_baseline, overseas=overseas,
@@ -2272,7 +2279,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                   reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
                   trigger_reference=None, prebreak_hours=None, early_recoveries=None,
                   swing_pool=None, swing_alerts=False, swing_volume=None, retry_nxt=False, require_session_context=False,
-                  catalyst_volume=None, bearish_pool=None, volume_alert_pilot=False):
+                  catalyst_volume=None, bearish_pool=None, volume_alert_pilot=False, phase_history=None):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2363,7 +2370,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 continuation_watch=theme_observations.get(symbol, {}).get("source")
                                    in {"rank_continuation", "intraday_theme"},
                 enforce_gain_cap=True,
-                **({"volume_alert_pilot": True} if volume_alert_pilot and source == "stream" else {}),
+                **({"volume_alert_pilot": True, "phase_volume_reference": (phase_history or {}).get(symbol)}
+                   if volume_alert_pilot and source == "stream" else {}),
                 **({"rotation_allowed": False} if not rotation_allowed else {}),
             )
             decisions[symbol] = status
@@ -2378,11 +2386,6 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                                                                     STANDARD_BREAKOUT_VOLUME_RATIO))
             for code in symbols
         }}
-        if volume_alert_pilot:
-            coverage["volume_alert_experiment"] = {
-                code: item["volume_alert_experiment"] for code, item in (companies or {}).items()
-                if code in decisions and item.get("volume_alert_experiment")
-            }
         if source=="stream" and samples_path.stem in {"KRX","US-open"}:
             # Diagnostics only; failure must not affect the existing decision or send.
             try:
@@ -2548,7 +2551,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     resistance.get(code,()), bars[code] if source=="stream" else {}, swing_books.get(code),
                     swing_volume.get(code), decision_at,previous,market,
                     supported=not restricted and status=="supported",peer=peers,
-                    max_spread=MAX_SPREAD_PCT,max_age=MAX_QUOTE_AGE)
+                    max_spread=MAX_SPREAD_PCT,max_age=MAX_QUOTE_AGE,
+                    volume_pilot=volume_alert_pilot and source=="stream" and swing_alerts)
                 result.update(legacy=decisions[code], context=status)
                 studies[code]=result
                 if (any(r[0]==code and r[4] is not None for r in candidates) or
@@ -2575,10 +2579,12 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             coverage["swing_research"] = dict(mode="alerts" if swing_alerts else "shadow",
                 eligible_daily=len(swing_pool), live_slots=len(symbols), checked=studies)
             if swing_alerts and len([r for r in candidates if r[4] is not None]) < 5 and alternatives:
-                code,plan,forecast = max(alternatives,key=lambda r: (r[1]["actual_reward_risk"],
-                                                r[2]["composite_score"],r[0]))
+                code,plan,forecast = max(alternatives,key=lambda r: (not r[1].get("volume_alert_experiment"),
+                                                r[1]["actual_reward_risk"],r[2]["composite_score"],r[0]))
                 company = companies[code]
                 company.update(prebreak_starter=plan, forecast=forecast, intraday_entry_rule="swing_starter")
+                if plan.get("volume_alert_experiment"):
+                    company["volume_alert_experiment"] = plan["volume_alert_experiment"]
                 candidates = [r for r in candidates if r[0]!=code]
                 candidates.append((code, plan["volume_ratio"], swing_books[code]["spread_pct"], plan["entry"],
                                    plan["entry"],plan["exit_stop"],(plan["target"],swing_entry.LABELS[plan["evidence"]])))
@@ -2622,6 +2628,33 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                                       if quotes.get(code,{}).get("event_time") else None,
                        "source": (quotes.get(code) or {}).get("source","stream") if code in quotes else None}
                 for code in symbols}
+        if volume_alert_pilot and source=="stream":
+            from phase_volume import ratios
+            from volume_alert_pilot import verified_stock, daily_observations
+            prior = last_completed_session("US" if market=="US" else "KR", decision_at).isoformat()
+            for code in decisions:
+                company = (companies or {}).get(code) or {}
+                if (code in rejected_set or code in incomplete_tape
+                        or context_status(evidence or [], samples_path.stem, code, decision_at) != "supported"
+                        or not verified_stock(samples_path.stem, intraday_asset_class(code, market=="US", company),
+                                              company, prior)):
+                    continue
+                research = daily_observations(company)
+                if research:
+                    obs = live_observations.setdefault(code, dict(
+                        name=intraday_instrument(code,market=="US",company)["name"], tags=[]))
+                    obs["tags"].extend(f"실험 · {tag} (완료 일봉, 매수 아님)" for tag in research)
+            coverage["volume_phase_observation"] = {
+                code: ratios(bars[code], history) for code, history in dict(phase_history or {}).items()
+                if code in bars and code not in rejected_set and code not in incomplete_tape
+                and set(bars[code]) == OPENING_SLOTS
+            }
+            coverage["volume_alert_experiment"] = {
+                code: item["volume_alert_experiment"] for code, item in (companies or {}).items()
+                if code in decisions and item.get("volume_alert_experiment")
+            }
+            if live_observations:
+                coverage["trigger_observations"] = live_observations
         counts = {status: sum(value == status for value in decisions.values())
                   for status in sorted(set(decisions.values()))}
         print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
@@ -3316,6 +3349,7 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     return today_buy.mark_text("\n".join(lines), today_entries)
 
 NO_SIGNAL_REASONS = {
+    "experimental_pullback_volume_unconfirmed": "눌림·재상승 개별 거래량 조건 미확인",
     "impulse_evidence_unverified": "재돌파용 시세·공시 미확인",
     "impulse_liquidity": "재돌파 거래대금 미달",
     "impulse_volume_unconfirmed": "재돌파 동시간대 거래량 미달",
@@ -3442,6 +3476,8 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                           f"  목표 {price(starter['target'])} · 손절 {price(stop)}",
                           f"  상한에 체결 시 주당 손절 거리 {price(entry-stop)} (비용 제외)",
                           f"  같은 시간대 거래량 {ratio:.1f}배 · 비용 반영 손익비 {starter['actual_reward_risk']:.1f}:1"])
+            if experiment := company.get("volume_alert_experiment"):
+                lines.append(f"  실험 매수 알림 (수익성 미검증) · 거래량 문턱 {experiment['floor']:g}배")
             if starter.get("rationale"):
                 lines.append(f"  상승 근거: {starter['rationale']}")
             if starter.get("volume_minutes") == 55:
@@ -3469,6 +3505,8 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
         lines.extend(["", label, levels, f"  {reason} · 거래량 {volume_label}배"])
         if pilot:
             lines.append(f"  실험 거래량 문턱 {pilot['floor']:g}배 (기존 {pilot['baseline_floor']:g}배) · 동시간대 비교")
+            if phases := pilot.get("phases"):
+                lines.append(f"  첫 눌림 {phases['pullback']:.2f}배 · 재상승 {phases['resumption']:.2f}배 · 각각 동시간대 비교")
         if stop is not None and 0 < stop < entry < target:
             risk = entry - stop
             lines.append(f"  상한에 체결 시 주당 손절 거리 {price(risk)} · 목표/손절 거리 {(target-entry)/risk:.1f}:1 (비용 제외)")
@@ -4361,11 +4399,21 @@ def main():
             if overseas:
                 record_us_open_status('collector_started', datetime.now(local_zone), scheduled_open,
                                       window=market, collection_at=opens, subscribed=len(symbols))
+            phase_history = {}
+            pilot_enabled = os.getenv("SCANNER_VOLUME_ALERT_PILOT") == "true"
+            if pilot_enabled:
+                from phase_volume import start_history as start_phase_history
+                from volume_alert_pilot import verified_stock
+                phase_symbols = [code for code in entry_symbols
+                                 if verified_stock(market, intraday_asset_class(code,overseas,companies.get(code)),
+                                                   companies.get(code) or {}, previous_session.isoformat())]
+                if phase_symbols:
+                    start_phase_history(market, phase_symbols, opens, calendar, phase_history)
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, followup_minutes=0 if args.requested_now else 30, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
                                 swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume,
                                 catalyst_volume=catalyst_volume, bearish_pool=bearish_pool, require_session_context=True,
-                                volume_alert_pilot=os.getenv("SCANNER_VOLUME_ALERT_PILOT") == "true",
+                                volume_alert_pilot=pilot_enabled, phase_history=phase_history,
                                 retry_nxt=args.nxt_retry, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
                                     if market == "KRX" else None)))
