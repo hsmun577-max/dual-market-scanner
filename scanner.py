@@ -1060,11 +1060,17 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         selected = [*selected, *(r for r in ranked if r["symbol"] not in included)][:len(selected)+2]
         overnight = after_close_watch.window(market, expected, event_at) if expected else None
         overnight_events = {}
+        overnight_checks = {}
         if overnight:
             previous_close, target_session = overnight
             original = {item["symbol"] for item in selected}
-            for item, events in after_close_watch.seeds(pool, issuer_discovery["items"], market,
-                                                       expected, previous_close, event_at):
+            seeds = after_close_watch.seeds(
+                pool, issuer_discovery.get("timed_news", issuer_discovery["items"]),
+                market, expected, previous_close, event_at)
+            overnight_checks = after_close_watch.read_seed_bodies(seeds)
+            funnel["after_close_watch_audit"] = dict(
+                seeded=len(seeds), body_status=dict(Counter(overnight_checks.values())), confirmed=0)
+            for item, events in seeds:
                 overnight_events[item["symbol"]] = events
                 if item["symbol"] not in original:
                     item["after_close_research_only"] = True
@@ -1116,11 +1122,13 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             item["company_analysis_at"] = company.get("checked_at", checked.isoformat())
             if overnight and (item["symbol"] in overnight_events or not item.get("after_close_research_only")):
                 observed = after_close_watch.attest(item, overnight_events.get(item["symbol"], []),
-                                   market, expected, previous_close, target_session, checked)
+                                   market, expected, previous_close, target_session, event_at,
+                                   body_checks=overnight_checks)
                 if (observed and not any(r.get("symbol") == symbol and r.get("assessment") not in
                                         {"clear", "supportive"} for r in risks)
                         and sum(r["market"] == market for r in report["after_close_watch"]) < after_close_watch.LIMIT):
                     report["after_close_watch"].append(observed)
+                    funnel["after_close_watch_audit"]["confirmed"] += 1
             margin = company.get("operating_margin_pct")
             if is_fund(item):
                 # A listed fund has no issuer income statement, so there is no margin to read
@@ -1195,6 +1203,19 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         nonchart_evidence.attach_candidate_evidence(report, checked)
     except Exception as exc:
         print('Non-chart disclosure read unavailable (' + type(exc).__name__ + ')')
+    # The disclosure pass can add risk evidence after the first article verification.
+    # A positive headline never overrides a newly attached adverse filing.
+    if report["after_close_watch"]:
+        blocked = {(r.get("market"), r.get("symbol")) for r in report["results"] if r.get("nonchart_risk")}
+        confirmed = []
+        for watch in report["after_close_watch"]:
+            if (watch["market"], watch["symbol"]) not in blocked:
+                confirmed.append(watch)
+                continue
+            audit = report["candidate_funnel"][watch["market"]]["after_close_watch_audit"]
+            audit["confirmed"] -= 1
+            audit["later_risk_block"] = audit.get("later_risk_block", 0) + 1
+        report["after_close_watch"] = confirmed
     # The daily alert is the same conditional-plan path as the preopen delivery: without
     # this pass nothing in the scan could ever carry a buy plan, because a daily close is
     # never a live execution confirmation.

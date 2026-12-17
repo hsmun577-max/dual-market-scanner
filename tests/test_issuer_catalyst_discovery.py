@@ -76,3 +76,22 @@ def test_telegram_reports_verified_numbers_and_exact_missing_items_without_buy()
     assert '매출 191,410억 · 영업이익 9,450억' in reply
     row['company_analysis']['financial_basis']['receipt_match'] = 'period'
     assert '매출' not in render(row, at, reason='analysis_incomplete')
+
+
+def test_date_only_dart_does_not_replace_publisher_timed_overnight_evidence():
+    from issuer_catalyst_discovery import discover
+
+    at = datetime(2026, 12, 17, 12, tzinfo=timezone.utc)
+    security = dict(symbol="005490.KS", name="POSCO", market="KR")
+    dart = dict(symbol=security["symbol"], market="KR", source="dart", headline="공급계약 체결",
+                receipt_date="20261217", url="https://dart.fss.or.kr/test",
+                available_at=at.isoformat())
+    rss = dict(dart, source="thebionews", receipt_date=None, url="https://www.thebionews.net/news/test")
+    def feeds(source, *_):
+        return ([rss], "ok") if source == "thebionews" else ([], "ok")
+    with patch.dict("os.environ", {"DART_API_KEY": "test"}), \
+         patch("issuer_catalyst_discovery.read_dart", return_value=([dart], "ok")), \
+         patch("issuer_catalyst_discovery.read_rss", side_effect=feeds):
+        result = discover([security], at)
+    assert result["items"] == [dart]  # Existing daytime ranking is unchanged.
+    assert result["timed_news"] == [rss]

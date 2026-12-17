@@ -96,13 +96,13 @@ class Paragraphs(HTMLParser):
         if self.depth and not self.skip: self.parts.append(data)
 
 
-def allowed_url(url):
+def allowed_url(url, *, domains=ALLOWED):
     try:
         parsed=urlparse(url or '')
         host=(parsed.hostname or '').lower()
         return (parsed.scheme=='https' and not parsed.username and not parsed.password
                 and parsed.port in (None,443)
-                and any(host==domain or host.endswith('.'+domain) for domain in ALLOWED))
+                and any(host==domain or host.endswith('.'+domain) for domain in domains))
     except (ValueError,AttributeError):
         return False
 
@@ -216,11 +216,12 @@ def article_bodies(links, workers=10):
         return dict(zip(unique,pool.map(article_text,unique)))
 
 
-def _read_article_text(url, redirects=0):
+def _read_article_text(url, redirects=0, *, domains=None):
     """Read public allowed publishers; no redirect to arbitrary hosts or paywall bypass."""
     url=canonical_article_url(url)
-    if not allowed_url(url): return '', 'publisher_not_supported'
-    cached=_BODY_CACHE.get(url)
+    if not allowed_url(url, domains=ALLOWED if domains is None else domains):
+        return '', 'publisher_not_supported'
+    cached=_BODY_CACHE.get(url) if domains is None else None
     if cached and cached[0]>datetime.now(timezone.utc):return cached[1]
     try:
         response=requests.get(url,headers=HEADERS,timeout=10 if any(host in url for host in ('korea.kr/','mofa.go.kr/')) else 5,allow_redirects=False,stream=True)
@@ -230,7 +231,10 @@ def _read_article_text(url, redirects=0):
             response.raise_for_status()
             if response.status_code in (301,302,303,307,308) and redirects<2:
                 destination=urljoin(url,response.headers.get('Location',''))
-                if destination!=url and allowed_url(destination):return article_text(destination,redirects+1)
+                if destination != url and allowed_url(destination, domains=ALLOWED if domains is None else domains):
+                    if domains is None:
+                        return article_text(destination, redirects + 1)
+                    return _read_article_text(destination, redirects + 1, domains=domains)
             if response.status_code != 200: return '', 'redirect_or_unavailable'
             if 'html' not in response.headers.get('Content-Type','').lower(): return '', 'not_html'
             body=bytearray();started=time.monotonic()
@@ -244,7 +248,8 @@ def _read_article_text(url, redirects=0):
             if not encoding or encoding.lower()=='iso-8859-1':encoding='utf-8'
             document=bytes(body).decode(encoding,errors='replace')
             from event_publication import publication_metadata
-            _ARTICLE_METADATA[url]=publication_metadata(document,url,datetime.now(timezone.utc))
+            if domains is None:
+                _ARTICLE_METADATA[url]=publication_metadata(document,url,datetime.now(timezone.utc))
             structured,status=public_structured_body(document,url)
             if status=='access_restricted':return '',status
             if structured is None:
@@ -257,7 +262,8 @@ def _read_article_text(url, redirects=0):
             if any(marker in text[:1200].lower() for marker in ('verify you are human','access denied','subscribe to continue')):
                 return '', 'access_restricted'
             result=(text,'public_body')
-            _BODY_CACHE[url]=(datetime.now(timezone.utc)+timedelta(minutes=5),result)
+            if domains is None:
+                _BODY_CACHE[url]=(datetime.now(timezone.utc)+timedelta(minutes=5),result)
             return result
         finally:
             response.close()

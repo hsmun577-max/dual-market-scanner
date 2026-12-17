@@ -1,9 +1,11 @@
 """Independent, bounded research after a completed session; never an entry signal."""
 import math
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
 from candidate_selection import MIN_AVERAGE_TURNOVER, average_turnover, instrument_rejection_reason, meets_price_floor
-from catalyst_track import confirmed_catalyst
+from catalyst_track import confirmed_catalyst, quantified_catalyst
 from research_asset import is_fund
 
 LIMIT = 4
@@ -32,24 +34,63 @@ def window(market, session, at):
 
 def eligible(row, market, previous):
     v = row.get("indicators") or {}
-    average = average_turnover(v)
+    try:
+        average = average_turnover(v)
+    except (KeyError, TypeError, ValueError):
+        return False
     return bool(v.get("data_date") == previous and not is_fund(row)
                 and not row.get("nonchart_risk")
-                and not instrument_rejection_reason(row["symbol"],row.get("name"))
+                and not instrument_rejection_reason(row["symbol"], row.get("name"), row.get("asset_type", ""))
                 and isinstance(v.get("price"),(int,float)) and math.isfinite(v["price"])
                 and meets_price_floor(row["symbol"], market, v["price"])
-                and math.isfinite(average) and average >= MIN_AVERAGE_TURNOVER[market])
+                and isinstance(average, (int, float)) and math.isfinite(average) and average >= MIN_AVERAGE_TURNOVER[market])
+
+
+def verified_link(event):
+    from event_impact_analysis import allowed_url
+    from issuer_catalyst_discovery import FEEDS
+    feed = FEEDS.get(event.get("source"))
+    if feed is None or feed[0] != event.get("market"):
+        return None
+    host = urlparse(feed[1]).hostname
+    domains = (host, host.removeprefix("www."))
+    return domains if allowed_url(event.get("url"), domains=domains) else None
+
+
+def read_seed_bodies(seed_rows, read=None):
+    """Read at most one exact publisher article per symbol, in parallel.
+
+    No newsletter title substitutes for the article. Keep these reads out of the
+    shared company news cache and all production strategy scoring.
+    """
+    from event_impact_analysis import _read_article_text
+    read = read or _read_article_text
+    requests = {}
+    for _, events in seed_rows:
+        for event in sorted(events, key=lambda r: exact_time(r["available_at"]), reverse=True):
+            domains = verified_link(event)
+            if domains and quantified_catalyst(event.get("headline") or ""):
+                requests.setdefault(event["url"], domains)
+                break
+    if not requests:
+        return {}
+
+    def body(url):
+        text, status = read(url, domains=requests[url])
+        return status if len(text or "") >= 400 or status != "public_body" else "body_too_short"
+
+    with ThreadPoolExecutor(max_workers=LIMIT) as pool:
+        return dict(zip(requests, pool.map(body, requests)))
 
 
 def seeds(pool, events, market, previous, close, at):
     # The RSS readers store the publisher timestamp; DART list stores the fetch
     # timestamp, so date-only DART items never certify an after-close event.
-    from issuer_catalyst_discovery import FEEDS
     rows = {r["symbol"]:r for r in pool if eligible(r,market,previous)}
     selected = {}
     for event in events:
-        if (event.get("source") not in FEEDS or event.get("market") != market
-                or event.get("symbol") not in rows or not str(event.get("url") or "").startswith("https://")):
+        if (event.get("market") != market or event.get("symbol") not in rows
+                or not verified_link(event)):
             continue
         at_event = exact_time(event.get("available_at"))
         if at_event is not None and close < at_event <= at:
@@ -58,7 +99,7 @@ def seeds(pool, events, market, previous, close, at):
     return [(rows[key], selected[key]) for key in order[:LIMIT]]
 
 
-def attest(row, events, market, previous, close, target, at):
+def attest(row, events, market, previous, close, target, at, *, body_checks=None):
     company = row.get("company_analysis") or {}
     if not eligible(row, market, previous) or company.get("nonchart_risk"):
         return None
@@ -77,7 +118,17 @@ def attest(row, events, market, previous, close, target, at):
         when = times.get(item.get("url"))
         if when is not None and close < when <= at:
             read_events.append(dict(item, available_at=when.isoformat()))
-    event = confirmed_catalyst(dict(company,filings=filings,
+    news = list(company.get("news") or [])
+    read_urls = {item.get("url") for item in read_events if item.get("body_status") == "public_body"}
+    for item in events:
+        url = item.get("url")
+        when = times.get(url)
+        if (url not in read_urls and (body_checks or {}).get(url) == "public_body"
+                and verified_link(item) and when is not None and close < when <= at):
+            news.append({"url": url})
+            read_events.append(dict(item, available_at=when.isoformat(), body_status="public_body"))
+            read_urls.add(url)
+    event = confirmed_catalyst(dict(company, news=news, filings=filings,
                event_analysis={"assessed_events":read_events}),at,market)
     if not event.get("eligible") or not event.get("source"):
         return None
