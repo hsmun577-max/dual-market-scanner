@@ -227,7 +227,7 @@ def save_profiles(companies, path='reports/company-profiles.json'):
     temporary.replace(file)
 
 
-def select_analysis_candidates(pool, market, event_symbols=(), limit=48, entry_slots=12, pinned=()):
+def select_analysis_candidates(pool, market, event_symbols=(), limit=48, entry_slots=12, pinned=(), *, audit=None):
     """Reserve research capacity for event links, then for the names the entries could use.
 
     On a scan of 13,000 instruments the event and mega-cap rows used to take the whole
@@ -247,8 +247,21 @@ def select_analysis_candidates(pool, market, event_symbols=(), limit=48, entry_s
     from rebound_track import watch_candidates as rebound_watch_candidates
     from early_entry_track import watch_candidates as early_entry_watch_candidates
     event_set=set(event_symbols)
-    eligible=[row for row in pool if liquidity_rejection_reason(row,market) is None
-        or (row['symbol'] in event_set and eligible_for_advance_research(row,market))]
+    eligible=[]
+    if audit is not None:
+        from collections import Counter
+        rejected=Counter()
+        exceptions=Counter()
+    for row in pool:
+        reason=liquidity_rejection_reason(row,market)
+        if reason is None:
+            eligible.append(row)
+        elif row['symbol'] in event_set and eligible_for_advance_research(row,market):
+            eligible.append(row)
+            if audit is not None:
+                exceptions[reason]+=1
+        elif audit is not None:
+            rejected[reason]+=1
     indexed={row['symbol']:row for row in eligible}
     event_rows=sorted((indexed[s] for s in set(event_symbols) if s in indexed),
                         key=lambda row:(-average_turnover(row['indicators']),row['symbol']))[:max(1,2*limit//3)]
@@ -297,4 +310,15 @@ def select_analysis_candidates(pool, market, event_symbols=(), limit=48, entry_s
             row['selection_reason']='catalyst_watch'
         elif row['symbol'] in pinned_set and row['symbol'] not in entries:
             row['selection_reason']='fund_candidate'
+    if audit is not None:
+        lanes=dict(pinned=pinned_rows, trend=trend, recovery=recovery, events=event_rows,
+                   catalyst=catalyst, rebound=rebound, early_entry=early_entry, liquidity_anchor=neutral)
+        selected_symbols={row['symbol'] for row in selected[:limit]}
+        audit.update(pool_rows=len(pool), eligible_rows=len(eligible), excluded=dict(sorted(rejected.items())),
+                     event_exceptions=dict(sorted(exceptions.items())), limit=limit, entry_slots_per_lane=entry_slots,
+                     distinct_nominated=len(selected), selected=len(selected_symbols),
+                     lost_to_total_cap=len(selected)-len(selected_symbols),
+                     lanes={lane: {'nominated':len(items), 'selected':sum(
+                         row['symbol'] in selected_symbols for row in items)}
+                            for lane,items in lanes.items()})
     return selected[:limit]
