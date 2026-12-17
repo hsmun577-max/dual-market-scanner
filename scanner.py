@@ -1010,6 +1010,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
     report["timing_company_evidence"] = {}
     report["candidate_funnel"] = {}
     report["after_close_watch"] = []
+    report.pop("sec_overnight_watch", None)
     import after_close_watch
     for item in report["results"]:
         item.pop("official_filing_watch", None)
@@ -1022,12 +1023,16 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         from collections import Counter
         expected = (report.get("price_freshness") or {}).get(market, {}).get("expected_session")
         funnel = dict(loaded=len(pool), expected_session=expected)
+        sec_observation_pool = []
         if report.get("full_market_scan") and expected:
             expected = last_completed_session(market, event_at).isoformat()
             funnel["expected_session"] = expected
             fresh = [row for row in pool if row["indicators"].get("data_date") == expected]
             funnel["stale_excluded_from_entry_research"] = len(pool) - len(fresh)
             funnel["index_context_unverified"] = sum(bool(row.get("screen_context_unverified")) for row in fresh)
+            if market == "US":
+                # Official filing metadata does not establish a technical or executable setup.
+                sec_observation_pool = fresh
             pool = [row for row in fresh if not row.get("screen_context_unverified")]
         funnel["entry_research_pool"] = len(pool)
         funnel["screen_reasons"] = dict(Counter(r.get("selection_filter", "not_recorded") for r in pool))
@@ -1070,6 +1075,15 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             overnight_checks = after_close_watch.read_seed_bodies(seeds)
             funnel["after_close_watch_audit"] = dict(
                 seeded=len(seeds), body_status=dict(Counter(overnight_checks.values())), confirmed=0)
+            if sec_observation_pool and (
+                issuer_discovery.get("coverage", {}).get("globenewswire") != "ok"
+                or not seeds
+            ):
+                from sec_overnight_watch import collect as collect_sec_overnight
+                sec_at = datetime.now(timezone.utc)
+                if after_close_watch.window(market, expected, sec_at) == overnight:
+                    report["sec_overnight_watch"] = collect_sec_overnight(
+                        sec_observation_pool, expected, previous_close, sec_at, target_session)
             for item, events in seeds:
                 overnight_events[item["symbol"]] = events
                 if item["symbol"] not in original:
@@ -2082,6 +2096,8 @@ def brief_preopen_message(report, market=None):
     observations = domestic_observation_lines(report) if market != "US" else []
     from after_close_watch import lines as after_close_lines
     observations.extend(after_close_lines(report,market))
+    from sec_overnight_watch import lines as sec_overnight_lines
+    observations.extend(sec_overnight_lines(report, market))
     from kr_opening_context import message_lines as opening_lines
     if market=="KR":
         from thematic_evidence import render
