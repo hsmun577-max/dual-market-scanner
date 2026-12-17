@@ -95,3 +95,15 @@ Company-facts documents must match the expected issuer ID. HTTP 403/429,
 including Retry-After, cool down new requests in the SEC financial reader
 rather than multiplying failing requests across candidates. This does not
 change whether missing financial evidence is required for the decision.
+
+### US decision-window REST priority
+
+The post-cutoff KIS repair shares four workers and a nine-second deadline. The
+repair no longer schedules a still-valid early-ranked book ahead of a genuinely
+missing lower-ranked chart just because the book might age out by the deadline.
+It serves present gaps first, then checks the running stream again and services
+essential failures before optional book refreshes. Each input still needs actual
+provider timestamps, the correct session and venue, and the unchanged freshness
+limit. A gap that never received a REST worker is recorded as
+`budget_not_started`, distinct from an attempted provider failure or an in-flight
+deadline. No trade window or entry threshold is widened.
