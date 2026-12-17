@@ -1009,6 +1009,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
     report["theme_research_priority"] = {}
     report["timing_company_evidence"] = {}
     report["candidate_funnel"] = {}
+    prior_overnight = tuple(report.get("after_close_watch") or ())
     report["after_close_watch"] = []
     report.pop("sec_overnight_watch", None)
     import after_close_watch
@@ -1024,12 +1025,14 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         expected = (report.get("price_freshness") or {}).get(market, {}).get("expected_session")
         funnel = dict(loaded=len(pool), expected_session=expected)
         sec_observation_pool = []
+        prior_observation_pool = pool
         if report.get("full_market_scan") and expected:
             expected = last_completed_session(market, event_at).isoformat()
             funnel["expected_session"] = expected
             fresh = [row for row in pool if row["indicators"].get("data_date") == expected]
             funnel["stale_excluded_from_entry_research"] = len(pool) - len(fresh)
             funnel["index_context_unverified"] = sum(bool(row.get("screen_context_unverified")) for row in fresh)
+            prior_observation_pool = fresh
             if market == "US":
                 # Official filing metadata does not establish a technical or executable setup.
                 sec_observation_pool = fresh
@@ -1066,6 +1069,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         overnight = after_close_watch.window(market, expected, event_at) if expected else None
         overnight_events = {}
         overnight_checks = {}
+        retained = {}
         if overnight:
             previous_close, target_session = overnight
             original = {item["symbol"] for item in selected}
@@ -1073,6 +1077,10 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                 pool, issuer_discovery.get("timed_news", issuer_discovery["items"]),
                 market, expected, previous_close, event_at)
             overnight_checks = after_close_watch.read_seed_bodies(seeds)
+            retained = after_close_watch.prior_observations(
+                prior_observation_pool, prior_overnight, market, expected, previous_close, target_session,
+                event_at, generated_at=report.get("generated_at"))
+
             funnel["after_close_watch_audit"] = dict(
                 seeded=len(seeds), body_status=dict(Counter(overnight_checks.values())), confirmed=0)
             if sec_observation_pool and (
@@ -1089,6 +1097,18 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                 if item["symbol"] not in original:
                     item["after_close_research_only"] = True
                     selected.append(item)
+            extra = max(0, after_close_watch.LIMIT - len(seeds))
+            for code, (item, _) in tuple(retained.items()):
+                if code in original or code in overnight_events:
+                    continue
+                if extra <= 0:
+                    retained.pop(code)
+                    continue
+                item["after_close_research_only"] = True
+                selected.append(item)
+                extra -= 1
+            if retained:
+                funnel["after_close_watch_audit"].update(retained_candidates=len(retained), retained=0)
         watched=[item['symbol'] for item in selected if item.get('selection_reason')=='catalyst_watch']
         if watched:
             # Research budget spent before any news is read; the promotion itself only
@@ -1118,6 +1138,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
         funnel["company_context_returned"] = sum(bool(companies.get(code)) for code in keys)
         timing_research = report["timing_company_evidence"].setdefault(market,{})
         revision_budget = 3
+        held_observations = []
         for symbol, item in keys.items():
             company = companies.get(symbol, {})
             if report.get("asset_regime"):
@@ -1143,6 +1164,12 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                         and sum(r["market"] == market for r in report["after_close_watch"]) < after_close_watch.LIMIT):
                     report["after_close_watch"].append(observed)
                     funnel["after_close_watch_audit"]["confirmed"] += 1
+            prior_watch = retained.get(item["symbol"])
+            if (prior_watch and not company.get("nonchart_risk") and
+                    not any(r.get("symbol") == symbol and r.get("assessment") not in
+                            {"clear", "supportive"} for r in risks)):
+                held_observations.append(prior_watch[1])
+
             margin = company.get("operating_margin_pct")
             if is_fund(item):
                 # A listed fund has no issuer income statement, so there is no margin to read
@@ -1184,6 +1211,13 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             item["risk_headlines"] = list(dict.fromkeys(
                 row.get("headline", "") for row in risks if row.get("symbol") == symbol))[:2]
             item['risk_evidence']=[row for row in risks if row.get('symbol')==symbol]
+        seen = {r["symbol"] for r in report["after_close_watch"] if r["market"] == market}
+        for prior_watch in held_observations:
+            if prior_watch["symbol"] in seen or len(seen) >= after_close_watch.LIMIT:
+                continue
+            report["after_close_watch"].append(prior_watch)
+            seen.add(prior_watch["symbol"])
+            funnel["after_close_watch_audit"]["retained"] += 1
     # A US fund is often recognisable only from the quote type of its profile, so the
     # top-eight is settled once every profile is in: the ranking covers every fund the scan
     # now knows about, and a fund that a late profile pushed below eighth is demoted here.
@@ -1227,7 +1261,7 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                 confirmed.append(watch)
                 continue
             audit = report["candidate_funnel"][watch["market"]]["after_close_watch_audit"]
-            audit["confirmed"] -= 1
+            audit["retained" if watch.get("retained") else "confirmed"] -= 1
             audit["later_risk_block"] = audit.get("later_risk_block", 0) + 1
         report["after_close_watch"] = confirmed
     # The daily alert is the same conditional-plan path as the preopen delivery: without
