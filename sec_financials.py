@@ -9,6 +9,9 @@ missing, and nothing is interpolated or filled from a different period.
 
 import math
 from datetime import date, datetime, timedelta
+from threading import Lock
+from time import monotonic, sleep
+from urllib.parse import urlsplit
 
 import requests
 
@@ -235,18 +238,107 @@ def financials(document, today=None, price=None):
     return result
 
 
-def fetch_companyfacts(cik, session=requests, timeout=10):
-    response = session.get(FACTS_URL.format(cik=int(cik)), headers={"User-Agent": user_agent()},
-                           timeout=timeout)
+_SEC_REQUEST_LOCK = Lock()
+_NEXT_REQUEST = 0.0
+_HOST_COOLDOWNS = {}
+
+
+def retry_delay(headers, default):
+    from email.utils import parsedate_to_datetime
+
+    value = headers.get('Retry-After', '')
+    if isinstance(value, str) and value.isdecimal():
+        return max(default, int(value))
+    if value:
+        try:
+            retry = parsedate_to_datetime(value)
+            return max(default, (retry - datetime.now(retry.tzinfo)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return default
+
+
+def _get(session, url, timeout):
+    # Reserve just the request start, not the HTTP lifetime. Each caller can
+    # still proceed in parallel after the public-provider pacing check.
+    global _NEXT_REQUEST
+    host = urlsplit(url).hostname
+    with _SEC_REQUEST_LOCK:
+        sleep(max(0.0, _NEXT_REQUEST - monotonic()))
+        if _HOST_COOLDOWNS.get(host, 0) > monotonic():
+            raise RuntimeError("SEC provider cooldown")
+        _NEXT_REQUEST = monotonic() + .20
+    response = session.get(url, headers={"User-Agent": user_agent()},
+                           timeout=timeout, allow_redirects=False)
+    if response.status_code in (403, 429):
+        with _SEC_REQUEST_LOCK:
+            _HOST_COOLDOWNS[host] = max(_HOST_COOLDOWNS.get(host, 0),
+                                       monotonic() + retry_delay(response.headers, 60))
     response.raise_for_status()
+    if response.status_code != 200:
+        raise requests.HTTPError(f"SEC returned unexpected HTTP {response.status_code}", response=response)
     return response.json()
 
 
-def cik_for_ticker(ticker, session=requests, timeout=10):
-    """CIK from the SEC's own ticker map (one small file, no per-symbol lookup)."""
-    response = session.get(COMPANY_TICKERS_URL, headers={"User-Agent": user_agent()}, timeout=timeout)
-    response.raise_for_status()
-    for row in response.json().values():
-        if str(row.get("ticker", "")).upper() == str(ticker).upper():
-            return int(row["cik_str"])
-    return None
+def fetch_companyfacts(cik, session=requests, timeout=10):
+    document = _get(session, FACTS_URL.format(cik=int(cik)), timeout)
+    if not isinstance(document, dict) or int(document.get("cik") or 0) != int(cik):
+        raise ValueError("SEC companyfacts issuer mismatch")
+    return document
+
+
+class TickerDirectory:
+    """One independent ticker map read per process, with shared provider cooldown."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.tickers = {}
+        self.expires = 0.0
+        self.retry_at = 0.0
+        self.failure = None
+
+    def lookup(self, ticker, read, *, clock=monotonic):
+        ticker = str(ticker).upper()
+        with self.lock:
+            now = clock()
+            if self.expires > now:
+                return self.tickers.get(ticker)
+            if self.retry_at > now:
+                raise RuntimeError(self.failure or "SEC ticker map cooling down")
+            try:
+                result = {}
+                ambiguous = set()
+                for row in read().values():
+                    symbol = row.get("ticker")
+                    cik = row.get("cik_str")
+                    if isinstance(symbol, str) and symbol and type(cik) is int and cik > 0:
+                        symbol = symbol.upper()
+                        if symbol in result and result[symbol] != cik:
+                            ambiguous.add(symbol)
+                        result[symbol] = cik
+                result = {symbol: cik for symbol, cik in result.items() if symbol not in ambiguous}
+                if not result:
+                    raise ValueError("SEC ticker map empty or invalid")
+            except (requests.RequestException, ValueError, AttributeError, TypeError) as exc:
+                code = getattr(getattr(exc, "response", None), "status_code", None)
+                self.failure = f"SEC ticker map HTTP {code}" if code is not None else f"SEC ticker map {type(exc).__name__}"
+                default = 60 if code in (403, 429) else 3
+                headers = getattr(getattr(exc, "response", None), "headers", {})
+                self.retry_at = clock() + retry_delay(headers, default)
+                raise
+            self.tickers = result
+            self.expires = clock() + 4 * 3600
+            self.retry_at = 0.
+            self.failure = None
+            return self.tickers.get(ticker)
+
+
+_TICKER_DIRECTORY = TickerDirectory()
+
+
+def cik_for_ticker(ticker, session=requests, timeout=7):
+    def read():
+        return _get(session, COMPANY_TICKERS_URL, timeout)
+    if session is not requests:
+        return TickerDirectory().lookup(ticker, read)
+    return _TICKER_DIRECTORY.lookup(ticker, read)
