@@ -186,25 +186,29 @@ def financial_statement_unavailable_by_industry(company):
             and not company.get("quarter"))
 
 
-def financial_period_missing(company):
-    """A newer periodic filing must not silently leave an older quarter scored."""
+def financial_period_missing(company, *, explicit_only=False):
+    """Compare the reported period; use filing delay only when period is absent."""
     try:
-        quarter = datetime.fromisoformat(company.get("quarter", "")[:7] + "-01").date()
+        quarter = datetime.fromisoformat(str(company.get("quarter") or "")[:7] + "-01").date()
     except ValueError:
         return False
     for filing in company.get("filings", []):
-        form = filing.get("form", "")
-        period = filing.get("report_period")
-        if period and form in {"10-Q", "10-K", "20-F"}:
-            if period[:7] > company.get("quarter", "")[:7]:
-                return True
-        day = (filing.get("accepted_at") or filing.get("filing_date") or "")[:10]
+        if filing.get("form") not in {"10-Q", "10-K", "20-F"}:
+            continue
+        day = str(filing.get("accepted_at") or filing.get("filing_date") or "")[:10]
         try:
             filed = datetime.fromisoformat(day).date()
         except ValueError:
             continue
-        # Conservative fallback when the index does not expose reportDate.
-        if form in {"10-Q", "10-K", "20-F"} and (filed-quarter).days > 120:
+        try:
+            end = datetime.fromisoformat(filing.get("report_period") or "").date()
+        except (ValueError, TypeError):
+            end = None
+        if end is not None and end <= filed:
+            if (end.year, end.month) > (quarter.year, quarter.month):
+                return True
+            continue
+        if not explicit_only and (filed-quarter).days > 120:
             return True
     return False
 
