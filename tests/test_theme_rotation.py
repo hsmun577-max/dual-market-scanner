@@ -109,3 +109,18 @@ def test_us_premarket_confirms_with_fresh_breadth_not_price_alone():
     group["up"]=1
     assert not confirm_us_premarket(ctx,snap,"AAA",at)
     assert not confirm_us_premarket(ctx,snap,"BBB",at)
+
+
+def test_rotation_lists_only_demand_names_from_the_reported_cohort():
+    from theme_rotation import lines
+    days, history, benchmarks, groups = fixture()
+    history[days[-1]]["N0"]["turnover_ratio"] = 1.19
+    report = build("KR", days, history, benchmarks, groups, CLOSE)
+    assert report["rows"][0]["incoming"]["demand_names"] == ["N1", "N2", "N3", "N4"]
+    rendered = "\n".join(lines(report))
+    assert "거래량 동반: N1, N2, N3, N4" in rendered
+    assert "DUAL" not in rendered
+    standalone = "\n".join(lines(dict(report, rows=[])))
+    assert "DUAL" in standalone and "N0" not in standalone
+    report["rows"][0]["incoming"].pop("demand_names")
+    assert "종목명 미기록" in "\n".join(lines(report))

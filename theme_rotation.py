@@ -22,13 +22,16 @@ def expected_days(market, session):
     return [day.date().isoformat() for day in out]
 
 
+def _demand_symbols(now, cohort):
+    return sorted(s for s in cohort if now[s]["return_pct"] > 0
+                  and finite(now[s].get("turnover_ratio")) and now[s]["turnover_ratio"] >= 1.2)
+
+
 def _set_stats(cohort, history, totals, index):
-    now = history[-1]
     share = [sum(frame[s]["turnover"] for s in cohort) / total for frame, total in zip(history, totals)]
     mids = [median(frame[s]["return_pct"] for s in cohort) for frame in history]
     breadth = [sum(frame[s]["return_pct"] > 0 for s in cohort) / len(cohort) for frame in history]
-    demand = sum(now[s]["return_pct"] > 0 and finite(now[s].get("turnover_ratio"))
-                 and now[s]["turnover_ratio"] >= 1.2 for s in cohort)
+    demand = len(_demand_symbols(history[-1], cohort))
     base_share = mean(share[:-1])
     return dict(peers=len(cohort), share=share[-1], prior_share=base_share,
                 share_change_pct=100*(share[-1]/base_share-1), breadth=breadth[-1],
@@ -44,7 +47,8 @@ def build(market, dates, metrics, benchmarks, themes, checked_at):
     if (len(dates)!=4 or any(not finite(benchmarks.get(d)) for d in dates)
             or dates != expected_days(market, dates[-1])):
         return out
-    groups = {name:{m[0] for m in members} for name,members in themes}
+    names = {name: {m[0]: m[1] for m in members} for name, members in themes}
+    groups = {name: set(members) for name, members in names.items()}
     universe = set().union(*groups.values()) if groups else set()
     history = [metrics.get(d,{}) for d in dates]
     present = {s for s in universe if all(s in by and finite(by[s].get("turnover")) and by[s]["turnover"]>0
@@ -70,8 +74,11 @@ def build(market, dates, metrics, benchmarks, themes, checked_at):
         return (.15<=x["move"]<=4.5 and x["excess"]>0 and x["breadth"]>=.60
                 and x["demand"]>=3 and x["share_change_pct"]>=20 and x["breadth"]>=x["prior_breadth"])
 
+    def demand_names(theme, cohort):
+        return [names[theme][s] or s for s in _demand_symbols(history[-1], cohort)]
+
     out["standalone_watch"] = [
-        dict(name=name, **item) for name,item in sorted(stats.items(),key=lambda x:-x[1]["share_change_pct"])
+        dict(name=name, demand_names=demand_names(name, cohorts[name]), **item) for name,item in sorted(stats.items(),key=lambda x:-x[1]["share_change_pct"])
         if recipient(item)
     ][:5]
     pairs = []
@@ -95,7 +102,7 @@ def build(market, dates, metrics, benchmarks, themes, checked_at):
         if next_theme in used:
             continue
         used.add(next_theme)
-        row=dict(previous_theme=former,next_theme=next_theme,outgoing=fdata,incoming=ndata,
+        row=dict(previous_theme=former,next_theme=next_theme,outgoing=fdata,incoming={**ndata, "demand_names": demand_names(next_theme, n)},
                  outgoing_members=sorted(f),incoming_members=sorted(n))
         out["rows"].append(row)
         for side,pool,other in (("incoming",n,fdata),("outgoing",f,ndata)):
@@ -155,16 +162,22 @@ def score_delta(context, indicators, market, at, *, fund=False, live_ratio=None)
 def lines(context, limit=2):
     if context.get("status")!="checked":
         return []
+    def names_or_unavailable(row):
+        names = row.get("demand_names")
+        if not names or len(names) != row["demand"]:
+            return "종목명 미기록"
+        return ", ".join(dict.fromkeys(names))
+
     if not context.get("rows"):
         watches = context.get("standalone_watch") or []
         if watches:
             return ["차기 강세 관찰 · 자금 이동은 미확인",
-                    *[f"• {r['name']} · 비중 {r['share_change_pct']:+.0f}% · 거래량 동반 {r['demand']}종목"
+                    *[f"• {r['name']} · 비중 {r['share_change_pct']:+.0f}% · 거래량 동반: {names_or_unavailable(r)}"
                       for r in watches[:limit]]]
         return []
     return [f"차기 강세 후보 · {context['session'][5:]} 마감 기준 · 거래대금 비중 변화 추정",
             *[f"• {row['next_theme']} 비중 {row['incoming']['share_change_pct']:+.0f}% · "
-              f"{row['incoming']['demand']}종목 거래량 동반 / {row['previous_theme']} 둔화"
+              f"거래량 동반: {names_or_unavailable(row['incoming'])} / {row['previous_theme']} 둔화"
               for row in context["rows"][:limit]]]
 
 
