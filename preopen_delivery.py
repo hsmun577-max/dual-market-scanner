@@ -223,6 +223,10 @@ def main():
             if 'shown_plan_symbols' in delivery:
                 state['shown_plan_symbols']=delivery['shown_plan_symbols']
             exit_watch.confirm_exit_notices(state,report.get('exit_watch_evaluated') or [])
+    if args.market == "KRX":
+        from kr_watch_handoff import compact
+        dump("kr-watch-handoff.json", compact(report, window["session_date"], previous_session,
+                                               datetime.now(timezone.utc)))
     # Persist state after Telegram acknowledgement, not just before the send attempt.
     dump('preopen-analysis.json',report,indent=None)
     result=dict(**window,checked_at=datetime.now(timezone.utc).isoformat(),

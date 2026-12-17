@@ -11,6 +11,7 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 from replay_gate_removals import CORE
+from volume_research_policy import manifest
 
 WINDOWS = {"KRX", "KRX-leaders", "KRX-afternoon", "NXT", "US-open", "US-early", "US-late"}
 FLOORS = tuple(Decimal(i) / 10 for i in range(5, 31))
@@ -67,7 +68,8 @@ def audit(snapshots):
             } for f in FLOORS},
             "counterfactual_buys": None, "net_return": None,
         }
-    return {"basis": "archived_same_clock_ratios; measured_gates_only", "by_window": report}
+    return {"basis": "archived_same_clock_ratios; measured_gates_only", "by_window": report,
+            "strategy_research_plan": manifest(), "strategy_results": None}
 
 
 def main():

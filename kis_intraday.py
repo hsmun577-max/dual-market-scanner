@@ -4059,6 +4059,35 @@ def main():
                 # Discovery alone does not enable the legacy breakout lane for a fresh symbol.
                 theme_observations[code] = {"source": "swing_research_only"}
             print(f"{market} 스윙 별도 평가 {len(swing_pool)}종목 검토 · 감시 {len(symbols)}종목", flush=True)
+        recheck = {}
+        if market == "KRX":
+            from kr_watch_handoff import allocate, compact, fetch, validated
+            if not args.intraday_leaders and not args.requested_now and os.getenv("GH_TOKEN"):
+                # Let the 08:50 report finish without waiting into the collection window.
+                ready = scheduled_open - timedelta(minutes=9)
+                sleep(max(0, (ready - datetime.now(local_zone)).total_seconds()))
+            at = datetime.now(local_zone)
+            previous = previous_session.isoformat()
+            if at <= scheduled_open - timedelta(minutes=2):
+                handoff_status, handoff = fetch(today, previous, at)
+                try:
+                    base = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8-sig"))
+                    backup = validated(compact(base, today, previous, at, include_preopen=False), today, previous, at)
+                    known = {row["symbol"][:6] for row in handoff}
+                    handoff.extend(row for row in backup or () if row["symbol"][:6] not in known)
+                except (OSError, AttributeError, TypeError, ValueError, KeyError):
+                    pass
+                symbols, recheck = allocate(symbols, handoff, protected=set(economic_symbols) |
+                                            set(opening_strength) | {code for code, item in theme_observations.items()
+                                                                     if item.get("source") != "swing_research_only"},
+                                            wave=2 if args.afternoon else int(args.intraday_leaders))
+                for code, item in recheck.items():
+                    if item["status"] != "not_assigned":
+                        KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
+            else:
+                handoff_status = "collection_preparation_deadline"
+            dump(Path("KRX-watch-recheck.json"), dict(session=today, scheduled_at=scheduled_open.isoformat(),
+                                                     source_status=handoff_status, watch=recheck))
         bearish_pool = {}
         if market=="KRX":
             reference = swing_pool or swing_entry.universe(Path("opening-scan/latest.json"),
@@ -4145,6 +4174,13 @@ def main():
         def publish(candidates, diagnostics=None):
             diagnostics = diagnostics or {}
             decision_at = diagnostics.get("decision_at") or opens + timedelta(minutes=DECISION_MINUTES)
+            if market == "KRX" and recheck:
+                decided = diagnostics.get("decisions") or {}
+                dump(Path("KRX-watch-recheck.json"), dict(
+                    session=today, scheduled_at=scheduled_open.isoformat(), decision_at=decision_at.isoformat(),
+                    source_status=handoff_status, watch={
+                        code: dict(item, outcome=decided.get(code, "not_evaluated"))
+                        for code, item in recheck.items()}))
             if market == "US-late":
                 candidates = filter_us_updates(candidates, today, snapshot)
             # Reference news/quotes must never delay the live signal. Full reasons and company
