@@ -101,9 +101,29 @@ def decision(rows, title, now, target):
     return "recover_missing_or_failed_run"
 
 
-def fresh_regular_reason(rows, title, now, target, lookback=timedelta(hours=5)):
-    """Only replace an absent open run; even a failed attempt needs explicit review."""
-    for _row, _started, _recovery in observed_runs(rows, title, now, target, lookback):
+def missed_krx_collection(row, jobs):
+    """Only a scheduled first attempt explicitly marked late may be replaced."""
+    if (row.get("event") != "schedule" or row.get("status") != "completed"
+            or row.get("conclusion") != "failure" or row.get("run_attempt") != 1
+            or len(jobs) != 1):
+        return False
+    job = jobs[0]
+    if job.get("name") != "collect" or job.get("status") != "completed":
+        return False
+    steps = job.get("steps") or ()
+    def verified(name, conclusion):
+        matched = [step for step in steps if step.get("name") == name]
+        return (len(matched) == 1 and matched[0].get("status") == "completed"
+                and matched[0].get("conclusion") == conclusion)
+    return (verified("Audit scheduled launch before preparation", "success")
+            and verified("Collect opening data and notify", "skipped")
+            and verified("Mark a missed trading window as unsuccessful", "failure"))
+
+
+def fresh_regular_reason(rows, title, now, target, lookback=timedelta(hours=5), proven_missed=None):
+    for row, _, recovery in observed_runs(rows, title, now, target, lookback):
+        if not recovery and proven_missed and proven_missed(row):
+            continue
         return "regular_attempt_already_exists"
     return "recover_fresh_regular_session"
 
@@ -117,7 +137,7 @@ def dispatch_inputs(file, key, market, fresh):
 
 
 
-def audit(now, *, get_runs, dispatch, enabled, clock=None):
+def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_krx=None):
     cache = {}
     results=[]
     for file,key,market,title,target in today_slots(now):
@@ -138,7 +158,8 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None):
             if file not in cache:
                 cache[file]=get_runs(file,now-timedelta(hours=7))
             if fresh:
-                row["reason"]=fresh_regular_reason(cache[file],title,now,target,lookback)
+                probe = missed_krx if file == FILES[0] and market in {"KRX-leaders", "KRX-afternoon"} else None
+                row["reason"]=fresh_regular_reason(cache[file],title,now,target,lookback,probe)
                 if market == "KRX-leaders" and any(
                     prior.get("status") in ACTIVE | {"queued", "pending"}
                     for prior, _, _ in observed_runs(cache[file], "Korea intraday KRX", now, target)
@@ -185,16 +206,33 @@ def client(repo, token):
             raise RuntimeError("workflow dispatch not accepted")
         # A timeout is ambiguous: never send the same POST again in this run.
         return "accepted"
-    return get,dispatch
+    def missed(row):
+        run_id = row.get("id")
+        if (type(run_id) is not int or run_id <= 0 or row.get("event") != "schedule"
+                or row.get("status") != "completed" or row.get("conclusion") != "failure"
+                or row.get("run_attempt") != 1):
+            return False
+        try:
+            r = requests.get("https://api.github.com/repos/"+repo+
+                             f"/actions/runs/{run_id}/attempts/1/jobs", headers=headers,
+                             params={"per_page": 20}, timeout=5)
+            if not r.ok:
+                return False
+            payload = r.json()
+            jobs = payload.get("jobs")
+            return isinstance(jobs, list) and payload.get("total_count") == len(jobs) and missed_krx_collection(row, jobs)
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
+            return False
+    return get,dispatch,missed
 
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--dry-run",action="store_true")
     args=p.parse_args()
-    get,dispatch=client(os.environ["GITHUB_REPOSITORY"],os.environ["GH_TOKEN"])
+    get,dispatch,missed=client(os.environ["GITHUB_REPOSITORY"],os.environ["GH_TOKEN"])
     results=audit(datetime.now(timezone.utc),get_runs=get,dispatch=dispatch,enabled=not args.dry_run,
-                  clock=lambda: datetime.now(timezone.utc))
+                  clock=lambda: datetime.now(timezone.utc), missed_krx=missed)
     result={"checked_at":datetime.now(timezone.utc).isoformat(),"dry_run":args.dry_run,"results":results}
     Path("scanner-watchdog.json").write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result),flush=True)
