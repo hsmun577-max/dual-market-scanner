@@ -613,30 +613,47 @@ SEC_EVENT_ITEMS = {
 
 
 def sec_submission_context(recent, cik, now):
-    filings, risks = [], []
-    for form, accepted, accession, document, items in zip(
+    filings, risks, periodic = [], [], []
+    periods = recent.get("reportDate") or ()
+    for i, (form, accepted, accession, document, items) in enumerate(zip(
         *(recent[key] for key in ("form", "acceptanceDateTime", "accessionNumber", "primaryDocument", "items")),
         strict=False,
-    ):
+    )):
         try:
             stamp = datetime.fromisoformat(accepted.replace("Z", "+00:00"))
         except (AttributeError, ValueError):
             continue
-        if stamp.utcoffset() is None or not now - timedelta(days=30) <= stamp < now:
+        if (stamp.utcoffset() is None or not now - timedelta(days=185) <= stamp < now
+                or form not in {"8-K", "8-K/A", "10-Q", "10-K", "6-K", "20-F"}):
             continue
-        if form not in {"8-K", "8-K/A", "10-Q", "10-K", "6-K", "20-F"}:
+        if not (isinstance(accession, str) and re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession)
+                and isinstance(document, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", document)):
             continue
         url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/{document}"
-        item_codes = str(items or "").split(",")
-        item_codes = [code.strip() for code in item_codes]
+        item_codes = [code.strip() for code in str(items or "").split(",")]
         listing = {"form": form, "accepted_at": stamp.isoformat(), "url": url, "items": item_codes,
                    "source": "SEC EDGAR"}
-        filings.append(listing)
+        if form in {"10-Q", "10-K", "20-F"} and i < len(periods):
+            try:
+                end = datetime.fromisoformat(periods[i]).date()
+            except (ValueError, TypeError):
+                pass
+            else:
+                if end <= stamp.astimezone(ZoneInfo("America/New_York")).date():
+                    listing["report_period"] = end.isoformat()
+                    periodic.append(listing)
+        if now - stamp <= timedelta(days=30):
+            filings.append(listing)
         if form in {"8-K", "8-K/A"} and now - stamp <= timedelta(hours=24):
             risks.extend({**listing, "available_at": stamp.isoformat(), "headline": SEC_EVENT_ITEMS[code]}
                          for code in item_codes if code in SEC_EVENT_ITEMS)
     filings.sort(key=lambda filing: datetime.fromisoformat(filing["accepted_at"]), reverse=True)
-    return filings[:3], risks
+    selected = filings[:3]
+    if periodic:
+        latest = max(periodic, key=lambda row: (row["report_period"], row["accepted_at"]))
+        if latest not in selected:
+            selected.append(latest)
+    return selected, risks
 
 
 def sec_user_agent():
@@ -645,22 +662,48 @@ def sec_user_agent():
     return user_agent()
 
 
+def sec_index_cik(url):
+    from urllib.parse import urlparse
+
+    try:
+        link = urlparse(url)
+        if (link.scheme != "https" or link.hostname not in {"www.sec.gov", "sec.gov"}
+                or link.username or link.password or link.port not in (None, 443)):
+            return None
+    except (ValueError, TypeError):
+        return None
+    direct = re.match(r"^/Archives/edgar/data/([0-9]{1,10})/", link.path, re.I)
+    if direct:
+        return int(direct[1])
+    legacy = re.fullmatch(r"/cgi-bin/browse-edgar", link.path)
+    if legacy:
+        from urllib.parse import parse_qs
+        query = parse_qs(link.query)
+        found = query.get("CIK") or query.get("cik") or []
+        if len(found) == 1 and re.fullmatch(r"[0-9]{1,10}", found[0]):
+            return int(found[0])
+    return None
+
+
 def us_company_filings(ticker, now):
-    # Resolve the issuer's CIK from the ticker-specific filing index.
+    # Use the issuer ID in a trusted SEC link, not an arbitrary URL suffix.
     index = provider_call(ticker.get_sec_filings) or []
-    urls = [str(item.get("edgarUrl") or "") for item in index]
-    ciks = [match[1] for url in urls if (match := re.search(r"_(\d{1,10})$", url))]
-    if ciks:
-        cik = ciks[0]
+    ciks = {cik for item in index if (cik := sec_index_cik(str(item.get("edgarUrl") or "")))}
+    if len(ciks) == 1:
+        cik = ciks.pop()
         try:
             response = provider_call(
                 requests.get,
-                f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json",
+                f"https://data.sec.gov/submissions/CIK{cik:010d}.json",
                 headers={"User-Agent": sec_user_agent()},
                 timeout=5,
             )
             response.raise_for_status()
-            return sec_submission_context(response.json()["filings"]["recent"], cik, now)
+            document = response.json()
+            ticker_symbol = str(ticker.ticker).upper()
+            if int(document["cik"]) != cik or ticker_symbol not in (document.get("tickers") or ()):
+                raise ValueError("SEC submission issuer mismatch")
+            return sec_submission_context(document["filings"]["recent"], cik, now)
         except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
             print(f"SEC submission lookup unavailable ({type(exc).__name__})")
     # Date-only index entries are informational and cannot block an intraday decision.
@@ -1184,6 +1227,28 @@ def quarter_is_current(snapshot, today):
     return 0 <= (today - quarter).days <= 200
 
 
+def apply_sec_financial_recovery(snapshot, ticker_symbol, now):
+    from company_forecast import financial_period_missing
+
+    current = quarter_is_current(snapshot, now.date())
+    if current and not financial_period_missing(snapshot, explicit_only=True):
+        return False
+    fallback = sec_company_financials(ticker_symbol, now)
+    if not quarter_is_current(fallback, now.date()):
+        if fallback:
+            snapshot["sec_recovery_status"] = "only_older_quarter_found"
+        return False
+    if financial_period_missing({**fallback, "filings": snapshot.get("filings") or []}, explicit_only=True):
+        snapshot["sec_recovery_status"] = "latest_report_not_in_companyfacts"
+        return False
+    for key in ("revenue_yoy_pct", "operating_margin_yoy_pp", "operating_income_prior_amount",
+                "operating_income_yoy_pct", "operating_income_turnaround", "trailing_eps", "eps_source"):
+        snapshot.pop(key, None)
+    snapshot.update(fallback)
+    snapshot["sec_recovery_status"] = "matched_report_period"
+    return True
+
+
 def observed_info(ticker, attempts=2):
     """Issuer profile and multiples, retried when the answer is empty or throttled.
 
@@ -1409,17 +1474,6 @@ def company_context(market, symbols, now):
             snapshot.update(company_financials(frame, now.date()))
         except Exception as exc:
             print(f"{market} {symbol} financials unavailable ({type(exc).__name__})")
-        if overseas and not quarter_is_current(snapshot, now.date()):
-            fallback = sec_company_financials(mapped_tickers[symbol], now)
-            if quarter_is_current(fallback, now.date()):
-                for key in ("revenue_yoy_pct", "operating_margin_yoy_pp",
-                            "operating_income_prior_amount", "operating_income_yoy_pct",
-                            "operating_income_turnaround", "trailing_eps", "eps_source"):
-                    snapshot.pop(key, None)
-                snapshot.update(fallback)
-                print(f"{market} {symbol} financials read from SEC XBRL")
-            elif fallback:
-                snapshot["sec_recovery_status"] = "only_older_quarter_found"
         try:
             dates = sorted(str(day)[:10] for day in (provider_call(lambda: ticker.calendar) or {}).get("Earnings Date", []))
             snapshot["earnings_dates"] = dates
@@ -1438,6 +1492,9 @@ def company_context(market, symbols, now):
                               "assessment": "risk"} for record in filing_risks)
             except Exception as exc:
                 print(f"{market} {symbol} filing index unavailable ({type(exc).__name__})")
+            if apply_sec_financial_recovery(snapshot, mapped_tickers[symbol], now):
+                print(f"{market} {symbol} financials read from SEC XBRL")
+
         elif corp_codes.get(symbol):
             try:
                 snapshot["filings"], filing_risks = provider_call(

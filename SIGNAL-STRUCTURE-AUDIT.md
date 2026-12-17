@@ -70,3 +70,17 @@ original publication and verification times stay unchanged. Fresh attestations
 take priority, and subsequent adverse evidence removes the watch. The bounded
 observation-only capacity remains four per market. A carried row never provides
 an entry price, a quote, or permission to trade.
+
+### SEC fiscal-period verification
+
+The official submission response separates SEC acceptance time from fiscal
+report end (`reportDate`). Preserve the latest known periodic report for up to
+185 days even when unrelated recent filings fill the compact list. An exact
+period takes precedence over the filing-delay heuristic: a delayed filing for
+the same period does not by itself imply a missing quarter. If the official
+period is ahead of the public quote provider's otherwise current-looking
+statement, recheck the SEC XBRL record once through the existing provider path.
+Only an adequately recent matching period replaces the older values; mixed
+quarter growth/EPS fields are cleared. Validate the issuer identifier and
+ticker before using the direct submissions response. These changes do not
+loosen any volume, execution price, or risk condition.
