@@ -1166,10 +1166,22 @@ def sec_company_financials(ticker_symbol, now, price=None):
         if cik is None:
             return {}
         document = provider_call(fetch_companyfacts, cik, attempts=2, backoff=(3,))
-        return financials(document, now.date(), price)
+        # The official company-facts feed supplies filing dates, not times.
+        # Same-day facts are not usable before exact availability is known.
+        cutoff = now.astimezone(ZoneInfo("America/New_York")).date() - timedelta(days=1)
+        return financials(document, cutoff, price)
     except Exception as exc:
         print(f"US {ticker_symbol} SEC company facts unavailable ({type(exc).__name__})")
         return {}
+
+
+def quarter_is_current(snapshot, today):
+    try:
+        quarter = datetime.fromisoformat(str(snapshot.get("quarter") or "")[:7] + "-01").date()
+    except ValueError:
+        return False
+    # Same age bound as the forecast; do not mark failed reads current.
+    return 0 <= (today - quarter).days <= 200
 
 
 def observed_info(ticker, attempts=2):
@@ -1397,11 +1409,17 @@ def company_context(market, symbols, now):
             snapshot.update(company_financials(frame, now.date()))
         except Exception as exc:
             print(f"{market} {symbol} financials unavailable ({type(exc).__name__})")
-        if overseas and "operating_margin_pct" not in snapshot:
+        if overseas and not quarter_is_current(snapshot, now.date()):
             fallback = sec_company_financials(mapped_tickers[symbol], now)
-            if fallback:
+            if quarter_is_current(fallback, now.date()):
+                for key in ("revenue_yoy_pct", "operating_margin_yoy_pp",
+                            "operating_income_prior_amount", "operating_income_yoy_pct",
+                            "operating_income_turnaround", "trailing_eps", "eps_source"):
+                    snapshot.pop(key, None)
                 snapshot.update(fallback)
                 print(f"{market} {symbol} financials read from SEC XBRL")
+            elif fallback:
+                snapshot["sec_recovery_status"] = "only_older_quarter_found"
         try:
             dates = sorted(str(day)[:10] for day in (provider_call(lambda: ticker.calendar) or {}).get("Earnings Date", []))
             snapshot["earnings_dates"] = dates
@@ -3469,18 +3487,19 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
     if not ready:
         details = sorted((counts or {}).items(), key=lambda row: (-row[1], row[0]))
         only_data_gaps = bool(details) and all(status in DATA_GAP_REASONS for status, _ in details)
-        line = ("자료 미확인으로 판정 보류" if only_data_gaps else
+        line = ("필수 입력 검증 실패 · 매수 판정 보류" if only_data_gaps else
                 "새로 발송할 매수 신호 없음" if (counts or {}).get("buy_signal") else
                 "매수 조건 충족 없음" if details else "매수 판정 자료 없음")
         if overseas and any(status in {"subscription_failed","missing_pullback_bars","missing_quote",
                                       "stale_quote","vwap_unverified","historical_volume_unverified"}
                             for status, _ in details):
-            line = "확정 매수 없음 · 일부 시세 확인 안 됨"
+            line = ("실시간 시세 검증 실패 · 매수 판정 보류" if only_data_gaps else
+                    "확정 매수 없음 · 일부 시세 확인 안 됨")
         lines = [f"🟡 {area} · {line}", label, "지금 매수할 확정 신호는 없어요. 관찰 종목은 추가 확인이 필요해요."]
         if details:
             gaps = sum(n for status, n in details if status in DATA_GAP_REASONS)
             if gaps:
-                lines.append(f"자료 미확인으로 보류 {gaps}종목 · 조건 미충족과 별도")
+                lines.append(f"재판정 대상 {gaps}종목 · 조건 미충족과 별도")
             lines.append(f"감시 {sum(n for _, n in details)}종목 · " + " · ".join(
                 f"{NO_SIGNAL_REASONS.get(status, '기타 진입 조건 미충족')} {n}" for status, n in details[:2]))
         return "\n".join(lines)
@@ -3722,10 +3741,17 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
                 summary += "\n순위 자료 미확인: " + ", ".join(missing)
         return ordered_report(regime,[themes] if themes else [],asset_market,
                               decision=decision.splitlines(),observation=[*watch,*summary.splitlines()],
-                              positions=tracked or (),at=closes)
+                              positions=tracked or (),at=closes,concise_gaps=True)
 
     # Only repeat requests that are known not to have reached/been accepted
     # by Telegram. A read timeout or a broken response can occur *after* send.
+    no_completed = bool(counts) and all(status in DATA_GAP_REASONS for status in counts)
+    if (no_completed and not candidates and not tracked and not trigger_observations
+            and not (catalyst_watch or {}).get("rows") and not (bearish_watch or {}).get("rows")):
+        # Point-in-time error evidence is still recorded, but an unverified-only
+        # summary must not be delivered as if it were the market result.
+        result.update(suppressed_by_gate=True, reason="no_verified_decision")
+        return result
     parts = split_telegram_text(rendered(expired))
     index = 0
     while index < len(parts):

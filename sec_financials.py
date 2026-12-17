@@ -97,6 +97,26 @@ def quarterly_rows(rows, today):
                              and QUARTER_MIN_DAYS <= _duration_days(row) <= QUARTER_MAX_DAYS], today)
 
 
+def reported_or_derived_quarters(rows, today):
+    """Add Q4 only from a filed annual total and a matching filed nine-month total."""
+    direct = {r[0]: r for r in quarterly_rows(rows, today)}
+    annual = _available_facts([r for r in rows if r.get("form") == "10-K"
+                               and r.get("accn") and 358 <= (_duration_days(r) or 0) <= 373], today)
+    nine = [r for r in rows if r.get("form") == "10-Q" and r.get("accn")
+            and 260 <= (_duration_days(r) or 0) <= 286]
+    for end, full, report in annual:
+        if end in direct:
+            continue
+        matching = [row for row in nine if row.get("start") == report["start"] and
+                    QUARTER_MIN_DAYS <= (end - date.fromisoformat(row["end"])).days - 1 <= QUARTER_MAX_DAYS]
+        first = _available_facts(matching, date.fromisoformat(report["filed"]))
+        if len(first) != 1:
+            continue
+        _, prior, prior_row = first[0]
+        direct[end] = (end, full - prior, dict(report, derived_basis=(report["accn"], prior_row["accn"])))
+    return sorted(direct.values())
+
+
 def instant_rows(rows, today):
     return _available_facts([row for row in rows if not row.get('start')], today)
 
@@ -129,20 +149,25 @@ def financials(document, today=None, price=None):
     today = today or date.today()
     if not isinstance(document, dict):
         return {}
-    revenue_tag, revenue_raw = _unit_facts(document, REVENUE_TAGS)
+    # A taxonomy tag may disappear after a company changes its reporting
+    # convention. Pick the newest period supported by both concepts, then use
+    # the same revenue concept for any prior-year comparison.
     income_tag, income_raw = _unit_facts(document, OPERATING_INCOME_TAGS)
-    revenue_rows = quarterly_rows(revenue_raw, today)
-    income_rows = quarterly_rows(income_raw, today)
-    if not revenue_rows or not income_rows:
+    income_rows = reported_or_derived_quarters(income_raw, today)
+    incomes = {row[0]: row for row in income_rows}
+    candidates = []
+    for rank, tag in enumerate(REVENUE_TAGS):
+        _, raw = _unit_facts(document, (tag,))
+        rows = reported_or_derived_quarters(raw, today)
+        matched = [row for row in rows if row[0] in incomes and row[1] > 0
+                   and row[2].get("derived_basis") == incomes[row[0]][2].get("derived_basis")]
+        if matched:
+            candidates.append((matched[-1][0], -rank, tag, rows, matched[-1]))
+    if not candidates:
         return {}
-    revenue_end, revenue, _ = revenue_rows[-1]
-    matching = [item for item in income_rows if item[0] == revenue_end]
-    if not matching:
-        return {}  # Never divide this quarter's income by a different quarter's sales.
-    income_end, income, _ = matching[-1]
-    if revenue <= 0 or income is None:
-        return {}
-    period_end = revenue_end
+    period_end, _, revenue_tag, revenue_rows, (_, revenue, revenue_fact) = max(candidates)
+    revenue_end = income_end = period_end
+    _, income, _ = incomes[period_end]
     result = {
         "quarter": quarter_label(period_end),
         "revenue_amount": revenue,
@@ -154,6 +179,9 @@ def financials(document, today=None, price=None):
         "financial_availability_basis": "filed_date_end_of_day",
         "financial_tags": {"revenue": revenue_tag, "operating_income": income_tag},
     }
+    if basis := revenue_fact.get("derived_basis"):
+        result["financial_period_basis"] = "filed_annual_less_same_year_nine_months"
+        result["financial_period_accessions"] = list(basis)
     prior_revenue = _prior_year(revenue_rows, revenue_end)
     prior_income = _prior_year(income_rows, income_end)
     if prior_revenue and prior_revenue[1] > 0:

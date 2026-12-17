@@ -110,7 +110,8 @@ def market_reference_lines(regime, snapshots, market=None):
     return lines
 
 
-def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None):
+def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None,
+                   previous_session=None, concise_gaps=False):
     """One fixed summary order. Past-close data never appears as today's strength."""
     from theme_sectors import format_theme_block, format_early_theme_lines
     from theme_rotation import lines as rotation_lines
@@ -122,9 +123,11 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
                  and s.get("market") in (None,market)]
     references = market_reference_lines(regime, [], market)[1:]
     references = [line for line in references if line and not line.startswith(("강세테마","상승 조짐"))]
+    if concise_gaps:
+        references = [line for line in references if line != "자산 시세 미확인"]
     market_notes = [line for line in references if "시장 분위기" in line]
     asset = [line for line in references if line not in market_notes][:2]
-    current, future = [], []
+    current, future, previous = [], [], []
     seen = set()
     for s in snapshots:
         try:
@@ -152,6 +155,14 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
                                    f"KIS 감시 표본 {s['sample_size']}종목, 시장 전체 아님")
                     current.extend(block)
                     seen.update(r["name"] for r in compact["rows"])
+                if (previous_session and s.get("data_date") == previous_session
+                        and s.get("data_date") != session and s.get("mode") == "previous"):
+                    ranked = sorted((r for r in s.get("rows", ()) if r.get("name")
+                                     and (r.get("return_pct") or 0) > 0),
+                                    key=lambda r: -r["return_pct"])[:3]
+                    if ranked and not previous:
+                        previous = [f"직전 정규장 참고 · {previous_session}",
+                                    *(f"• {r['name']} {r['return_pct']:+.2f}%" for r in ranked)]
                 early = format_early_theme_lines(s,compact["rows"])
                 if len(early)>1:
                     for line in early[1:]:
@@ -172,6 +183,18 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
             continue
     def clean(lines):
         return list(dict.fromkeys(x for x in lines if isinstance(x,str) and x.strip()))
+    if concise_gaps:
+        sections = (
+            ("① 자산 흐름·유리한 방향", [*(["투자에 유리한 자산", *asset] if asset else []),
+                                         *(["시황 분석", *market_notes] if market_notes else [])]),
+            (("② 오늘 강세 테마" if current else "② 직전 정규장 강세 테마"), current or previous),
+            ("③ 차기 강세 테마 예측", future),
+            ("④ 매수 신호", decision),
+            ("⑤ 관찰 대상", observation),
+            ("⑥ 보유/매도 종목 · 스캐너 추적", positions),
+        )
+        blocks = [(label, clean(body)) for label, body in sections]
+        return "\n\n".join("\n".join([label, *body]) for label, body in blocks if body)
     return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
         ("① 자산 흐름·유리한 방향",["투자에 유리한 자산",*(asset or ["자산 시세 미확인"]),
           "시황 분석",*(market_notes or ["시황 자료 미확인"])],"자산 시세 미확인"),

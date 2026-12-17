@@ -339,3 +339,37 @@ def format_block(items):
         if item.get('headline'):
             lines.append(f"  {_clean(item['headline'])}")
     return lines
+
+
+def dated_observation_lines(watch, session):
+    """Names from the current collection only; Yahoo reference is not an entry quote."""
+    try:
+        checked = datetime.fromisoformat((watch or {}).get("checked_at") or "")
+        if checked.utcoffset() is None or checked.astimezone(NY).date().isoformat() != session:
+            return []
+    except (ValueError, TypeError):
+        return []
+    lines = []
+    for item in ((watch or {}).get("items") or ())[:MAX_SIGNALS]:
+        symbol = item.get("symbol") or ""
+        if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,10}", symbol):
+            continue
+        evidence = []
+        for field, label in (("as_of", "프리장 가격 관찰"), ("headline_at", "관련 보도")):
+            try:
+                at = datetime.fromisoformat(item.get(field) or "")
+            except (ValueError, TypeError):
+                continue
+            if at.utcoffset() is None or at > checked:
+                continue
+            local = at.astimezone(NY)
+            if field == "as_of":
+                if item.get("session") != "premarket" or local.date().isoformat() != session or item.get("move_pct") is None:
+                    continue
+            elif not timedelta(0) <= checked - at <= timedelta(hours=NEWS_WINDOW_HOURS):
+                continue
+            evidence.append(f"{label} {local:%m/%d %H:%M} 뉴욕")
+        if evidence:
+            lines.append(f"• {item.get('name') or symbol} ({symbol}) · " + " · ".join(evidence))
+    return (["미국 장전 관찰 · 장중 한국투자증권 호가 확인 전에는 매수 아님", *lines]
+            if lines else [])

@@ -41,3 +41,20 @@ retrieval timestamps are separate. The capped SEC review block can flag adverse 
 codes, but the form alone cannot establish a positive catalyst, produce a buy, or widen
 the live buy roster. The provider's coverage is never treated as complete; if access is
 denied or rate limited the backup stops rather than routing around the restriction.
+
+### Preopen alert coverage and SEC statement fallback
+
+The scheduled brief separates actual preopen plans, simulated rebounds, and named
+observations. An optional section without evidence is omitted. Previous-session
+themes are dated and never presented as current. When no useful content and no
+completed decision are available, the sender records `no_verified_content` and
+does not call Telegram. Retained diagnostics still identify the blocking stage.
+An existing tracked exit is not suppressed by a missing entry input.
+
+The official SEC statement fallback selects the most recent matching quarterly
+revenue and operating income, rather than the first revenue concept with any
+history. When a US 10-K only gives the full year, Q4 can be derived from that
+annual total minus a filed 10-Q nine-month total for the same fiscal year: both
+concepts must agree on both accession numbers. This does not reconstruct a
+missing release timestamp, supply an unrelated company's results, or widen any
+price, liquidity, or execution condition.

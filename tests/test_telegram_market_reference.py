@@ -16,7 +16,7 @@ KR_THEME = dict(market="KR", data_date="2026-12-07", checked_at=AT.isoformat(),
 US_THEME = {**KR_THEME, "market": "US", "rows": [dict(name="미국 소프트웨어", return_pct=3.0)]}
 
 
-def test_preopen_real_send_uses_fixed_six_section_order(monkeypatch):
+def test_preopen_real_send_keeps_order_of_verified_sections(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "example")
     monkeypatch.setenv("DELIVERY_MARKET", "KRX")
@@ -26,7 +26,8 @@ def test_preopen_real_send_uses_fixed_six_section_order(monkeypatch):
          patch.object(scanner.requests, "post", return_value=Mock(status_code=200, json=lambda: {"ok": True})) as post:
         assert scanner.send_telegram_summary(report, brief=True)["sent"]
     message = post.call_args.kwargs["json"]["text"]
-    headings = ("① 자산 흐름", "② 오늘 강세 테마", "③ 차기 강세 테마", "④ 매수 신호", "⑤ 관찰 대상", "⑥ 보유/매도 종목")
+    headings = ("① 자산 흐름", "② 오늘 강세 테마", "④ 매수 신호", "⑥ 보유/매도 종목")
+    assert "③ 차기 강세 테마" not in message and "⑤ 관찰 대상" not in message
     assert [message.index(h) for h in headings] == sorted(message.index(h) for h in headings)
     assert message.index("매수 대기") < message.index("매도 신호")
     assert "반도체" in message and "장중 09:25 기준" in message

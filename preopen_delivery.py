@@ -138,6 +138,12 @@ def main():
             business_links=business_links)]
     except Exception as exc:  # 테마 집계 실패가 장전 알림 자체를 막지 않는다
         print('Theme sectors unavailable: '+type(exc).__name__,flush=True)
+    # The full report also contains old selected names. They are not today's
+    # evaluated names unless the current selection actually researches them.
+    for row in report["results"]:
+        for field in ("company_analysis", "company_analysis_at", "company_forecast",
+                      "preopen_signal", "advance_signal", "preopen_decision"):
+            row.pop(field, None)
     scanner.prepare_selected_analysis(report)
     # 지수만 다시 읽는다. 스캔이 15:40에 돌아 지수 봉이 아직 없었으면(2026-11-30: 지수 11-26,
     # 종목 11-27) 장전 판정이 하루 전 국면으로 나간다. 분석 대상의 지표는 회사 분석 단계가 다시
@@ -219,7 +225,7 @@ def main():
         if delivery.get('sent'):
             import exit_watch
             state=report.setdefault('exit_watch_state',dict(positions=[],sent_exits={}))
-            state['plan_delivered']=True
+            state['plan_delivered']=bool(delivery.get('shown_plan_symbols'))
             if 'shown_plan_symbols' in delivery:
                 state['shown_plan_symbols']=delivery['shown_plan_symbols']
             exit_watch.confirm_exit_notices(state,report.get('exit_watch_evaluated') or [])
