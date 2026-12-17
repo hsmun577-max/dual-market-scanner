@@ -239,12 +239,13 @@ def assess(symbol, instrument, company, levels, tape, book, baseline, at, previo
             "rotation": (bool(peer) and compressed, "trend",1.8),
             "rebound": (reversal, "bottom_rebound",2.5), "demand": (standalone,"trend",2.5)}
     if volume_pilot:
-        from volume_alert_pilot import verified_stock
+        from volume_alert_pilot import verified_stock, in_band
         volume_pilot = verified_stock(venue, classify_asset(instrument)[0], company, previous)
     for path, (eligible, strategy, minimum) in lens.items():
         original = minimum
         trial = {"rotation": 1.2, "rebound": 1.1}.get(path)
-        pilot = (volume_pilot and trial is not None and ratio is not None and trial <= ratio < minimum)
+        pilot = (volume_pilot and trial is not None and ratio is not None and ratio < minimum
+                 and in_band("sector_rotation" if path == "rotation" else "bottom_reversal", ratio))
         if pilot:
             minimum = trial
         checks = {"setup": eligible, "market_route": allows(route,strategy),

@@ -54,3 +54,11 @@ def test_real_swing_paths_allow_only_experiment_volume_and_keep_risk():
     assert result["paths"]["rebound"]["plan"]["volume_alert_experiment"]["floor"] == 1.1
     result=assess("005930",INSTRUMENT,base,[10800],swing_bars(scale=.38),book,100,NXT_AT,DAY,"NXT",volume_pilot=True,supported=False)
     assert not result["paths"]["rebound"].get("plan")
+
+
+def test_user_trial_bands_are_not_treated_as_unbounded_floors():
+    from volume_alert_pilot import in_band
+    assert in_band("early_breakout", 1.8)
+    assert not in_band("early_breakout", 1.81)
+    assert in_band("sector_rotation", 1.5)
+    assert not in_band("bottom_reversal", 1.51)
