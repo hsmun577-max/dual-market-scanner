@@ -334,9 +334,9 @@ def clean_prices(data):
     return data
 
 
-def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audit=None):
+def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audit=None, selection_now=None):
     symbols = list(names)
-    selection_now = datetime.now(timezone.utc)
+    selection_now = selection_now or datetime.now(timezone.utc)
     results, errors = [], []
     for start in range(0, len(symbols), 100):
         batch = symbols[start:start + 100]
@@ -384,9 +384,14 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
     failed_symbols = [row["symbol"] for row in errors]
     replacement = {}
     audit = {}
-    if market == "US" and (stale or failed_symbols):
+    if market in ("KR", "US") and (stale or failed_symbols):
         from kis_daily_recovery import recover
-        frames, audit = recover([ranked[c] for c in stale], failed_symbols, US_DAILY_ROUTES, expected)
+        routes = US_DAILY_ROUTES if market == "US" else {
+            code: ("KRX", code.split(".")[0]) for code in names
+            if code.endswith((".KS", ".KQ")) and code.split(".")[0].isdigit()
+            and len(code.split(".")[0]) == 6
+        }
+        frames, audit = recover([ranked[c] for c in stale], failed_symbols, routes, expected)
         if frames:
             found, _ = scan_market(market, list(frames), benchmark, names=names, prices=frames,
                                    inverse_prices=inverse_prices, selection_now=selection_now)
@@ -2382,6 +2387,7 @@ def main():
         names = {"KR": KR_SYMBOL_NAMES, "US": US_SYMBOL_NAMES}
         watchlist = WATCHLIST
 
+    selection_now = datetime.now(timezone.utc)
     benchmarks = {}
     benchmark_errors = []
 
@@ -2397,7 +2403,7 @@ def main():
         # 국내는 코스피·코스닥을 모두 받는다. 코스닥 종목을 코스피 하나로 판정하지 않게.
         frames = {}
         from kr_index_prices import recover
-        target = last_completed_session(market, datetime.now(timezone.utc))
+        target = last_completed_session(market, selection_now)
         for symbol in symbols:
             frame = None
             try:
@@ -2429,13 +2435,36 @@ def main():
 
     for market, tickers in watchlist.items():
         if full_scan:
-            results, errors = scan_batches(market, names[market], benchmarks[market], inverse_prices[market], recovery_audit=recovery_audit)
+            results, errors = scan_batches(market, names[market], benchmarks[market], inverse_prices[market], recovery_audit=recovery_audit, selection_now=selection_now)
         else:
             results, errors = scan_market(market, tickers, benchmarks[market], names=names[market],
-                                          inverse_prices=inverse_prices[market])
+                                          inverse_prices=inverse_prices[market], selection_now=selection_now)
 
         all_results.extend(results)
         all_errors.extend(errors)
+
+    # A queued daytime job can start just before the close and finish after it.
+    # Refresh both the KRX benchmark and stock histories together once; do not
+    # promote the prior day's scan merely because the job finished after 15:30.
+    roll_at = datetime.now(timezone.utc)
+    kr_start = last_completed_session("KR", selection_now)
+    kr_end = last_completed_session("KR", roll_at)
+    reran_close = full_scan and kr_end > kr_start
+    if reran_close:
+        from kr_index_prices import recover
+        kr_benchmarks = {}
+        for symbol in MARKET_INDEX_SYMBOLS["KR"]:
+            frame = None
+            try:
+                frame = download_prices(symbol)
+            except Exception as exc:
+                benchmark_errors.append({"market": "KR", "symbol": symbol, "error": str(exc)})
+            kr_benchmarks[symbol], _ = recover(frame, symbol, kr_end)
+        benchmarks["KR"] = kr_benchmarks
+        results, errors = scan_batches("KR", names["KR"], kr_benchmarks, inverse_prices["KR"],
+                                      recovery_audit=recovery_audit, selection_now=roll_at)
+        all_results = [r for r in all_results if r["market"] != "KR"] + results
+        all_errors = [r for r in all_errors if r["market"] != "KR"] + errors
 
     attempted = sum(
         len(set(tickers))
@@ -2474,9 +2503,8 @@ def main():
                   f"data (index {head.get('index_date')}); preopen re-reads the index", flush=True)
 
     freshness = {}
-    freshness_at = datetime.now(timezone.utc)
     for market, tickers in watchlist.items():
-        day = last_completed_session(market, freshness_at).isoformat()
+        day = last_completed_session(market, roll_at if market == "KR" and reran_close else selection_now).isoformat()
         rows = [r for r in all_results if r["market"] == market]
         aligned = sum(r["indicators"].get("data_date") == day for r in rows)
         freshness[market] = dict(expected_session=day, fresh=aligned, stale=len(rows)-aligned,
@@ -2484,6 +2512,8 @@ def main():
                                  no_usable_history=len(set(tickers))-len(rows))
     report = {
         "price_freshness": freshness,
+        "price_session_selected_at": selection_now.isoformat(),
+        "kr_close_rollover_rerun": bool(reran_close),
         "daily_recovery": recovery_audit,
         "generated_at": datetime.now(
             timezone.utc
