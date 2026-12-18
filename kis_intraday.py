@@ -3803,7 +3803,9 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
                 summary += "\n순위 자료 미확인: " + ", ".join(missing)
         return ordered_report(regime,[themes] if themes else [],asset_market,
                               decision=decision.splitlines(),observation=[*watch,*summary.splitlines()],
-                              positions=tracked or (),at=closes,concise_gaps=True)
+                              positions=tracked or (),at=closes,concise_gaps=True,
+                              theme_window="premarket" if mode == "preopen" or market in {
+                                  "NXT", "US-early", "US-late"} else "regular")
 
     # Only repeat requests that are known not to have reached/been accepted
     # by Telegram. A read timeout or a broken response can occur *after* send.
@@ -4379,7 +4381,7 @@ def main():
             live_observations = diagnostics.get('trigger_observations') or {}
             catalyst_watch = diagnostics.get('catalyst_watch')
             themes = sector_snapshot.get("themes") or {}
-            if diagnostics.get("swing_live_themes") and (market=="NXT" or not themes.get("intraday")):
+            if diagnostics.get("swing_live_themes") and (market in {"NXT", "KRX"} or not themes.get("intraday")):
                 themes=diagnostics["swing_live_themes"]
             if rotation.get("status")=="checked":
                 themes = dict(themes, market="US" if overseas else "KR",theme_rotation=rotation)
