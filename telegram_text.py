@@ -110,8 +110,24 @@ def market_reference_lines(regime, snapshots, market=None):
     return lines
 
 
+def recent_theme_snapshot(snapshot, decision_at):
+    """Keep the regular-session banner tied to a fresh, already observed snapshot."""
+    from datetime import datetime, timedelta
+
+    try:
+        observed = datetime.fromisoformat(snapshot["checked_at"])
+        return timedelta(0) <= decision_at - observed <= timedelta(minutes=30)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def majority_rising(row):
+    total, up = row.get("total"), row.get("up")
+    return type(total) is int and type(up) is int and total >= 2 and total / 2 < up <= total
+
+
 def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None,
-                   previous_session=None, concise_gaps=False):
+                   previous_session=None, concise_gaps=False, theme_window=None):
     """One fixed summary order. Past-close data never appears as today's strength."""
     from theme_sectors import format_theme_block, format_early_theme_lines
     from theme_rotation import lines as rotation_lines
@@ -127,22 +143,34 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
         references = [line for line in references if line != "자산 시세 미확인"]
     market_notes = [line for line in references if "시장 분위기" in line]
     asset = [line for line in references if line not in market_notes][:2]
-    current, future, previous = [], [], []
+    current, future, previous, premarket = [], [], [], []
     seen = set()
     for s in snapshots:
         try:
+            is_nxt = market == "KR" and str(s.get("venue") or "").upper() == "NXT"
+            is_premarket = is_nxt or s.get("mode") == "premarket"
+            if theme_window == "regular" and (is_premarket or not s.get("intraday")
+                                               or s.get("data_date") != session
+                                               or not recent_theme_snapshot(s, at)):
+                # A premarket or prior-close snapshot must never fill the live-strength section.
+                # Dated rotation research, if present, is handled independently below.
+                forecast = s.get("theme_rotation") or {}
+                if forecast:
+                    future.extend(rotation_lines(forecast))
+                continue
             if s.get("mode")=="premarket":
                 from us_premarket_context import lines as premarket_lines
                 prepared = premarket_lines(s)
                 observed = datetime.fromisoformat(s["checked_at"]).astimezone(ZoneInfo("America/New_York"))
                 if observed.date().isoformat()==session:
-                    current.extend(prepared[1:-1])
+                    premarket.extend(prepared[1:-1])
                     if prepared[0] not in market_notes:
                         market_notes.append(prepared[0])
             else:
                 compact=dict(s, dynamic_clusters=[], rows=[{k:v for k,v in r.items() if k not in {"issue","leaders"}}
-                             for r in s.get("rows",()) if r.get("name") and (r.get("return_pct") or 0)>0][:3])
-                if session is None or s.get("data_date")==session:
+                             for r in s.get("rows",()) if r.get("name") and (r.get("return_pct") or 0)>0
+                             and (theme_window != "regular" or majority_rising(r))][:3])
+                if not is_nxt and theme_window != "premarket" and (session is None or s.get("data_date")==session):
                     value=s.get("benchmark_return_pct")
                     if (isinstance(value,(int,float)) and not isinstance(value,bool)
                             and s.get("data_date")==session and s.get("benchmark_aligned",True)
@@ -150,12 +178,20 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
                         name="미국 지수" if market=="US" else "국내 지수"
                         market_notes.append(f"{name} {value:+.2f}% · 당일 기준")
                     block = format_theme_block(compact,market,limit=3)
-                    if block and s.get("sample_size"):
+                    if block and s.get("sample_size") and s.get("venue"):
                         block[0] = (f"{s.get('venue')} {s.get('checked_at','')[11:16]} · "
                                    f"KIS 감시 표본 {s['sample_size']}종목, 시장 전체 아님")
-                    current.extend(block)
+                    if compact["rows"]:
+                        current.extend(block)
                     seen.update(r["name"] for r in compact["rows"])
-                if (previous_session and s.get("data_date") == previous_session
+                if is_nxt and session and s.get("data_date") == session and s.get("intraday"):
+                    observed = datetime.fromisoformat(s["checked_at"]).astimezone(ZoneInfo("Asia/Seoul"))
+                    if observed.date().isoformat() == session and observed.hour == 8 and observed.minute < 50:
+                        block = format_theme_block(compact, market, limit=3)
+                        if compact["rows"] and block and s.get("sample_size"):
+                            premarket.extend([f"NXT {observed:%H:%M} · KIS 감시 표본 "
+                                              f"{s['sample_size']}종목, 시장 전체 아님", *block[1:]])
+                if ((theme_window != "premarket" or market == "US") and previous_session and s.get("data_date") == previous_session
                         and s.get("data_date") != session and s.get("mode") == "previous"):
                     ranked = sorted((r for r in s.get("rows", ()) if r.get("name")
                                      and (r.get("return_pct") or 0) > 0),
@@ -170,7 +206,8 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
                             future.append(line if s.get("data_date")==session else
                                           f"{line} · {s.get('data_date') or '기준일 미확인'} 자료")
             if s.get("data_date")==session:
-                future.extend(f"• {r['name']} · 감시 표본 내 거래대금 비중 {r['change']:+.0f}% · 동종 {r['peers']}종목 확인"
+                scope = "NXT 장전 " if is_nxt else ""
+                future.extend(f"• {r['name']} · {scope}감시 표본 내 거래대금 비중 {r['change']:+.0f}% · 동종 {r['peers']}종목 확인"
                               for r in s.get("futures",()) if r.get("name") not in seen)
             # Prefer today's qualified evidence; previous-session views keep their date.
             forecast=s.get("theme_rotation") or {}
@@ -188,6 +225,7 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
             ("① 자산 흐름·유리한 방향", [*(["투자에 유리한 자산", *asset] if asset else []),
                                          *(["시황 분석", *market_notes] if market_notes else [])]),
             (("② 오늘 강세 테마" if current else "② 직전 정규장 강세 테마"), current or previous),
+            ("② 프리장 강세테마", premarket),
             ("③ 차기 강세 테마 예측", future),
             ("④ 매수 신호", decision),
             ("⑤ 관찰 대상", observation),
@@ -198,7 +236,9 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
     return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
         ("① 자산 흐름·유리한 방향",["투자에 유리한 자산",*(asset or ["자산 시세 미확인"]),
           "시황 분석",*(market_notes or ["시황 자료 미확인"])],"자산 시세 미확인"),
-        ("② 오늘 강세 테마",current,"당일 기준 강세 자료 미확인"),
+        *([("② 오늘 강세 테마",current,"당일 기준 강세 자료 미확인")] if current or (
+            not premarket and theme_window != "premarket") else []),
+        *([("② 프리장 강세테마",premarket,"")] if premarket else []),
         ("③ 차기 강세 테마 예측",future,"추가 후보를 확인할 근거 부족"),
         ("④ 매수 신호",decision,"확정 신호 없음"),
         ("⑤ 관찰 대상",observation,"표시할 관찰 대상 없음"),
