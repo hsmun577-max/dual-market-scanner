@@ -50,7 +50,7 @@ def test_observation_consumes_only_independent_peers_and_can_never_promote_buy()
     assert row["peer_count"]==2 and row["volume_ratio"]==1.5 and row["buy_share"]>0.5
     assert out["outcomes"]=={"001111":"observe"}
     watch=k.named_watch_lines("KRX",{"001111":"no_confirmed_breakout"},{},{},{},{},set(),out["rows"])
-    assert len(watch)==2 and "하락장 돌파 전" in watch[0] and "지지 99원" in watch[1]
+    assert len(watch)==3 and "하락장 돌파 전" in watch[1] and "지지 99원" in watch[2]
     assert not k.named_watch_lines("KRX",{},{},{},{},{},{"001111"},out["rows"])
 
 

@@ -31,7 +31,7 @@ from event_impact_analysis import article_text, world_events, analyze_events, co
 from candidate_selection import (INVERSE_BENCHMARKS, instrument_rejection_reason, is_inverse,
                                  market_headwind_reason, meets_price_floor, rank_market_candidates)
 from theme_sectors import sector_section, theme_membership, theme_sector_snapshot
-from telegram_text import ordered_report, rest_note, split_telegram_text
+from telegram_text import ordered_report, rest_note, split_telegram_text, telegram_stock_payload
 from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
@@ -3718,7 +3718,8 @@ def named_watch_lines(market, decisions, audits, companies, catalysts, triggers,
             next_check = (f"지지 {bear['support']:,.0f}원 유지 · 기준 고점 {bear['pivot']:,.0f}원 전 "
                           f"기존 진입·손익비 조건 재확인")
         label = f"{name} ({ticker})" if name != ticker else ticker
-        watch.extend([f"• {label} · " + " · ".join([*basis, reason]), f"  매수 재판정: {next_check}"])
+        watch.extend([f"• {label}", "  관찰 이유: " + " · ".join([*basis, reason]),
+                      f"  매수 재판정: {next_check}"])
     return watch
 
 
@@ -3845,7 +3846,7 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
             try:
                 response = requests.post(
                     f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": chat_id, "text": parts[index]},
+                    json=telegram_stock_payload(chat_id, parts[index]),
                     timeout=(3, 7), allow_redirects=False,
                 )
                 status = response.status_code
@@ -3925,7 +3926,7 @@ def notify_exit(market, decisions, closes, token, chat_id, regime=None):
         try:
             response = requests.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": part},
+                json=telegram_stock_payload(chat_id, part),
                 timeout=10, allow_redirects=False,
             )
             if response.status_code != 200:
