@@ -17,7 +17,7 @@ on:
       requested_now:
         type: boolean
         default: false
-        description: Fresh KRX leaders or afternoon collection after a missed scheduled window
+        description: Fresh KRX regular-session collection after a missed scheduled window
       automatic_recovery:
         type: boolean
         default: false
@@ -122,9 +122,9 @@ jobs:
             context_args+=(--intraday-leaders)
           fi
           if [[ "$REQUESTED_NOW" == true ]]; then
-            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || ( "$SLOT" != KRX-leaders && "$SLOT" != KRX-afternoon ) ||
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || ( "$SLOT" != KRX && "$SLOT" != KRX-leaders && "$SLOT" != KRX-afternoon ) ||
                   "$SCANNER_AUTO_RECOVERY" == true || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-              echo 'Fresh recovery requires a first-attempt KRX leaders or afternoon dispatch' >&2
+              echo 'Fresh recovery requires a first-attempt KRX regular-session dispatch' >&2
               exit 1
             fi
             started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)

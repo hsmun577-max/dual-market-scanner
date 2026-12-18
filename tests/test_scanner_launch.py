@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pytest
 import yaml
 
-from scanner_launch import plan
+from scanner_launch import fresh_ready, plan
 
 
 @pytest.mark.parametrize(("window", "time"), [
@@ -47,7 +47,11 @@ def test_kr_backup_starts_stay_on_monday_after_utc_conversion():
     ("KRX-afternoon", "workflow_dispatch", "2", "false", 0, False),
     ("KRX-afternoon", "workflow_dispatch", "1", "true", 0, False),
     ("KRX-afternoon", "schedule", "1", "false", 0, False),
-    ("KRX", "workflow_dispatch", "1", "false", 0, False),
+    ("KRX", "workflow_dispatch", "1", "false", 0, True),
+    ("KRX", "workflow_dispatch", "1", "false", 1, False),
+    ("KRX", "workflow_dispatch", "2", "false", 0, False),
+    ("KRX", "workflow_dispatch", "1", "true", 0, False),
+    ("KRX", "schedule", "1", "false", 0, False),
     ("NXT", "workflow_dispatch", "1", "false", 0, False),
 ])
 def test_watchdog_fresh_payload_reaches_real_workflow_collector_step(
@@ -65,7 +69,7 @@ def test_watchdog_fresh_payload_reaches_real_workflow_collector_step(
     assert "env.SLOT == 'KRX-afternoon'" in step["env"]["AFTERNOON"]
     assert "env.SLOT == 'KRX-afternoon'" in step["env"]["CANDIDATE_SOURCE"]
     fake_bash_functions = """
-    gh() { echo 2026-12-17T04:35:00Z; }
+    gh() { printf '%s\n' "$CREATED"; }
     python() {
         if [[ "$1" == signal_context.py ]]; then return 1; fi
         printf '%s\\n' "$*" >> "$CALLS"
@@ -73,6 +77,12 @@ def test_watchdog_fresh_payload_reaches_real_workflow_collector_step(
         return 0
     }
     """
+    created = "2026-12-18T00:39:51Z" if slot == "KRX" else "2026-12-17T04:35:00Z"
+    if slot == "KRX":
+        submitted = datetime.fromisoformat(created)
+        assert payload == {"market": "KRX", "requested_now": True}
+        assert fresh_ready(slot, datetime.fromisoformat("2026-12-18T00:40:18+00:00"), submitted)
+        assert not fresh_ready(slot, datetime.fromisoformat("2026-12-18T02:00:01+00:00"), submitted)
     calls = tmp_path / "calls"
     result = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", fake_bash_functions + step["run"]],
@@ -82,14 +92,15 @@ def test_watchdog_fresh_payload_reaches_real_workflow_collector_step(
              "AFTERNOON": str(slot == "KRX-afternoon").lower(), "MARKET": "NXT" if slot == "NXT" else "KRX",
              "GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": attempt, "SCANNER_AUTO_RECOVERY": automatic,
              "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "SWING_RESEARCH_MODE": "",
-             "FRESH_RC": str(fresh_rc), "CALLS": str(calls)},
+             "FRESH_RC": str(fresh_rc), "CALLS": str(calls), "CREATED": created},
     )
     recorded = calls.read_text().splitlines() if calls.exists() else []
     if expected:
         suffix = " --afternoon" if slot == "KRX-afternoon" else ""
         assert result.returncode == 0, result.stderr
-        assert recorded == [f"scanner_launch.py {slot} fresh 2026-12-17T04:35:00Z",
-                            "-u kis_intraday.py KRX --intraday-leaders --requested-now" + suffix]
+        route = "" if slot == "KRX" else " --intraday-leaders"
+        assert recorded == [f"scanner_launch.py {slot} fresh {created}",
+                            f"-u kis_intraday.py KRX{route} --requested-now" + suffix]
     else:
         assert result.returncode != 0
         assert not any("kis_intraday.py" in call for call in recorded)
