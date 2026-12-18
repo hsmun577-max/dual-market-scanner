@@ -54,6 +54,7 @@ def test_intraday_send_has_reference_even_for_no_buy():
     assert message.startswith("① 자산 흐름")
     assert "🟡 국내 정규장 · 매수 조건 충족 없음" in message
     assert "오늘 강세 테마" in message and "반도체" in message
+    assert result["accepted_theme_sections"] == [{"section": "regular", "part": 1}]
 
 
 def test_bad_reference_cannot_block_an_alert():
@@ -108,6 +109,7 @@ def test_nxt_report_labels_archived_entertainment_sample_as_premarket():
     assert "② 프리장 강세테마" in message and "② 오늘 강세 테마" not in message
     assert "NXT 08:25" in message and "시장 전체 아님" in message
     assert "엔터·미디어" in message and "상승 3/3" in message
+    assert result["accepted_theme_sections"] == [{"section": "premarket", "part": 1}]
 
 
 def test_nxt_cannot_replace_regular_strength_or_leak_into_a_later_date():
@@ -139,3 +141,23 @@ def test_regular_strength_rejects_premarket_stale_and_narrow_positive_samples():
     assert "② 오늘 강세 테마" in got and "반도체" in got
     assert all(word not in got for word in (
         "프리장 강세테마", "엔터·미디어", "이른 표본", "종가 자료", "일부만 상승", "등락 표본수 없음"))
+
+
+def test_telegram_rejected_part_does_not_count_a_theme_section(tmp_path, monkeypatch):
+    import json
+    import pytest
+    monkeypatch.chdir(tmp_path)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (AT + timedelta(seconds=10)).astimezone(tz)
+
+    with patch.object(kis_intraday, "datetime", Clock),          patch.object(kis_intraday, "SENT_INTRADAY", set()),          patch.object(kis_intraday.requests, "post", return_value=Mock(status_code=200, json=lambda: {"ok": False})) as post:
+        with pytest.raises(RuntimeError):
+            kis_intraday.notify("KRX", [], AT, "test", "example", {}, themes=KR_THEME,
+                                counts={"no_confirmed_breakout": 3})
+    assert "② 오늘 강세 테마" in post.call_args.kwargs["json"]["text"]
+    record = json.loads((tmp_path / "KRX-delivery.json").read_text())
+    assert record["accepted_theme_sections"] == [] and record["parts_sent"] == 0
+    assert "반도체" not in str(record)

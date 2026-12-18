@@ -3817,6 +3817,9 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
         result.update(suppressed_by_gate=True, reason="no_verified_decision")
         return result
     parts = split_telegram_text(rendered(expired))
+    # Persist only accepted section identifiers; the body, positions and order
+    # levels do not belong in the downloadable delivery audit.
+    result["accepted_theme_sections"] = []
     index = 0
     while index < len(parts):
         retries = 0
@@ -3884,6 +3887,17 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
             detail = f"HTTP {status}" if failure.startswith("telegram_http_") else failure
             raise RuntimeError(f"Telegram 발송 실패 ({detail})") from None
         result["parts_sent"] += 1
+        theme_headers = {
+            "② 오늘 강세 테마": "regular",
+            "② 프리장 강세테마": "premarket",
+            "② 직전 정규장 강세 테마": "previous",
+        }
+        for line in parts[index].splitlines():
+            if section := theme_headers.get(line):
+                result["accepted_theme_sections"].append({
+                    "section": section,
+                    "part": result["parts_sent"],
+                })
         index += 1
         print(f"Telegram sent: {market} intraday candidates (part {result['parts_sent']})")
     SENT_INTRADAY.add(key)
