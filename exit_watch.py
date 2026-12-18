@@ -588,7 +588,7 @@ def import_intraday_watch(report, artifact_market, *, runner=None, now=None):
 
 
 def _send(lines, parts_limit=3800):
-    from telegram_text import split_telegram_text
+    from telegram_text import split_telegram_text, telegram_stock_payload
     import requests
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -598,7 +598,7 @@ def _send(lines, parts_limit=3800):
     sent = 0
     for part in split_telegram_text("\n".join(lines), limit=parts_limit):
         response = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                 json={"chat_id": chat_id, "text": part}, timeout=10)
+                                 json=telegram_stock_payload(chat_id, part), timeout=10)
         if response.status_code != 200:
             raise RuntimeError(f"Telegram returned HTTP {response.status_code}")
         sent += 1

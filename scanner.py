@@ -20,7 +20,7 @@ from candidate_selection import (INDEX_LABELS, INVERSE_BENCHMARKS, MARKET_INDEX_
                                  rank_market_candidates)
 from sector_flow import fetch_intraday_sectors, format_sector_header
 from theme_sectors import outside_basket_quotes, theme_lines, theme_sector_snapshot
-from telegram_text import ordered_report, rest_note, split_telegram_text
+from telegram_text import ordered_report, rest_note, split_telegram_text, telegram_stock_payload
 from research_asset import is_fund
 from company_forecast import build_company_forecast
 from delivery_policy import delivery_status
@@ -2218,7 +2218,7 @@ def send_telegram_summary(report, *, brief=False):
         try:
             response = requests.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": message},
+                json=telegram_stock_payload(chat_id, message),
                 timeout=10,
                 allow_redirects=False,
             )

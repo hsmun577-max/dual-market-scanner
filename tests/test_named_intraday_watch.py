@@ -18,7 +18,15 @@ def test_names_and_next_steps_sent_even_when_no_buys(monkeypatch, market, ticker
     r = k.notify(market, [], at, "test", "chat", counts={"no_confirmed_breakout":1},
                  watch_decisions={code:"no_confirmed_breakout"}, catalyst_watch=catalyst,
                  watch_audit={code:dict(slot_3_break=False, same_slot_volume=1.35,slot_3_volume_2x=False)})
-    msg = send.call_args.kwargs["json"]["text"]
+    payload = send.call_args.kwargs["json"]
+    msg = payload["text"]
+    encoded = msg.encode("utf-16-le")
+    bold = [encoded[2*e["offset"]:2*(e["offset"]+e["length"])].decode("utf-16-le")
+            for e in payload["entities"]]
+    assert len(bold) == 1
+    assert f"• {bold[0]}" in msg
+    if catalyst:
+        assert bold == ["예시 회사"]
     assert r["sent"] and not r["actionable_buys"]
     assert "⑤ 관찰 대상" in msg and ticker in msg
     assert "초반 고점 미돌파" in msg and "1.35배(기준 2배)" in msg
@@ -30,8 +38,8 @@ def test_names_and_next_steps_sent_even_when_no_buys(monkeypatch, market, ticker
 
 def test_unavailable_quote_is_not_a_strategy_rejection():
     lines=k.named_watch_lines("US-early", {"DNYSRBLX":"missing_quote"}, {}, {}, {}, {}, ())
-    assert "RBLX" in lines[0] and "호가 미확인" in lines[0]
-    assert "최신 매수·매도 호가" in lines[1]
+    assert "RBLX" in lines[0] and "호가 미확인" in lines[1]
+    assert "최신 매수·매도 호가" in lines[2]
 
 
 def test_absent_corrupt_or_unacknowledged_early_signal_never_blocks_late(tmp_path):

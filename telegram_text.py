@@ -9,6 +9,61 @@ them, and only a block longer than the whole limit is broken line by line.
 """
 
 
+import re
+
+
+# Match rendered instrument headings, not names mentioned in prose. Leave
+# ticker, strategy and price details unstyled. Ticker-only watch rows use the
+# second alternative.
+_INSTRUMENT_HEADING = re.compile(
+    r"^• (?:📌 \[오늘 계획·신호\] )?(?P<name>[^\n]+?) "
+    r"\((?:[A-Z0-9]{6}(?:\.K[SQ])?|[A-Z][A-Z0-9.-]{0,11})\)(?=$| *[·:])"
+)
+_TICKER_HEADING = re.compile(r"^• (?P<name>[0-9A-Z]{6}|[A-Z][A-Z0-9.-]{0,11})$")
+_ROTATION_NAMES = re.compile(r" · 거래량 동반: (?P<names>.+?)(?: / .+ 둔화)?$")
+_BUY_NAMES = re.compile(r"^📌 오늘 매수 계획·신호 \d+종목 · (?P<names>.+)$")
+
+
+def _utf16_units(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def telegram_stock_payload(chat_id, text):
+    """Bold stock names with Telegram-native entities, without parsing report text as markup.
+
+    Run after splitting so offsets are local to the actual sent part. Telegram
+    measures them in UTF-16 units (emoji before a name may take two).
+    """
+    entities = []
+    offset = 0
+    for raw in text.splitlines(keepends=True):
+        line = raw.rstrip("\r\n")
+        spans = []
+        rotation = _ROTATION_NAMES.search(line) if line.startswith("• ") else None
+        if not rotation:
+            heading = _INSTRUMENT_HEADING.match(line) or _TICKER_HEADING.match(line)
+            if heading:
+                spans.append(heading.span("name"))
+        summary = _BUY_NAMES.match(line)
+        names = rotation or summary
+        if names:
+            group = names["names"]
+            separator = ", " if rotation else " · "
+            start = names.start("names")
+            for name in group.split(separator):
+                if name.strip() and name != "종목명 미기록" and not re.fullmatch(r"외 \d+종목", name):
+                    spans.append((start, start + len(name)))
+                start += len(name) + len(separator)
+        for first, last in spans:
+            entities.append({"type": "bold", "offset": offset + _utf16_units(line[:first]),
+                             "length": _utf16_units(line[first:last])})
+        offset += _utf16_units(raw)
+    payload = {"chat_id": chat_id, "text": text}
+    if entities:
+        payload["entities"] = entities
+    return payload
+
+
 def rest_note(total, shown, label="건"):
     """'외 2건' — 잘린 목록이 조용히 사라지지 않게 알린다.
 
