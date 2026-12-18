@@ -27,3 +27,20 @@ def test_offsets_recomputed_for_each_message_part():
     chunks = split_telegram_text(body, limit=50)
     assert names(telegram_stock_payload("chat", chunks[-1])) == ["현대차"]
     assert "entities" not in telegram_stock_payload("chat", chunks[0])
+
+
+def test_preopen_send_includes_stock_entities(monkeypatch):
+    from unittest.mock import Mock
+
+    import scanner
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "chat")
+    monkeypatch.setattr(scanner, "delivery_status", lambda *a: (True, "test"))
+    monkeypatch.setattr(scanner, "brief_preopen_message",
+                        lambda *a: "⑤ 관찰 대상\n• 현대차 (005380)\n  관찰 이유: 진입 확인 전")
+    monkeypatch.setattr(scanner, "brief_preopen_plans", lambda *a: [])
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"ok": True}))
+    monkeypatch.setattr(scanner.requests, "post", post)
+    assert scanner.send_telegram_summary({}, brief=True)["sent"]
+    assert names(post.call_args.kwargs["json"]) == ["현대차"]

@@ -298,7 +298,7 @@ def test_replay_and_watch_use_the_recorded_catalyst_floor_not_legacy_two():
     audit = k.entry_gate_audit(bars,q,AT,100,"supported",volume_floor=1.6)
     result = k.named_watch_lines("KRX", {"005930":"no_confirmed_breakout"}, {"005930":audit},
                                {}, {}, {}, set())
-    assert "기준 1.6배" in result[0] and "1.6배" in result[1]
+    assert "기준 1.6배" in result[1] and "1.6배" in result[2]
 
 
 def test_nxt_pending_recovery_does_not_send_unverified_only_status(monkeypatch):
