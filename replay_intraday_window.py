@@ -3,12 +3,19 @@ import json
 import os
 import subprocess
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 
 WORKFLOWS = ("kis-intraday.yml", "kis-us-intraday.yml")
-ARTIFACT_NAME = "intraday-replay"
+BASE = "intraday-replay"
+ARTIFACTS = {
+    "kis-intraday.yml": {"KRX-leaders": BASE + "-leaders", "KRX-afternoon": BASE + "-afternoon",
+                         "KRX": BASE, "NXT": BASE},
+    "kis-us-intraday.yml": {"US-open": BASE, "US-early": BASE, "US-late": BASE},
+}
 
 
 def gh(*args):
@@ -16,70 +23,129 @@ def gh(*args):
     return result.stdout
 
 
+def read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def timestamp(value):
+    try:
+        at = datetime.fromisoformat(value)
+        return at if at.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def archive_attempt(workflow, run, metadata, folder):
+    title = (run.get("displayTitle") or "").split()
+    lanes = ARTIFACTS[workflow]
+    matches = [part for part in title if part in lanes]
+    if len(matches) != 1:
+        return {"status": "unknown_lane"}, None
+    lane = matches[0]
+    market = "KRX" if lane.startswith("KRX") else lane
+    attempt = {"lane": lane, "artifact": lanes[lane]}
+    artifacts = [a for a in metadata.get("artifacts", []) if a.get("name") == lanes[lane]]
+    available = [a for a in artifacts if a.get("expired") is False]
+    if len(available) != 1:
+        attempt["status"] = ("ambiguous_artifact" if available else "expired_artifact"
+                             if artifacts else "missing_artifact")
+        return attempt, None
+    try:
+        gh("run", "download", str(run["databaseId"]), "--name", lanes[lane], "--dir", str(folder))
+    except subprocess.CalledProcessError:
+        attempt["status"] = "artifact_download_failed"
+        return attempt, None
+    launch = read_json(folder / f"{lane}-launch-collect.json") or read_json(folder / f"{lane}-launch-prep.json")
+    decision = read_json(folder / f"{market}-decisions-replay.json")
+    at = timestamp(decision.get("signal_at"))
+    symbols = decision.get("symbols")
+    attempt["launch_reason"] = launch.get("reason")
+    attempt["telegram_sent"] = read_json(folder / f"{market}-delivery.json").get("sent")
+    if at is None or not isinstance(symbols, dict) or not symbols:
+        attempt["status"] = "skipped_collection" if launch.get("eligible") is False else "decision_missing"
+        return attempt, None
+    zone = ZoneInfo("America/New_York" if lane.startswith("US-") else "Asia/Seoul")
+    session = at.astimezone(zone).date().isoformat()
+    attempt.update(session=session, decision_at=at.isoformat(), decision_symbols=len(symbols))
+    if launch.get("session") not in {None, session}:
+        attempt["status"] = "session_mismatch"
+        return attempt, None
+    strategies = read_json(folder / f"{market}-replay.json").get(market)
+    if not isinstance(strategies, dict) or not strategies:
+        attempt["status"] = "decision_without_replay"
+        return attempt, None
+    attempt["status"] = "replay_available"
+    # One representation per intended lane/session. Fresh recovery can have a
+    # different actual sample time. Do not choose duplicates based on outcomes.
+    return attempt, ((session, lane), at, market, strategies)
+
+
 def aggregate(start: date, end: date):
     repository = os.environ["GITHUB_REPOSITORY"]
     totals = defaultdict(lambda: {"closed_trades": 0, "winning_trades": 0,
                                   "counts": defaultdict(int), "runs": set()})
-    runs_seen, artifacts_seen, issues = [], 0, []
+    runs_seen, chosen, issues = [], {}, []
     for workflow in WORKFLOWS:
-        runs = json.loads(gh("run", "list", "--workflow", workflow, "--branch", "main",
-                             "--limit", "100", "--json",
-                             "databaseId,createdAt,conclusion,displayTitle"))
-        for run in runs:
-            created = date.fromisoformat(run["createdAt"][:10])
-            if not start <= created <= end or run.get("conclusion") != "success":
+        feed = "repos/" + repository + "/actions/workflows/" + workflow + "/runs"
+        runs = json.loads(gh("api", "--paginate", "--slurp", "--method", "GET", feed,
+                             "-f", "branch=main", "-f", "per_page=100",
+                             "-f", f"created={start.isoformat()}..{end.isoformat()}"))
+        for run in (row for page in runs for row in page.get("workflow_runs", [])):
+            raw = run.get("created_at", "")
+            if not raw or not start <= date.fromisoformat(raw[:10]) <= end:
                 continue
-            run_id = str(run["databaseId"])
-            runs_seen.append({"run_id": run_id, "workflow": workflow,
-                              "created_at": run["createdAt"], "title": run.get("displayTitle")})
+            if run.get("status") != "completed":
+                continue
+            run_id = str(run["id"])
+            details = {"run_id": run_id, "workflow": workflow, "created_at": raw,
+                       "title": run.get("display_title"), "conclusion": run.get("conclusion")}
+            runs_seen.append(details)
             metadata = json.loads(gh("api", f"repos/{repository}/actions/runs/{run_id}/artifacts"))
-            artifact = next((item for item in metadata.get("artifacts", [])
-                             if item.get("name") == ARTIFACT_NAME and not item.get("expired")), None)
-            if artifact is None:
+            with TemporaryDirectory(prefix="intraday-replay-") as temp:
+                attempt, replay = archive_attempt(workflow, {"displayTitle": details["title"],
+                                                              "databaseId": run_id}, metadata, Path(temp))
+            details.update(attempt)
+            if replay is None:
+                if attempt["status"] != "skipped_collection":
+                    issues.append({"run_id": run_id, "error": attempt["status"]})
                 continue
-            folder = Path("replay-artifacts") / run_id
-            folder.mkdir(parents=True, exist_ok=True)
-            try:
-                gh("run", "download", run_id, "--name", ARTIFACT_NAME, "--dir", str(folder))
-            except subprocess.CalledProcessError as exc:
-                issues.append({"run_id": run_id, "error": "artifact_download_failed",
-                               "detail": (exc.stderr or "")[-300:]})
+            slot, at, market, strategies = replay
+            rank = (at, int(run_id))
+            if slot not in chosen or rank < chosen[slot][0]:
+                chosen[slot] = (rank, details, market, strategies)
+    exit_windows = set()
+    for slot, (_, details, market, strategies) in sorted(chosen.items()):
+        run_id = details["run_id"]
+        details["included"] = True
+        for strategy, metrics in strategies.items():
+            if not isinstance(metrics, dict):
                 continue
-            reports = list(folder.rglob("*-replay.json"))
-            if not reports:
-                issues.append({"run_id": run_id, "error": "replay_summary_missing"})
-                continue
-            artifacts_seen += 1
-            for path in reports:
-                try:
-                    document = json.loads(path.read_text(encoding="utf-8-sig"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    issues.append({"run_id": run_id, "error": "invalid_replay_summary",
-                                   "detail": type(exc).__name__})
-                    continue
-                for market, strategies in document.items():
-                    if not isinstance(strategies, dict):
-                        continue
-                    for strategy, metrics in strategies.items():
-                        if not isinstance(metrics, dict):
-                            continue
-                        bucket = totals[(market, strategy)]
-                        bucket["runs"].add(run_id)
-                        bucket["closed_trades"] += int(metrics.get("closed_trades") or 0)
-                        bucket["winning_trades"] += int(metrics.get("winning_trades") or 0)
-                        for status, count in (metrics.get("counts") or {}).items():
-                            bucket["counts"][status] += int(count)
-                        mean = metrics.get("mean_net_return_pct")
-                        n = int(metrics.get("closed_trades") or 0)
-                        if isinstance(mean, (int, float)) and n:
-                            bucket.setdefault("weighted_return_sum", 0.0)
-                            bucket["weighted_return_sum"] += mean * n
+            bucket = totals[(market, details["lane"], strategy)]
+            bucket["runs"].add(run_id)
+            n = int(metrics.get("closed_trades") or 0)
+            if n:
+                exit_windows.add(slot)
+            bucket["closed_trades"] += n
+            bucket["winning_trades"] += int(metrics.get("winning_trades") or 0)
+            for status, count in (metrics.get("counts") or {}).items():
+                bucket["counts"][status] += int(count)
+            mean = metrics.get("mean_net_return_pct")
+            if isinstance(mean, (int, float)) and n:
+                bucket.setdefault("weighted_return_sum", 0.0)
+                bucket["weighted_return_sum"] += mean * n
+    for run in runs_seen:
+        if run["status"] == "replay_available" and not run.get("included"):
+            run["status"] = "duplicate_session_lane"
     results = []
-    for (market, strategy), bucket in sorted(totals.items()):
+    for (market, lane, strategy), bucket in sorted(totals.items()):
         n = bucket["closed_trades"]
         wins = bucket["winning_trades"]
         results.append({
-            "market": market, "strategy": strategy, "runs_with_samples": len(bucket["runs"]),
+            "market": market, "lane": lane, "strategy": strategy, "runs_with_samples": len(bucket["runs"]),
             "closed_trades": n, "winning_trades": wins, "losing_trades": n - wins,
             "win_rate_pct": round(100 * wins / n, 2) if n else None,
             "mean_net_return_pct": round(bucket.get("weighted_return_sum", 0.0) / n, 4) if n else None,
@@ -91,8 +157,13 @@ def aggregate(start: date, end: date):
                    "legacy +2% target/30-minute rule, policy entries by exit_policy.py's instrument stop "
                    "(−2% fund / −3% single stock), +6% take profit and surge trailing exit; estimated fees "
                    "from each source replay."),
-        "scope": "Only successful intraday runs with a retained intraday-replay artifact; daily/preopen candidate alerts are not represented unless they produced a quote replay sample.",
-        "workflow_runs_found": len(runs_seen), "artifacts_with_replays": artifacts_seen,
+        "scope": ("Completed attempts in the UTC run-date range, separately counting decisions and exit replays. "
+                  "At most one replay per local session and intended lane, earliest measured decision first. "
+                  "Missing artifacts and Telegram failures are not trading results."),
+        "workflow_runs_found": len(runs_seen), "artifacts_with_replays": len(chosen),
+        "decision_attempts": sum("decision_symbols" in r and r["status"] != "session_mismatch" for r in runs_seen),
+        "skipped_collection_attempts": sum(r["status"] == "skipped_collection" for r in runs_seen),
+        "replay_windows_with_closed_trades": len(exit_windows),
         "runs": runs_seen, "results": results, "collection_issues": issues,
         "verdict": ("no_evaluated_trades" if not any(row["closed_trades"] for row in results)
                     else "measured_but_not_statistically_validated"),
@@ -126,6 +197,9 @@ def main():
             out.write(json.dumps({"period": result["period"], "scope": result["scope"],
                                   "workflow_runs_found": result["workflow_runs_found"],
                                   "artifacts_with_replays": result["artifacts_with_replays"],
+                                  "decision_attempts": result["decision_attempts"],
+                                  "skipped_collection_attempts": result["skipped_collection_attempts"],
+                                  "replay_windows_with_closed_trades": result["replay_windows_with_closed_trades"],
                                   "results": result["results"], "verdict": result["verdict"],
                                   "collection_issues": result["collection_issues"]},
                                  ensure_ascii=False, indent=2))
