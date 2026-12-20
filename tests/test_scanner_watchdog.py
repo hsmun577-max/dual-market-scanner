@@ -233,3 +233,55 @@ def test_proven_late_krx_run_can_be_replaced_but_only_before_fresh_cutoff():
     assert not missed_krx_collection(dict(row, run_attempt=2), jobs)
     jobs[0]["steps"][1]["conclusion"] = "success"
     assert fresh_regular_reason([row], title, now, target, proven_missed=probe) == "regular_attempt_already_exists"
+
+
+def test_fresh_regular_can_replace_only_explicit_launch_only_failures():
+    from scanner_watchdog import missed_krx_collection, missed_us_open_collection
+
+    for slot, collector_step, verify in (
+        (("kis-us-intraday.yml", "window", "US-open", "US premarket US-open",
+          datetime.fromisoformat("2026-12-17T09:30:00-05:00")),
+         "Collect premarket data and notify", missed_us_open_collection),
+        (("kis-intraday.yml", "market", "KRX", "Korea intraday KRX",
+          datetime.fromisoformat("2026-12-18T09:00:00+09:00")),
+         "Collect opening data and notify", missed_krx_collection),
+    ):
+        file, key, market, title, target = slot
+        at = target + timedelta(minutes=25)
+        row = dict(event="schedule", status="completed", conclusion="failure", run_attempt=1,
+                   display_title=title, created_at=(target-timedelta(hours=2)).isoformat())
+        steps = [
+            dict(name="Audit scheduled launch before preparation", status="completed", conclusion="success"),
+            dict(name=collector_step, status="completed", conclusion="skipped"),
+            dict(name="Mark a missed trading window as unsuccessful", status="completed", conclusion="failure"),
+        ]
+        jobs = [dict(name="collect", status="completed", steps=steps)]
+        prior = [row]
+        send = Mock(return_value="accepted")
+        with patch("scanner_watchdog.today_slots", return_value=[slot]):
+            def check():
+                return audit(at, get_runs=lambda *a: prior, dispatch=send, enabled=True,
+                             missed_launch=lambda item: verify(item, jobs))[0]
+
+            assert check()["dispatch_run"] == "accepted"
+            send.assert_called_once_with(file, {key: market, "requested_now": True})
+            send.reset_mock()
+            for other in (
+                dict(row, status="in_progress"),
+                dict(row, event="workflow_dispatch", display_title=title+" [fresh regular session]"),
+                # The legacy green result is not proof of why collection skipped.
+                dict(row, conclusion="success"),
+                dict(row, run_attempt=2),
+            ):
+                prior[:] = [row, other]
+                assert check()["reason"] == "regular_attempt_already_exists"
+            prior[:] = [row]
+            for conclusion in ("success", "failure", "cancelled"):
+                steps[1]["conclusion"] = conclusion
+                assert check()["reason"] == "regular_attempt_already_exists"
+            steps[1]["conclusion"] = "skipped"
+            steps.pop()
+            assert check()["reason"] == "regular_attempt_already_exists"
+            assert not audit(target+timedelta(minutes=121), get_runs=lambda *a: prior,
+                             dispatch=send, enabled=True, missed_launch=lambda item: True)
+            send.assert_not_called()
