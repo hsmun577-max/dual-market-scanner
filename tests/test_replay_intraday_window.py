@@ -55,3 +55,47 @@ class WindowReplayTests(unittest.TestCase):
         self.assertEqual(output["replay_windows_with_closed_trades"], 1)
         self.assertEqual({row["lane"] for row in output["results"]},
                          {"KRX-leaders", "KRX-afternoon", "US-open"})
+
+    def test_blank_dates_roll_and_explicit_dates_must_be_paired(self):
+        today = date(2026, 12, 20)
+        self.assertEqual(replay.utc_run_dates(today, "", ""),
+                         (date(2026, 12, 7), today))
+        self.assertEqual(replay.utc_run_dates(today, "2026-11-06", "2026-11-20"),
+                         (date(2026, 11, 6), date(2026, 11, 20)))
+        with self.assertRaises(SystemExit):
+            replay.utc_run_dates(today, "", "2026-11-20")
+
+    def test_legacy_portfolio_of_artifacts_uses_per_archive_venue(self):
+        def fake_gh(*args):
+            if "--paginate" in args:
+                if any("kis-us-intraday.yml" in token for token in args):
+                    return '[{"workflow_runs":[]}]'
+                return json.dumps([{"workflow_runs": [
+                    {"id": key, "created_at": "2026-11-19T23:10:00Z", "status": "completed",
+                     "display_title": "Korea intraday Telegram"} for key in (1, 2, 3)]}])
+            if args[0] == "api":
+                key = int(args[1].split("/")[-2])
+                return json.dumps({"artifacts": [
+                    {"id": 10 * key, "name": replay.BASE, "expired": False},
+                    *([{"id": 11, "name": replay.BASE + "-leaders", "expired": False}] if key == 1 else [])
+                ]})
+            key, name, folder = int(args[2]), args[4], Path(args[-1])
+            market = "NXT" if key != 1 else "KRX"
+            (folder / f"{market}-decisions-replay.json").write_text(json.dumps(
+                {"signal_at": "2026-11-20T09:15:00+09:00", "symbols": {"X": "observed"}}))
+            (folder / f"{market}-replay.json").write_text(json.dumps(
+                {market: {"policy": {"closed_trades": 0}}}))
+            if key == 3:
+                (folder / "KRX-decisions-replay.json").touch()
+            return ""
+
+        with patch.dict("os.environ", {"GITHUB_REPOSITORY": "owner/repo"}), patch.object(replay, "gh", fake_gh):
+            output = replay.aggregate(date(2026, 11, 19), date(2026, 11, 20))
+        self.assertEqual(output["workflow_runs_found"], 3)
+        self.assertEqual(output["archive_records"], 4)
+        self.assertEqual(output["decision_attempts"], 3)
+        self.assertEqual(output["artifacts_with_replays"], 3)
+        self.assertEqual(output["replay_windows_with_closed_trades"], 0)
+        self.assertEqual({r["lane"] for r in output["results"]}, {"KRX", "KRX-leaders", "NXT"})
+        self.assertTrue(all(r["session"] == "2026-11-20" for r in output["runs"] if r.get("included")))
+        self.assertEqual(output["collection_issues"][0]["error"], "artifact_venue_mismatch")
