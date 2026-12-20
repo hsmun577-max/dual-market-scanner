@@ -4,14 +4,12 @@ on:
     inputs:
       start_date:
         description: First run date (UTC)
-        required: true
+        required: false
         type: string
-        default: '2026-11-06'
       end_date:
         description: Last run date (UTC)
-        required: true
+        required: false
         type: string
-        default: '2026-11-20'
   push:
     paths:
       - '.github/workflows/two-week-intraday-replay.yml'
@@ -29,8 +27,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          START_DATE: ${{ inputs.start_date || '2026-11-06' }}
-          END_DATE: ${{ inputs.end_date || '2026-11-20' }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
         run: python replay_intraday_window.py
       - uses: actions/upload-artifact@v4
         if: always()
