@@ -101,7 +101,7 @@ def decision(rows, title, now, target):
     return "recover_missing_or_failed_run"
 
 
-def missed_krx_collection(row, jobs):
+def missed_regular_collection(row, jobs, collector_step):
     """Only a scheduled first attempt explicitly marked late may be replaced."""
     if (row.get("event") != "schedule" or row.get("status") != "completed"
             or row.get("conclusion") != "failure" or row.get("run_attempt") != 1
@@ -116,8 +116,16 @@ def missed_krx_collection(row, jobs):
         return (len(matched) == 1 and matched[0].get("status") == "completed"
                 and matched[0].get("conclusion") == conclusion)
     return (verified("Audit scheduled launch before preparation", "success")
-            and verified("Collect opening data and notify", "skipped")
+            and verified(collector_step, "skipped")
             and verified("Mark a missed trading window as unsuccessful", "failure"))
+
+
+def missed_krx_collection(row, jobs):
+    return missed_regular_collection(row, jobs, "Collect opening data and notify")
+
+
+def missed_us_open_collection(row, jobs):
+    return missed_regular_collection(row, jobs, "Collect premarket data and notify")
 
 
 def fresh_regular_reason(rows, title, now, target, lookback=timedelta(hours=5), proven_missed=None):
@@ -137,7 +145,7 @@ def dispatch_inputs(file, key, market, fresh):
 
 
 
-def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_krx=None):
+def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_launch=None):
     cache = {}
     results=[]
     for file,key,market,title,target in today_slots(now):
@@ -158,7 +166,7 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_krx=None):
             if file not in cache:
                 cache[file]=get_runs(file,now-timedelta(hours=7))
             if fresh:
-                probe = missed_krx if file == FILES[0] and market in {"KRX-leaders", "KRX-afternoon"} else None
+                probe = missed_launch if file in FRESH_FILES and market in FRESH_MARKETS else None
                 row["reason"]=fresh_regular_reason(cache[file],title,now,target,lookback,probe)
                 if market == "KRX-leaders" and any(
                     prior.get("status") in ACTIVE | {"queued", "pending"}
@@ -220,7 +228,9 @@ def client(repo, token):
                 return False
             payload = r.json()
             jobs = payload.get("jobs")
-            return isinstance(jobs, list) and payload.get("total_count") == len(jobs) and missed_krx_collection(row, jobs)
+            title = " ".join((row.get("display_title") or "").split())
+            validate = missed_us_open_collection if title == "US premarket US-open" else missed_krx_collection
+            return isinstance(jobs, list) and payload.get("total_count") == len(jobs) and validate(row, jobs)
         except (requests.RequestException, ValueError, AttributeError, TypeError):
             return False
     return get,dispatch,missed
@@ -232,7 +242,7 @@ def main():
     args=p.parse_args()
     get,dispatch,missed=client(os.environ["GITHUB_REPOSITORY"],os.environ["GH_TOKEN"])
     results=audit(datetime.now(timezone.utc),get_runs=get,dispatch=dispatch,enabled=not args.dry_run,
-                  clock=lambda: datetime.now(timezone.utc), missed_krx=missed)
+                  clock=lambda: datetime.now(timezone.utc), missed_launch=missed)
     result={"checked_at":datetime.now(timezone.utc).isoformat(),"dry_run":args.dry_run,"results":results}
     Path("scanner-watchdog.json").write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result),flush=True)
