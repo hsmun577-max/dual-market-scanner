@@ -2135,11 +2135,8 @@ def brief_preopen_message(report, market=None):
         lines.append(rest_note(len(plans), 5, "종목"))
     exit_lines = list(report.get("exit_watch_lines") or [])
     if "exit_watch_evaluated" in report:
-        from exit_watch import format_block
-        from telegram_holdings import SIGNAL_ASSUMPTION
-        rows = [r for r in report["exit_watch_evaluated"]
-                if r.get("entry_assumption")==SIGNAL_ASSUMPTION and not r.get("provisional")]
-        exit_lines = format_block(rows)
+        from exit_watch import brief_rows, format_block
+        exit_lines = format_block(brief_rows(report["exit_watch_evaluated"]))
         if not exit_lines and report.get("exit_watch_reference_loaded"):
             exit_lines = ["불러온 기록에 보유·매도 신호 없음 · 실제 체결 아님"]
     observations = domestic_observation_lines(report) if market != "US" else []
@@ -2209,6 +2206,10 @@ def send_telegram_summary(report, *, brief=False):
             result.update(suppressed_by_gate=True, reason="no_verified_content")
             return result
     messages = split_telegram_text(message)
+    accepted_parts = []
+    exit_rows = (report.get("exit_watch_evaluated") or []) if brief else []
+    if exit_rows:
+        from exit_watch import accepted_brief_exit_keys
     for message in messages:
         allowed,reason=delivery_status(os.getenv('DELIVERY_MARKET'),datetime.now(timezone.utc))
         if not allowed:
@@ -2230,6 +2231,9 @@ def send_telegram_summary(report, *, brief=False):
         except (requests.RequestException, ValueError):
             raise TelegramDeliveryError("Telegram request failed or returned invalid JSON", result) from None
         result["parts_sent"] += 1
+        if exit_rows:
+            accepted_parts.append(message)
+            result["accepted_exit_keys"] = accepted_brief_exit_keys(exit_rows, accepted_parts)
 
     result.update(sent=bool(messages), parts_sent=len(messages))
     if brief and result["sent"]:

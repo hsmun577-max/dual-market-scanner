@@ -273,8 +273,9 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
                 future.extend(rotation_lines(distinct))
         except (AttributeError,KeyError,TypeError,ValueError):
             continue
-    def clean(lines):
-        return list(dict.fromkeys(x for x in lines if isinstance(x,str) and x.strip()))
+    def clean(lines, *, dedupe=True):
+        valid = [x for x in lines if isinstance(x, str) and x.strip()]
+        return list(dict.fromkeys(valid)) if dedupe else valid
     if concise_gaps:
         sections = (
             ("① 자산 흐름·유리한 방향", [*(["투자에 유리한 자산", *asset] if asset else []),
@@ -286,7 +287,8 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
             ("⑤ 관찰 대상", observation),
             ("⑥ 보유/매도 종목 · 스캐너 추적", positions),
         )
-        blocks = [(label, clean(body)) for label, body in sections]
+        # Two symbols can legitimately share an identical price/date detail line.
+        blocks = [(label, clean(body, dedupe=body is not positions)) for label, body in sections]
         return "\n\n".join("\n".join([label, *body]) for label, body in blocks if body)
     return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
         ("① 자산 흐름·유리한 방향",["투자에 유리한 자산",*(asset or ["자산 시세 미확인"]),
