@@ -179,7 +179,8 @@ def replay(row, fee_bps, *, strict=False, use_support_stop=False, exit_mode="fix
         low = bars[2]["low"]
         if not math.isfinite(low) or not 0 < low <= bars[2]["close"]:
             raise ValueError("Invalid breakout candle low")
-        stop = protective_stop(dict(enumerate(bars)), limit, quote["bid"], row["market"].startswith("US-"))
+        stop = protective_stop(dict(enumerate(bars)), limit, quote["bid"], row["market"].startswith("US-"),
+                               policy.stop_pct)
         if stop is None:
             return {"status": "invalid_support_stop"}
 
