@@ -223,12 +223,16 @@ def main():
             delivery.update(getattr(exc,'delivery',{}))
             delivery.update(reason='telegram_acceptance_unconfirmed',error_type=type(exc).__name__)
         if delivery.get('sent'):
-            import exit_watch
             state=report.setdefault('exit_watch_state',dict(positions=[],sent_exits={}))
             state['plan_delivered']=bool(delivery.get('shown_plan_symbols'))
             if 'shown_plan_symbols' in delivery:
                 state['shown_plan_symbols']=delivery['shown_plan_symbols']
-            exit_watch.confirm_exit_notices(state,report.get('exit_watch_evaluated') or [])
+        if delivery.get('accepted_exit_keys'):
+            import exit_watch
+            state=report.setdefault('exit_watch_state',dict(positions=[],sent_exits={}))
+            accepted=set(delivery['accepted_exit_keys'])
+            exit_watch.confirm_exit_notices(state, [row for row in report.get('exit_watch_evaluated') or []
+                                                    if exit_watch.position_key(row) in accepted])
     if args.market == "KRX":
         from kr_watch_handoff import compact
         dump("kr-watch-handoff.json", compact(report, window["session_date"], previous_session,

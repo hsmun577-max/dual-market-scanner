@@ -21,6 +21,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
+from functools import lru_cache
 import json
 import math
 import os
@@ -31,14 +32,12 @@ from zoneinfo import ZoneInfo
 
 from exit_policy import FUND_STOP_PCT, ExitTracker, exit_policy_for, exit_contract_for
 from rebound_track import TRACKS as REBOUND_STRATEGIES
-from theme_sectors import session_progress
 import today_buy
 
 KST = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
 # 사용자의 보유 기간: 다섯 거래일이 지나면 목표·손절에 닿지 않았어도 그날 종가로 정리한다.
 HOLD_SESSIONS = 5
-SESSION_CLOSE = {"KR": time(15, 30), "US": time(16, 0)}
 # 일봉 감시에서 '단기 급등' 창: 한 세션 안의 급등을 그 세션 종가에서 판정한다.
 DAILY_SURGE_WINDOW = timedelta(hours=8)
 HEADING = "[보유·매도 감시] · 체결 미확인 · 계획 진입가 가정"
@@ -141,6 +140,29 @@ def _baseline_volume(frame, entry_session):
     return sum(sample) / len(sample) if sample else None
 
 
+@lru_cache(maxsize=512)
+def regular_session_bounds(market, day):
+    """Exact exchange-local session, including early closes and holidays."""
+    if market not in {"KR", "US"}:
+        return None
+    import exchange_calendars as calendars
+    cal = calendars.get_calendar("XKRX" if market == "KR" else "XNYS")
+    zone = KST if market == "KR" else NY
+    try:
+        if cal.is_session(day.isoformat()):
+            # KRX 2026-11-05 notice: CSAT equities/ETFs open and close one hour later.
+            # The XKRX library still supplies the ordinary clock for this session.
+            if market == "KR" and day.isoformat() == "2026-11-19":
+                return (datetime.combine(day, time(10), zone),
+                        datetime.combine(day, time(16, 30), zone))
+            return (cal.session_open(day.isoformat()).to_pydatetime().astimezone(zone),
+                    cal.session_close(day.isoformat()).to_pydatetime().astimezone(zone))
+    except ValueError:
+        # An out-of-range date does not prove a completed bar.
+        pass
+    return None
+
+
 def evaluate_position(position, frame, now=None):
     """계획 세션 이후 일봉으로 지금 상태(보유/청산)를 낸다.
 
@@ -153,8 +175,6 @@ def evaluate_position(position, frame, now=None):
     policy = _policy_for(position)
     time_only = (position.get('exit_contract') or {}).get('mode') == 'time_only'
     hold_sessions = (position.get('exit_contract') or {}).get('hold_sessions', HOLD_SESSIONS)
-    close_time = SESSION_CLOSE.get("KR" if str(position.get("market")) == "KR" else "US",
-                                   time(15, 30))
     zone = KST if str(position.get("market")) == "KR" else NY
     result = dict(symbol=position.get("symbol"), name=position.get("name"),
                   market=position.get("market"), strategy=position.get("strategy"),
@@ -169,36 +189,40 @@ def evaluate_position(position, frame, now=None):
                   price_basis='daily_ohlc_assumption', intrabar_sequence_verified=False)
     if time_only:
         result.update(stop_pct=None, take_profit_pct=None, stop_price=None, target_price=None)
-    if entry_session is None or frame is None or getattr(frame, "empty", True):
+    if now.utcoffset() is None or entry_session is None or frame is None or getattr(frame, "empty", True):
         return result
     bars = []
     for stamp, row in frame.iterrows():
         day = _day(stamp)
         if day is None or day < entry_session or day > now.astimezone(zone).date():
             continue
+        bounds = regular_session_bounds(position.get("market"), day)
+        if bounds is None or now < bounds[0]:
+            continue
+        opens, closes = bounds
         closing = _number(row.get("Close"))
         if closing is None or closing <= 0:
             continue
         if day == entry_session and position.get("entry_at"):
             # Entry was after (or near) the opening bell. Today's daily extremes/volume
             # can predate it; retain only the session's closing observation, once closed.
-            if datetime.combine(day, close_time, tzinfo=zone) <= now:
-                bars.append((day, closing, None, None, None, None))
+            if closes <= now:
+                bars.append((day, opens, closes, closing, None, None, None, None))
         else:
-            bars.append((day, closing, _number(row.get("High")), _number(row.get("Low")),
+            bars.append((day, opens, closes, closing, _number(row.get("High")), _number(row.get("Low")),
                          _number(row.get("Volume")), _number(row.get('Open'))))
     bars.sort(key=lambda item: item[0])
     if not bars:
         return result
     entry_at = datetime.fromisoformat(position["entry_at"]) if position.get("entry_at") else None
     tracker = ExitTracker(position["entry"], policy,
-                          entry_at=entry_at or datetime.combine(bars[0][0], time(9, 30) if zone is NY
-                                                               else time(9, 0), tzinfo=zone),
+                          entry_at=entry_at or bars[0][1],
                           baseline_volume=_baseline_volume(frame, entry_session))
     decision = None
     held = 0
-    for index, (day, closing, high, low, volume, opening) in enumerate(bars, 1):
-        at = datetime.combine(day, close_time, tzinfo=zone)
+    for index, (day, _, closes, closing, high, low, volume, opening) in enumerate(bars, 1):
+        at = min(closes, now)
+        incomplete = now < closes
         if time_only:
             decision = dict(action='hold', reason='time_hold', mode='time_only', at=at.isoformat())
         else:
@@ -209,28 +233,27 @@ def evaluate_position(position, frame, now=None):
         held = index
         if decision["action"] == "exit":
             break
-        if index >= hold_sessions and at <= now:
+        if index >= hold_sessions and not incomplete:
             # 만기: 목표에도 손절에도 닿지 않은 채 5거래일이 지나면 그 종가로 정리한다.
             decision = dict(decision, action="exit", reason="hold_period_end",
                             exit_price=closing, price=closing, at=at.isoformat(),
                             mode=decision.get("mode"), hold_rule_sessions=hold_sessions)
             break
     last = bars[-1]
-    result.update(sessions_held=held, current_price=last[1],
-                  current_return_pct=round((last[1] / position["entry"] - 1) * 100, 2))
+    result.update(sessions_held=held, current_price=last[3],
+                  current_return_pct=round((last[3] / position["entry"] - 1) * 100, 2))
     if decision is None:
         return result
     result["mode"] = decision.get("mode")
     result['bar_path_assumption'] = decision.get('bar_path_assumption')
     if decision["action"] == "exit":
-        price = _number(decision.get("exit_price")) or last[1]
+        price = _number(decision.get("exit_price")) or last[3]
         result.update(status="exited", exit_reason=decision.get("reason"),
                       exit_at=decision.get("at"), exit_price=price,
                       exit_return_pct=round((price / position["entry"] - 1) * 100, 2),
                       sessions_held=held)
         # 마지막 봉이 아직 끝나지 않은 오늘 봉이면 그 청산은 잠정이다(장중에 다시 오를 수 있다).
-        if (str(decision.get('at'))[:10] == now.astimezone(zone).date().isoformat()
-                and session_progress(now, position.get("market")) is not None):
+        if incomplete:
             result.update(provisional=True, exit_at=now.isoformat())
     else:
         result.update(status="open")
@@ -299,6 +322,40 @@ def confirm_exit_notices(state, rows, at=None):
     state["positions"] = [row for row in state["positions"] if position_key(row) not in confirmed]
 
 
+def brief_rows(rows):
+    from telegram_holdings import SIGNAL_ASSUMPTION
+    return [row for row in rows if row.get("entry_assumption") == SIGNAL_ASSUMPTION
+            and not row.get("provisional")]
+
+
+def exit_notice_lines(row):
+    market = row.get("market")
+    code = today_buy.code_for(row.get("symbol"), market)
+    reason = EXIT_REASON_LABELS.get(row.get("exit_reason"), "매도 조건 충족")
+    when = str(row.get("exit_at") or "")[:10][5:].replace("-", "/")
+    price = _price_text(row.get("exit_price"), market)
+    gain = row.get("exit_return_pct")
+    gain_text = f" · 가정 수익률 {gain:+.1f}%" if isinstance(gain, (int, float)) else ""
+    state = " · 장중 잠정" if row.get("provisional") else ""
+    return (f"• {row.get('name') or code} ({code}) · {reason}{state}",
+            f"  청산 기준 {price or '미확인'} ({when or '시각 미확인'}){gain_text}")
+
+
+def accepted_brief_exit_keys(rows, accepted_parts):
+    # Match both lines, including when an accepted Telegram part ended between them.
+    # The "today" badge is optional and does not change the row identity.
+    lines = [line.replace("• " + today_buy.BADGE + " ", "• ", 1)
+             for part in accepted_parts for line in part.splitlines()]
+    pairs = set(zip(lines, lines[1:]))
+    matches = {}
+    for row in brief_rows(rows):
+        key = position_key(row)
+        if key and row.get("status") == "exited":
+            matches.setdefault(exit_notice_lines(row), set()).add(key)
+    return sorted(next(iter(keys)) for pair, keys in matches.items()
+                  if len(keys) == 1 and pair in pairs)
+
+
 def format_block(rows, at=None, limit=5):
     """Never use the optional holding-list limit to hide a sell signal."""
     rows = [row for row in (rows or []) if row]
@@ -316,16 +373,7 @@ def format_block(rows, at=None, limit=5):
     if exits:
         lines.append(f"🔴 매도 신호 {len(exits)}건 · 체결 미확인")
         for row in exits:
-            market = row.get("market")
-            code = today_buy.code_for(row.get("symbol"), market)
-            reason = EXIT_REASON_LABELS.get(row.get("exit_reason"), "매도 조건 충족")
-            when = str(row.get("exit_at") or "")[:10][5:].replace("-", "/")
-            price = _price_text(row.get("exit_price"), market)
-            gain = row.get("exit_return_pct")
-            gain_text = f" · 가정 수익률 {gain:+.1f}%" if isinstance(gain, (int, float)) else ""
-            state = " · 장중 잠정" if row.get("provisional") else ""
-            lines.extend([f"• {row.get('name') or code} ({code}) · {reason}{state}",
-                          f"  청산 기준 {price or '미확인'} ({when or '시각 미확인'}){gain_text}"])
+            lines.extend(exit_notice_lines(row))
     if shown:
         summary = today_buy.summary_line(today_entries)
         if summary:

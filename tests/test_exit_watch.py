@@ -374,3 +374,40 @@ def test_only_after_success_and_only_shown_conditional_plans_are_carried_forward
     assert not exit_watch.tracked_positions(first, "KR")
     first["exit_watch_state"].update(plan_delivered=True, shown_plan_symbols=["005930.KS"])
     assert [row["symbol"] for row in exit_watch.tracked_positions(first, "KR").values()] == ["005930.KS"]
+
+
+def test_us_early_close_and_intraday_provisional_across_timezones():
+    from datetime import timezone
+
+    holding = position(symbol="AAPL", market="US", entry_session="2026-12-23")
+    prices = frame([10000.0, 9600.0], end="2026-12-24")
+    during = datetime(2026, 12, 24, 16, 15, tzinfo=timezone.utc)
+    for zone in (timezone.utc, exit_watch.KST, exit_watch.NY):
+        row = exit_watch.evaluate_position(holding, prices, during.astimezone(zone))
+        assert row["status"] == "exited" and row["provisional"]
+        assert datetime.fromisoformat(row["exit_at"]) == during
+
+    after = datetime(2026, 12, 24, 18, 5, tzinfo=timezone.utc)
+    account = dict(holding, entry_session="2026-12-24", entry_at="2026-12-24T10:30:00-05:00")
+    assert exit_watch.evaluate_position(account, prices, during)["status"] == "awaiting_session"
+    row = exit_watch.evaluate_position(account, prices, after)
+    assert row["status"] == "exited" and not row.get("provisional")
+    assert row["exit_at"] == "2026-12-24T13:00:00-05:00"
+
+    account = dict(holding, exit_contract=dict(mode="time_only", hold_sessions=2))
+    assert exit_watch.evaluate_position(account, prices, during)["status"] == "open"
+    row = exit_watch.evaluate_position(account, prices, after)
+    assert row["exit_reason"] == "hold_period_end" and row["exit_at"] == "2026-12-24T13:00:00-05:00"
+
+    holiday = frame([10000.0, 10000.0, 9000.0], end="2026-12-25")
+    row = exit_watch.evaluate_position(holding, holiday, after.replace(day=25))
+    assert row["status"] == "open" and row["sessions_held"] == 2
+
+
+def test_calendar_regular_close_and_delayed_kr_session():
+    from datetime import date, time
+
+    assert exit_watch.regular_session_bounds("US", date(2026, 12, 23))[1].time() == time(16)
+    assert exit_watch.regular_session_bounds("US", date(2026, 12, 25)) is None
+    assert [at.time() for at in exit_watch.regular_session_bounds("KR", date(2026, 11, 19))] == [
+        time(10), time(16, 30)]

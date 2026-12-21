@@ -44,3 +44,39 @@ def test_preopen_send_includes_stock_entities(monkeypatch):
     monkeypatch.setattr(scanner.requests, "post", post)
     assert scanner.send_telegram_summary({}, brief=True)["sent"]
     assert names(post.call_args.kwargs["json"]) == ["현대차"]
+
+
+def test_brief_exit_acknowledges_only_complete_rows_in_accepted_parts(monkeypatch):
+    from unittest.mock import Mock
+    import pytest
+    import exit_watch
+    import scanner
+    from telegram_holdings import SIGNAL_ASSUMPTION
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "chat")
+    monkeypatch.setattr(scanner, "delivery_status", lambda *a: (True, "test"))
+    base = dict(market="US", entry_session="2026-12-23", status="exited",
+                exit_at="2026-12-24T13:00:00-05:00", exit_reason="stop_loss", exit_price=97.0,
+                entry_assumption=SIGNAL_ASSUMPTION)
+    visible = dict(base, symbol="AAPL", name="Apple")
+    next_part = dict(base, symbol="MSFT", name="Microsoft")
+    hidden = dict(base, symbol="TSLA", name="Tesla", entry_assumption="plan_limit_not_confirmed_fill")
+    provisional = dict(base, symbol="AMZN", name="Amazon", provisional=True)
+    report = {"exit_watch_evaluated": [visible, next_part, hidden, provisional]}
+    rendering = scanner.brief_preopen_message(report, "US")
+    assert "Apple" in rendering and "Microsoft" in rendering
+    assert "Tesla" not in rendering and "Amazon" not in rendering
+    first, second = rendering.split("• Microsoft", 1)
+    next_title, next_detail = ("• Microsoft"+second).split("\n", 1)
+    monkeypatch.setattr(scanner, "split_telegram_text", lambda msg: [first.rstrip()+"\n"+next_title, next_detail])
+    post = Mock(side_effect=[Mock(status_code=200, json=lambda: {"ok": True}), Mock(status_code=500)])
+    monkeypatch.setattr(scanner.requests, "post", post)
+    with pytest.raises(scanner.TelegramDeliveryError) as err:
+        scanner.send_telegram_summary(report, brief=True)
+    assert err.value.delivery["parts_sent"] == 1
+    assert err.value.delivery["accepted_exit_keys"] == [exit_watch.position_key(visible)]
+
+    post.side_effect = [Mock(status_code=200, json=lambda: {"ok": True})] * 2
+    result = scanner.send_telegram_summary(report, brief=True)
+    assert result["accepted_exit_keys"] == [exit_watch.position_key(visible), exit_watch.position_key(next_part)]
