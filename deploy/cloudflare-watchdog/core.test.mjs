@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {decide, slotsFor, tick} from "./core.mjs";
+import {decide, scheduledMode, slotsFor, tick} from "./core.mjs";
 
 const when = s => Date.parse(s + "Z");
 const now = when("2026-12-13T22:35:00");
@@ -107,4 +107,33 @@ test("KS leaders retain a separate backup after daily collection", () => {
   const slots = slotsFor(actual, when("2026-12-14T00:33:00"));
   assert.ok(slots.some(r => r[2] === "KRX-leaders" && r[6] === when("2026-12-14T00:53:00")));
   assert.ok(!slots.some(r => r[2] === "KRX"));
+});
+
+test("old synthetic full-scan slot cannot dispatch, even in the internal live simulation", async () => {
+  const {env, calls, fetcher} = fake();
+  const stale = {...calendar, days: {"2026-12-13": [
+    ["scanner.yml", "mode", "scanner-15:40", "Dual Market Scanner", ...row.slice(4)],
+  ]}};
+  assert.equal((await tick(stale, env, {clock: () => now, fetcher})).results[0].reason,
+    "unsupported_external_lane");
+  assert.deepEqual(calls, []);
+});
+
+test("December 21 missed clocks and same-day positive controls", () => {
+  const actual = JSON.parse(readFileSync(new URL("calendar.generated.json", import.meta.url)));
+  const select = at => slotsFor(actual, when(at));
+  const morning = select("2026-12-20T22:54:35");
+  assert.ok(!morning.some(r => r[2] === "NXT"));
+  assert.ok(morning.some(r => r[0] === "kis-intraday.yml" && r[2] === "KRX"));
+  assert.ok(morning.some(r => r[0] === "preopen-delivery.yml" && r[2] === "KRX"));
+  assert.ok(select("2026-12-21T03:59:00").some(r => r[2] === "KRX-afternoon"));
+  assert.ok(!select("2026-12-21T05:23:58").some(r => r[2] === "KRX-afternoon"));
+  assert.ok(select("2026-12-21T08:44:47").some(r => r[2] === "US-early"));
+  assert.ok(Object.values(actual.days).flat().every(r => r[0] !== "scanner.yml"));
+});
+
+test("deployed entrypoint is audit or probe only", () => {
+  assert.equal(scheduledMode({}), "audit");
+  assert.equal(scheduledMode({MODE: "probe"}), "probe");
+  assert.throws(() => scheduledMode({MODE: "live"}), /external_live_cutover_disabled/);
 });

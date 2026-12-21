@@ -1,6 +1,17 @@
 const REPO = "hsmun577-max/dual-market-scanner";
 const BASE = `https://api.github.com/repos/${REPO}/actions/workflows/`;
 const HOUR = 3600000;
+const PREWINDOW_FIELDS = new Map([
+  ["kis-intraday.yml", "market"],
+  ["kis-us-intraday.yml", "window"],
+  ["preopen-delivery.yml", "market"],
+]);
+
+export function scheduledMode(env) {
+  const mode = env.MODE || "audit";
+  if (!["audit", "probe"].includes(mode)) throw new Error("external_live_cutover_disabled");
+  return mode;
+}
 const ACTIVE = new Set(["in_progress", "waiting", "requested"]);
 
 export function slotsFor(calendar, now) {
@@ -68,6 +79,11 @@ export async function tick(calendar, env, {clock = Date.now, fetcher = fetch, no
   for (const [file, field, window, title, target, , cutoff] of slotsFor(calendar, now)) {
     const record = {workflow: file, window, target, cutoff};
     result.results.push(record);
+    // Reject old or mismatched calendar rows before API calls or ledger claims.
+    if (PREWINDOW_FIELDS.get(file) !== field || !PREWINDOW_FIELDS.has(file)) {
+      record.reason = "unsupported_external_lane";
+      continue;
+    }
     try {
       if (!requests.has(file)) {
         const response = await request(file, "/runs?branch=main&per_page=50&created=" + encodeURIComponent(">=" + after));

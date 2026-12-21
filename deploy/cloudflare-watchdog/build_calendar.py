@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scanner_watchdog import CHECK_LEAD, QUEUE_AGE, WITHHOLD_AFTER, today_slots
+from scanner_watchdog import CHECK_LEAD, QUEUE_AGE, SCANNER_FILE, WITHHOLD_AFTER, today_slots
 
 
 def calendar(now, days):
@@ -18,6 +18,9 @@ def calendar(now, days):
         # The three samples cover both exchange-local dates touching a UTC day.
         for hour in (0, 12, 23):
             for workflow, field, market, title, target in today_slots(day.replace(hour=hour)):
+                # Full scans have no before-slot gate. Python owns their post-slot recovery.
+                if workflow == SCANNER_FILE:
+                    continue
                 target = target.astimezone(timezone.utc)
                 start_at, cutoff = target - CHECK_LEAD, target - WITHHOLD_AFTER
                 row = [workflow, field, market, title, int(target.timestamp() * 1000),
