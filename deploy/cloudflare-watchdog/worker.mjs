@@ -1,9 +1,10 @@
 import calendar from "./calendar.generated.json";
-import {tick} from "./core.mjs";
+import {scheduledMode, tick} from "./core.mjs";
 
 export default {
   async scheduled(controller, env) {
     try {
+      scheduledMode(env);
       const result = await tick(calendar, env, {nominal: controller.scheduledTime});
       console.log(JSON.stringify(result));
       if (result.results.some(row => row.error)) throw new Error("recovery_unverified");
