@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from candidate_selection import liquidity_rejection_reason
+from candidate_selection import (liquidity_rejection_reason, observation_liquidity_rejection_reason)
 from research_asset import is_fund
 import supply_flow
 
@@ -423,25 +423,29 @@ def is_aligned(values):
 def supply_lead_pool(report, market="KR"):
     """유동성·가격·상품 필터를 통과했지만 아직 정배열이 아닌 개별주.
 
-    차트 게이트의 안전 필터(``liquidity_rejection_reason``)를 그대로 쓰므로, 읽을 수 없는
-    값이 있는 종목은 여기 오지 않는다. 상품(ETF·인버스·레버리지)은 개별주의 수급이 아니고,
+    실제 매수용 유동성 검사는 그대로 유지한다. 국내 수급 관찰에만 평균 거래대금이
+    충족되면 전일 하루 거래대금 미달 종목을 후순위로 추가한다. 상품(ETF·인버스·레버리지)은 개별주의 수급이 아니고,
     검증에서도 ETF는 관찰 블록의 대상이 아니었다. 이미 매수 계획이 나간 종목(``preopen_signal``
     ``conditional_buy``)은 메시지 다른 자리에 있으므로 중복으로 싣지 않는다.
     """
-    rows = []
+    rows, quiet = [], []
     for row in (report or {}).get("results") or []:
         if not isinstance(row, dict) or row.get("market") != market:
             continue
         if is_fund(row):
             continue
-        if liquidity_rejection_reason(row, market):
+        reason = liquidity_rejection_reason(row, market)
+        if reason and (market != "KR" or observation_liquidity_rejection_reason(row, market)):
             continue
         if (row.get("preopen_signal") or {}).get("status") == "conditional_buy":
             continue
         if is_aligned(row.get("indicators")):
             continue
-        rows.append(row)
-    return rows
+        (quiet if reason else rows).append(row)
+    # Preserve existing research priority; only spend remaining budget on quiet
+    # prior sessions whose measured 20-day average still meets the 40억 floor.
+    return rows + sorted(quiet, key=lambda row: (
+        -row["indicators"]["average_turnover_20d"], row["symbol"]))
 
 
 def observe_supply(row, at, start, trend_fetcher=None, disclosure_fetcher=None):
@@ -485,7 +489,9 @@ def attach_supply_lead_watch(report, at=None, market="KR", trend_fetcher=None,
     pool = supply_lead_pool(report, market)
     start = window_start(moment, market)
     started = clock.monotonic()
+    quiet_count = sum(liquidity_rejection_reason(row, market) is not None for row in pool)
     summary = dict(market=market, considered=len(pool), read=0, qualified=0,
+                   prior_day_turnover_observation_only=quiet_count,
                    risk_excluded=0, unread=0, skipped=0, min_intensity_pct=MIN_SUPPLY_INTENSITY_PCT,
                    window_sessions=supply_flow.WINDOW_SESSIONS, source="Naver Finance deal trend",
                    observed_at=moment.isoformat(), window_start=start.isoformat())

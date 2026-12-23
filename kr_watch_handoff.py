@@ -11,7 +11,11 @@ from zoneinfo import ZoneInfo
 
 KST = ZoneInfo("Asia/Seoul")
 LISTING = re.compile(r"([0-9A-Z]{6})\.(?:KS|KQ)")
-NAME_CAP = 9  # Five pre-open movers and up to four dated, verified after-close events.
+LEGACY_NAME_CAP = 9  # Five pre-open movers and up to four verified after-close events.
+SUPPLY_CAP = 3  # Independent pre-rise observation lane; no trade qualification.
+THEME_CAP = 2  # Independently measured peer demand; no additional stream slots.
+NAME_CAP = LEGACY_NAME_CAP + SUPPLY_CAP + THEME_CAP
+LEAD_SOURCES = {"supply_lead", "supply_lead_quiet", "theme_lead"}
 RESERVE = 3
 STREAM_CAP = 18
 PROTECTED_RANK_HEAD = 12
@@ -23,6 +27,147 @@ def timestamp(value):
         return stamp if stamp.utcoffset() is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def supply_lead_rows(report, session, previous, at):
+    """Prior-session supply + compressed base: rank for fresh observation, never a buy.
+
+    Retain the existing measured supply threshold and liquidity policy. Unlike the
+    momentum screen, this lane does not require a volume spike or aligned averages.
+    Prefer absolute verified net buying among stabilized, liquid candidates rather
+    than ranking only by buying percentage. No future price or fixed ticker list.
+    """
+    from candidate_selection import (MIN_AVERAGE_TURNOVER, liquidity_rejection_reason,
+                                     observation_liquidity_rejection_reason)
+    from nonchart_evidence import MIN_SUPPLY_INTENSITY_PCT
+    from research_asset import is_fund
+    from supply_flow import number
+
+    watch = report.get("supply_lead_watch") or {}
+    observed = timestamp(report.get("supply_lead_watch_at"))
+    if (watch.get("market") != "KR" or not observed or observed > at
+            or not previous <= observed.astimezone(KST).date().isoformat() <= session):
+        return []
+    listings = {}
+    for row in report.get("results") or ():
+        symbol = row.get("symbol") or ""
+        if row.get("market") == "KR" and LISTING.fullmatch(symbol):
+            listings.setdefault(symbol[:6], []).append(row)
+    ranked = []
+    for item in watch.get("items") or ():
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("symbol") or ""
+        matches = listings.get(symbol[:6], ())
+        if len(matches) != 1 or matches[0]["symbol"] != symbol:
+            continue
+        row = matches[0]
+        v = row.get("indicators") or {}
+        base = v.get("swing_base") or {}
+        price, support, pivot = (number(x) for x in (v.get("price"), base.get("support"), base.get("pivot")))
+        intensity, net = number(item.get("intensity_pct")), number(item.get("net_value"))
+        catalyst = item.get("catalyst") or {}
+        published = timestamp(catalyst.get("published_at"))
+        verified_catalyst = (catalyst.get("kind") in {"contract", "license", "clinical", "buyback"}
+                             and published is not None and published <= observed
+                             and previous <= published.astimezone(KST).date().isoformat() <= session)
+        compressed = (v.get("obv_rising") is True and (number(v.get("relative_strength")) or 0) > 0
+                      and base.get("kind") == "compression" and None not in (price, support, pivot)
+                      and 0 < support <= price < pivot)
+        if (item.get("market") != "KR" or item.get("status") != "qualified"
+                or item.get("disclosure_status") != "measured" or item.get("risk")
+                or row.get("nonchart_risk") or is_fund(row)
+                or item.get("reference_session") != previous or item.get("last_session") != previous
+                or item.get("sessions") != 5 or (number(item.get("buy_days")) or 0) < 3
+                or intensity is None or intensity < MIN_SUPPLY_INTENSITY_PCT or net is None or net <= 0
+                or v.get("data_date") != previous or (number(v.get("average_turnover_20d")) or 0) < MIN_AVERAGE_TURNOVER["KR"]
+                or observation_liquidity_rejection_reason(row, "KR")
+                or v.get("breakdown") is not False or v.get("overheated") is not False
+                or not (compressed or verified_catalyst)):
+            continue
+        # A prior-day liquidity refusal remains a live refusal; recheck quotes and
+        # demand in shadow only when the name was discovered through this route.
+        source = "supply_lead_quiet" if liquidity_rejection_reason(row, "KR") else "supply_lead"
+        ranked.append((-net, -intensity, symbol, row.get("name") or symbol, source))
+    result = []
+    for _, _, symbol, name, source in sorted(ranked):
+        if any(r["symbol"] == symbol for r in result):
+            continue
+        result.append(dict(symbol=symbol, name=name, observed_at=observed.isoformat(), source=source))
+        if len(result) >= SUPPLY_CAP:
+            break
+    return result
+
+
+def theme_lead_rows(report, session, previous, at):
+    """Route the existing institution-confirmed theme research to live reassessment."""
+    from candidate_selection import liquidity_rejection_reason
+    from research_asset import is_fund
+    from supply_flow import number
+
+    observed = timestamp(report.get("company_analysis_at"))
+    if (not observed or observed > at or
+            not previous <= observed.astimezone(KST).date().isoformat() <= session):
+        return []
+    rows = {}
+    for row in report.get("results") or ():
+        symbol = row.get("symbol") or ""
+        if row.get("market") == "KR" and LISTING.fullmatch(symbol):
+            rows.setdefault(symbol[:6], []).append(row)
+    ranked = []
+    for item in (report.get("theme_research_priority") or {}).get("KR", ()):
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("symbol") or ""
+        matches = rows.get(symbol[:6], ())
+        if len(matches) != 1 or matches[0]["symbol"] != symbol:
+            continue
+        row = matches[0]
+        v = row.get("indicators") or {}
+        strength = number(v.get("relative_strength"))
+        turnover = number(v.get("average_turnover_20d"))
+        if (item.get("market") != "KR" or item.get("session") != previous
+                or item.get("institutional_buy") is not True or not item.get("buying_peers")
+                or (number(item.get("outperformers")) or 0) < 3
+                or (number(item.get("turnover_multiple")) or 0) <= 1
+                or (number(item.get("market_excess_pct")) or 0) <= 0
+                or v.get("data_date") != previous or row.get("nonchart_risk")
+                or is_fund(row) or liquidity_rejection_reason(row, "KR")
+                or turnover is None or strength is None or strength <= 0
+                or v.get("breakdown") is not False or v.get("overheated") is not False):
+            continue
+        ranked.append((-strength, -turnover, symbol, row.get("name") or symbol))
+    result = []
+    for _, _, symbol, name in sorted(ranked):
+        if any(item["symbol"] == symbol for item in result):
+            continue
+        result.append(dict(symbol=symbol, name=name, source="theme_lead", observed_at=observed.isoformat()))
+        if len(result) >= THEME_CAP:
+            break
+    return result
+
+
+def quiet_lead_recheck(gates, *, subscribed=True):
+    """Report measured live inputs separately from buying eligibility."""
+    if not subscribed:
+        return "subscription_failed"
+    if not gates.get("complete_bars"):
+        return "missing_bars"
+    if not gates.get("quote_age_ok"):
+        return "stale_quote" if gates.get("spread_ok") is not None else "missing_quote"
+    if gates.get("spread_ok") is not True:
+        return "wide_spread"
+    if not gates.get("same_slot_baseline"):
+        return "historical_volume_unverified"
+    return "observed"
+
+
+def supply_lead_lines(snapshot):
+    rows = [r for r in (snapshot or {}).get("rows") or () if r.get("source") in LEAD_SOURCES]
+    return (["[상승 전 수급 선행 재판정] · 매수 신호 아님"] +
+            [f"• {r['name']} ({r['symbol'][:6]}) · "
+             + ("업종 동반 기관매수" if r["source"] == "theme_lead" else "외인·기관 선행 수급")
+             + ", 장중 가격·수급 재판정 (매수 아님)" for r in rows]) if rows else []
 
 
 def compact(report, session, previous, at, *, include_preopen=True):
@@ -53,8 +198,14 @@ def compact(report, session, previous, at, *, include_preopen=True):
             continue
         rows.setdefault(code, dict(symbol=next(iter(symbols)), name=str(name or code)[:80],
                                    observed_at=observed.isoformat(), source=source))
-    return dict(session=session, previous=previous, generated_at=at.isoformat(),
-                rows=list(rows.values())[:NAME_CAP])
+    retained = list(rows.values())[:LEGACY_NAME_CAP]
+    known = {row["symbol"] for row in retained}
+    retained.extend(row for row in supply_lead_rows(report, session, previous, at)
+                    if row["symbol"] not in known)
+    known = {row["symbol"] for row in retained}
+    retained.extend(row for row in theme_lead_rows(report, session, previous, at)
+                    if row["symbol"] not in known)
+    return dict(session=session, previous=previous, generated_at=at.isoformat(), rows=retained)
 
 
 def validated(snapshot, session, previous, at):
@@ -73,13 +224,25 @@ def validated(snapshot, session, previous, at):
             return None
         seen = timestamp(row.get("observed_at"))
         kind = row.get("source")
-        if not seen or seen > generated or kind not in {"preopen", "after_close"}:
+        if not seen or seen > generated or kind not in {"preopen", "after_close"} | LEAD_SOURCES:
             return None
         day = seen.astimezone(KST).date().isoformat()
-        if (kind == "preopen" and day != session) or (kind == "after_close" and not previous <= day <= session):
+        if (kind == "preopen" and day != session) or (kind in {"after_close"} | LEAD_SOURCES and not previous <= day <= session):
             return None
         checked.append(dict(symbol=row["symbol"], name=str(row.get("name") or row["symbol"][:6])[:80], source=kind))
     return checked
+
+
+def add_local_backup(handoff, base, session, previous, at):
+    """Merge a previously downloaded report without remote calls or future observations."""
+    if not isinstance(base, dict):
+        return list(handoff), False
+    generated = timestamp(base.get("generated_at"))
+    if not generated or generated > at:
+        return list(handoff), False
+    backup = validated(compact(base, session, previous, at, include_preopen=False), session, previous, at)
+    known = {row["symbol"][:6] for row in handoff}
+    return [*handoff, *(row for row in backup or () if row["symbol"][:6] not in known)], bool(backup)
 
 
 def fetch(session, previous, at, budget=12):
@@ -242,8 +405,16 @@ def allocate(symbols, rows, protected=(), wave=0):
     locks = set(protected) | set(watch)
     missing = [code for code in watch if code not in old]
     shift = (wave * ((len(missing) + 2) // 3)) % len(missing) if missing else 0
+    ordered = missing[shift:] + missing[:shift]
+    # Guarantee a genuine early-supply observation slot when available without
+    # increasing the 18-stream or three replacement budgets. Preserve two slots
+    # for the existing watch lanes, and rotate within each via prior outcomes.
+    supply = [code for code in ordered if watch[code].get("source") in LEAD_SOURCES]
+    legacy = [code for code in ordered if watch[code].get("source") not in LEAD_SOURCES]
+    if supply:
+        ordered = supply[:1] + legacy[:RESERVE-1] + supply[1:] + legacy[RESERVE-1:]
     added = set()
-    for code in (missing[shift:] + missing[:shift])[:RESERVE]:
+    for code in ordered[:RESERVE]:
         if len(chosen) >= STREAM_CAP:
             displaced = next((s for s in reversed(chosen[PROTECTED_RANK_HEAD:]) if s not in locks), None)
             if displaced is None:

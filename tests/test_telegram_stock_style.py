@@ -67,8 +67,12 @@ def test_brief_exit_acknowledges_only_complete_rows_in_accepted_parts(monkeypatc
     rendering = scanner.brief_preopen_message(report, "US")
     assert "Apple" in rendering and "Microsoft" in rendering
     assert "Tesla" not in rendering and "Amazon" not in rendering
-    first, second = rendering.split("• Microsoft", 1)
-    next_title, next_detail = ("• Microsoft"+second).split("\n", 1)
+    # A signal from the current market date carries a pin/label before its name.
+    # Split at the complete rendered title, retaining the delivery acknowledgement assertions.
+    title = next(line for line in rendering.splitlines()
+                 if line.startswith("• ") and "Microsoft (MSFT)" in line)
+    first, second = rendering.split(title, 1)
+    next_title, next_detail = (title+second).split("\n", 1)
     monkeypatch.setattr(scanner, "split_telegram_text", lambda msg: [first.rstrip()+"\n"+next_title, next_detail])
     post = Mock(side_effect=[Mock(status_code=200, json=lambda: {"ok": True}), Mock(status_code=500)])
     monkeypatch.setattr(scanner.requests, "post", post)

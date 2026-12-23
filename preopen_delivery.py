@@ -215,6 +215,10 @@ def main():
     wait_until(target)
     allowed,reason=delivery_status(args.market,datetime.now(timezone.utc))
     os.environ['DELIVERY_MARKET']=args.market
+    if args.market == "KRX":
+        from kr_watch_handoff import compact
+        report["kr_watch_handoff"] = compact(report, window["session_date"], previous_session,
+                                             datetime.now(timezone.utc))
     delivery=dict(sent=False,parts_sent=0,suppressed_by_gate=not allowed,reason=reason)
     if allowed:
         try:
@@ -234,9 +238,7 @@ def main():
             exit_watch.confirm_exit_notices(state, [row for row in report.get('exit_watch_evaluated') or []
                                                     if exit_watch.position_key(row) in accepted])
     if args.market == "KRX":
-        from kr_watch_handoff import compact
-        dump("kr-watch-handoff.json", compact(report, window["session_date"], previous_session,
-                                               datetime.now(timezone.utc)))
+        dump("kr-watch-handoff.json", report["kr_watch_handoff"])
     # Persist state after Telegram acknowledgement, not just before the send attempt.
     dump('preopen-analysis.json',report,indent=None)
     result=dict(**window,checked_at=datetime.now(timezone.utc).isoformat(),

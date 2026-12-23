@@ -2075,10 +2075,11 @@ def domestic_observation_lines(report):
     from issuer_catalyst_discovery import filing_watch_lines
     from issuer_surge_watch import lines as issuer_surge_lines
     from trigger_watch import lines as trigger_lines, merge_watch_blocks
+    from kr_watch_handoff import supply_lead_lines
 
     session = (report.get('buy_evaluation_by_market') or {}).get('KR', {}).get('previous_session')
     return merge_watch_blocks(
-        trigger_lines(report, session), issuer_surge_lines(report.get('issuer_surge_watch')),
+        supply_lead_lines(report.get("kr_watch_handoff")), trigger_lines(report, session), issuer_surge_lines(report.get('issuer_surge_watch')),
         impulse_lines(report, session), impulse_lines(report, session, source=RECOVERY_SOURCE),
         ignition_lines(report, session), swing_lines(report, session), prebreak_lines(report, session),
         filing_watch_lines(report.get('results', ())),

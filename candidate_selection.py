@@ -149,6 +149,24 @@ def liquidity_rejection_reason(item, market):
     return None
 
 
+def observation_liquidity_rejection_reason(item, market):
+    """Observation research only: require measured average turnover, not yesterday's proxy.
+
+    Keep the legacy entry liquidity gate unchanged. A quiet prior day can justify
+    observing fresh demand, never a buy on its own.
+    """
+    reason = liquidity_rejection_reason(item, market)
+    if reason not in (None, "insufficient_liquidity"):
+        return reason
+    values = item["indicators"]
+    measured = values.get("average_turnover_20d")
+    if (isinstance(measured, bool) or not isinstance(measured, (int, float))
+            or not math.isfinite(measured) or measured < MIN_AVERAGE_TURNOVER[market]
+            or values["price"] <= 0 or values["volume"] <= 0):
+        return "insufficient_liquidity"
+    return None
+
+
 def market_headwind_reason(indicators, item=None):
     """Report the benchmark regime for diagnostics and inverse direction checks."""
     if item and is_inverse(item["symbol"], item.get("name"), item.get("asset_type")):

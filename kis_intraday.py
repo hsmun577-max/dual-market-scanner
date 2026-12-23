@@ -57,6 +57,7 @@ OBSERVATION_STATUSES = {
     issuer_surge_watch.SOURCE: "issuer_surge_observation_only",
     ignition_watch.SOURCE: "early_momentum_observation_only",
     trigger_watch.LEAD_SOURCE: "early_trigger_observation_only",
+    "supply_lead_quiet": "supply_lead_quiet_observation_only",
 }
 OBSERVATION_ONLY_SOURCES = frozenset(OBSERVATION_STATUSES)
 from tradable_signal import floor_order_price, support_stop_reason
@@ -361,6 +362,8 @@ def start_nxt_volume_history(symbols, opens, destination, *, venue="NXT", swing=
                     if swing:
                         total=historical_kr_slot_volume(client,symbol,sample,venue=venue,minutes=10)
                         volume=total/2 if total is not None else None
+                    elif venue == "KRX":
+                        volume=historical_kr_slot_volume(client,symbol,sample,venue=venue,minutes=5)
                     else:
                         volume=historical_nxt_slot_volume(client,symbol,sample)
                 except (ValueError, RuntimeError, requests.RequestException):
@@ -2521,12 +2524,27 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             coverage["market_timing"] = timing
         live_observations = {}
         if market == "KRX" and source == "stream":
+            from kr_watch_handoff import quiet_lead_recheck
+            quiet_checks = {}
+            for code in symbols:
+                if theme_observations.get(code, {}).get("source") != "supply_lead_quiet":
+                    continue
+                gate = coverage["entry_gates"][code]
+                check = quiet_lead_recheck(gate, subscribed=code not in rejected_set)
+                quiet_checks[code] = check
+                if check == "observed":
+                    live_observations[code] = dict(
+                        name=intraday_instrument(code,False,(companies or {}).get(code))["name"],
+                        tags=["전일 거래대금 미달·외인/기관 선행 수급 (관찰만)",
+                              f"동시간 거래량 {gate['same_slot_volume']:.2f}배"])
+            if quiet_checks:
+                coverage["supply_lead_recheck"] = quiet_checks
             for code, (name, prior) in (trigger_reference or {}).items():
                 if code in rejected_set or code in incomplete_tape or set(bars[code]) != OPENING_SLOTS:
                     continue
                 tags = trigger_watch.live_tags(bars[code], prior, (volume_baseline or {}).get(code))
                 if tags:
-                    live_observations[code] = dict(name=name, tags=tags)
+                    live_observations.setdefault(code, dict(name=name, tags=[]))["tags"].extend(tags)
             if live_observations:
                 coverage['trigger_observations'] = live_observations
         if market == "KRX" and source == "stream" and (prebreak_hours is not None or early_recoveries):
@@ -2778,6 +2796,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     trigger_observations=live_observations, entry_gates=coverage["entry_gates"],
                     swing_live_themes=coverage.get("swing_live_themes"),
                     catalyst_watch=coverage.get("catalyst_volume_watch"),
+                    supply_lead_recheck=coverage.get("supply_lead_recheck", {}),
                     bearish_watch=coverage.get("bearish_relative_watch"))
 
     def start_nxt_recovery():
@@ -3480,6 +3499,7 @@ NO_SIGNAL_REASONS = {
     "issuer_surge_observation_only": "새 호재·거래량 급증 관찰",
     "early_momentum_observation_only": "초기 상승 감시 · 매수 아님",
     "early_trigger_observation_only": "선행 조건 감시 · 매수 아님",
+    "supply_lead_quiet_observation_only": "전일 거래대금 미달 · 선행 수급 관찰만",
     "vwap_not_recovered": "거래량 가중평균가 회복 미확인",
     "first_pullback_not_supported": "첫 눌림 지지 미확인",
     "pullback_entry_not_confirmed": "눌림 뒤 재상승 미확인",
@@ -4268,32 +4288,37 @@ def main():
             print(f"{market} 스윙 별도 평가 {len(swing_pool)}종목 검토 · 감시 {len(symbols)}종목", flush=True)
         recheck = {}
         if market == "KRX":
-            from kr_watch_handoff import allocate, compact, fetch, fetch_progress, prioritize, validated
+            from kr_watch_handoff import add_local_backup, allocate, fetch, fetch_progress, prioritize
             if not args.intraday_leaders and not args.requested_now and os.getenv("GH_TOKEN"):
                 # Let the 08:50 report finish without waiting into the collection window.
                 ready = scheduled_open - timedelta(minutes=9)
                 sleep(max(0, (ready - datetime.now(local_zone)).total_seconds()))
             at = datetime.now(local_zone)
             previous = previous_session.isoformat()
-            if at <= scheduled_open - timedelta(minutes=2):
-                handoff_status, handoff = fetch(today, previous, at)
-                try:
-                    base = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8-sig"))
-                    backup = validated(compact(base, today, previous, at, include_preopen=False), today, previous, at)
-                    known = {row["symbol"][:6] for row in handoff}
-                    handoff.extend(row for row in backup or () if row["symbol"][:6] not in known)
-                except (OSError, AttributeError, TypeError, ValueError, KeyError):
-                    pass
-                progress = fetch_progress(today, at) if args.intraday_leaders and handoff else None
-                symbols, recheck = allocate(symbols, prioritize(handoff, progress), protected=set(economic_symbols) |
-                                            set(opening_strength) | {code for code, item in theme_observations.items()
-                                                                     if item.get("source") != "swing_research_only"},
-                                            wave=0 if progress is not None else (2 if args.afternoon else int(args.intraday_leaders)))
-                for code, item in recheck.items():
-                    if item["status"] != "not_assigned":
-                        KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
-            else:
-                handoff_status = "collection_preparation_deadline"
+            # If network preparation missed the optional handoff budget, the already
+            # restored local daily scan is still usable. Never start a late remote fetch.
+            remote_available = at <= scheduled_open - timedelta(minutes=2)
+            handoff_status, handoff = (fetch(today, previous, at) if remote_available
+                                       else ("collection_preparation_deadline", []))
+            try:
+                base = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8-sig"))
+                handoff, backup = add_local_backup(handoff, base, today, previous, at)
+                if backup and handoff_status != "preopen_handoff_loaded":
+                    handoff_status = "local_daily_handoff_loaded"
+            except (OSError, AttributeError, TypeError, ValueError, KeyError):
+                pass
+            progress = (fetch_progress(today, at) if remote_available and args.intraday_leaders and handoff else None)
+            symbols, recheck = allocate(symbols, prioritize(handoff, progress), protected=set(economic_symbols) |
+                                        set(opening_strength) | {code for code, item in theme_observations.items()
+                                                                 if item.get("source") != "swing_research_only"},
+                                        wave=0 if progress is not None else (2 if args.afternoon else int(args.intraday_leaders)))
+            for code, item in recheck.items():
+                if item["status"] != "not_assigned":
+                    KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
+                # Only newly reserved quiet-day names are observation-only;
+                # don't disable a name independently selected by an existing route.
+                if item["status"] == "reserved_for_recheck" and item["source"] == "supply_lead_quiet":
+                    theme_observations[code] = {"source": "supply_lead_quiet"}
             dump(Path("KRX-watch-recheck.json"), dict(session=today, scheduled_at=scheduled_open.isoformat(),
                                                      source_status=handoff_status, watch=recheck))
         bearish_pool = {}
@@ -4387,7 +4412,8 @@ def main():
                 dump(Path("KRX-watch-recheck.json"), dict(
                     session=today, scheduled_at=scheduled_open.isoformat(), decision_at=decision_at.isoformat(),
                     source_status=handoff_status, watch={
-                        code: dict(item, outcome=decided.get(code, "not_evaluated"))
+                        code: dict(item, outcome=(diagnostics.get("supply_lead_recheck") or {}).get(
+                            code, decided.get(code, "not_evaluated")))
                         for code, item in recheck.items()}))
             if market == "US-late":
                 candidates = filter_us_updates(candidates, today, snapshot)
@@ -4501,6 +4527,11 @@ def main():
                     **({"regular": True} if market == "US-open" else {}))
             else:
                 baseline = volume_baselines(history, entry_symbols, overseas, opens) if entry_symbols else {}
+            if market == "KRX":
+                quiet_codes = [code for code in symbols
+                               if theme_observations.get(code, {}).get("source") == "supply_lead_quiet"]
+                if quiet_codes:
+                    start_nxt_volume_history(quiet_codes, opens, baseline, venue="KRX")
             swing_volume = baseline
             catalyst_volume = {}
             if market in {"NXT","KRX"} and (entry_symbols or swing_pool or bearish_pool):
