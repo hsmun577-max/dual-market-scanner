@@ -68,7 +68,10 @@ def supply_lead_rows(report, session, previous, at):
         intensity, net = number(item.get("intensity_pct")), number(item.get("net_value"))
         catalyst = item.get("catalyst") or {}
         published = timestamp(catalyst.get("published_at"))
+        # An amendment title alone is not evidence of a fresh material increase.
+        # It may remain a watch item if independent compression/supply qualifies.
         verified_catalyst = (catalyst.get("kind") in {"contract", "license", "clinical", "buyback"}
+                             and "정정" not in str(catalyst.get("title") or "")
                              and published is not None and published <= observed
                              and previous <= published.astimezone(KST).date().isoformat() <= session)
         compressed = (v.get("obv_rising") is True and (number(v.get("relative_strength")) or 0) > 0

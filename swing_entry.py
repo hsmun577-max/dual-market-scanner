@@ -84,13 +84,80 @@ def universe(path, session, at):
                 or is_fund(r) or r.get("nonchart_risk") or v.get("data_date") != session
                 or not liquid(r,v)):
             continue
+        aligned_days = number(v.get("ma5_above_ma20_days"))
+        rising = v.get("obv_rising") is True and positive(v.get("relative_strength"))
+        base = v.get("swing_base") or v.get("prebreak_watch") or {}
+        crossing_base = (base.get("kind") == "compression" and v.get("ma20_cross_up") is True
+                         and positive(v.get("relative_strength")))
+        transition = ((rising or crossing_base) and not v.get("overheated") and not v.get("breakdown")
+                      and (v.get("ma20_cross_up") is True
+                           or (aligned_days is not None and 1 <= aligned_days <= 3)))
         universe[s[:6]] = dict(symbol=s, name=r.get("name") or s, price=v["price"],
                               themes=sorted(set(membership.get(s, ()))),
-                              setup=(v.get("swing_base") or v.get("prebreak_watch") or {}),
+                              setup=base,
                               rebound=v.get("rebound") is True,
+                              transition=transition, rising=rising,
+                              quiet=number(v.get("volume_ratio")) is not None and v["volume_ratio"] < 1.2,
+                              relative_strength=number(v.get("relative_strength")) or 0,
+                              extended=bool(v.get("overheated") or v.get("breakdown")),
                               catalyst=bool(r.get("issuer_catalyst_watch")),
-                              turnover=v.get("average_turnover_20d") or 0)
+                              turnover=v.get("average_turnover_20d") or 0,
+                              return_1d=number(v.get("return_1d")),
+                              market_return_1d=number(v.get("market_return_1d")),
+                              volume_ratio=number(v.get("volume_ratio")),
+                              aligned_market=v.get("market_ma20_date")==session and v.get("market_lag_sessions")==0,
+                              checked_at=r.get("data_checked_at"))
+    generated = stamp(report.get("generated_at"))
+    if generated and generated <= at:
+        point_in_time = {code:row for code,row in universe.items()
+                         if (checked := stamp(row.get("checked_at"))) is not None and checked <= at}
+        for code, evidence in peer_lead_lag(point_in_time).items():
+            universe[code]["peer_lead_lag"] = evidence
     return universe
+
+
+def peer_lead_lag(pool):
+    """Paper-inspired peer underreaction hypothesis (daily, observation only).
+
+    Chordia & Swaminathan (2000), JF 55:913-935: liquid portfolios led
+    lower-volume portfolios at daily/weekly horizons. These are theme
+    peers, not proven customer/supplier ties or a calibrated return model.
+    """
+    groups = {}
+    for code,row in pool.items():
+        if (not row.get("aligned_market") or not positive(row.get("turnover"))
+                or number(row.get("return_1d")) is None or number(row.get("market_return_1d")) is None
+                or not positive(row.get("volume_ratio"))):
+            continue
+        for name in row.get("themes", ()):
+            groups.setdefault(name, {})[code] = row
+    observations = {}
+    for name,members in groups.items():
+        if len(members) < 4:
+            continue
+        # Stable turnover rank, rather than choosing tomorrow's winner.
+        rank = sorted(members,key=lambda code:(-members[code]["turnover"],code))
+        leaders = rank[:max(2,len(rank)//3)]
+        excess = lambda row: row["return_1d"]-row["market_return_1d"]
+        excesses=[excess(members[code]) for code in leaders]
+        leader_excess = median(excesses)
+        if leader_excess <= 0 or sum(x>0 for x in excesses)*3 < len(leaders)*2:
+            continue
+        strict_leaders=all(excess(members[code])>0 and members[code]["volume_ratio"]>1 for code in leaders)
+        for code in rank[len(leaders):]:
+            row=members[code]
+            if (row.get("extended") or not (row.get("setup") or row.get("transition"))
+                    or excess(row)>=leader_excess):
+                continue
+            evidence=dict(theme=name,leaders=leaders,leader_excess=leader_excess,
+                          relative_gap=leader_excess-excess(row),volume_ratio=row["volume_ratio"],
+                          status="research_only",member_count=len(members),
+                          strict_volume=bool(strict_leaders and row["volume_ratio"]<1))
+            if (code not in observations or
+                    (evidence["strict_volume"], evidence["relative_gap"]) >
+                    (observations[code]["strict_volume"], observations[code]["relative_gap"])):
+                observations[code]=evidence
+    return observations
 
 
 def additions(pool, existing, capacity=18):
@@ -102,7 +169,7 @@ def additions(pool, existing, capacity=18):
         for theme in row["themes"]:
             group.setdefault(theme, set()).add(s)
     rank = lambda s: (-pool[s]["turnover"], s)
-    ideas = sorted((s for s, row in pool.items() if row["catalyst"] or row["setup"] or row.get("rebound")),
+    ideas = sorted((s for s, row in pool.items() if not row.get("extended") and (row["catalyst"] or row["setup"] or row.get("rebound") or row.get("transition"))),
                    key=lambda s: (s not in selected, not pool[s]["catalyst"], *rank(s)))
     for s in ideas:
         if len(selected) >= capacity:
@@ -122,17 +189,54 @@ def additions(pool, existing, capacity=18):
     return incoming
 
 
-def reserve_candidates(pool, existing, protected=(), *, reserve=3):
-    """Cover independent setups when normal lanes fill all slots; no risk-gate changes."""
+def discovery_routes(row):
+    """Explain all prospective routes without assuming an executable entry."""
+    if row.get("extended"):
+        return []
+    return [name for name, qualifies in (
+        ("catalyst", row.get("catalyst")),
+        ("quiet_compression", row.get("quiet") and row.get("rising")
+         and (row.get("setup") or {}).get("kind") == "compression"),
+        ("transition", row.get("transition")),
+        ("rebound", row.get("rebound")),
+        ("peer_lead_lag", row.get("peer_lead_lag")),
+        ("daily_structure", row.get("setup")),
+    ) if qualifies]
+
+
+def discovery_audit(pool, assigned):
+    """Retain candidates beyond the stream cap so unassigned never means rejected."""
+    assigned = set(assigned)
+    return {code: dict(name=row.get("name", code), routes=routes,
+                       status="assigned" if code in assigned else "not_assigned",
+                       peer_lead_lag=row.get("peer_lead_lag"))
+            for code, row in sorted(pool.items())
+            if (routes := discovery_routes(row))}
+
+
+def reserve_candidates(pool, existing, protected=(), *, reserve=3, wave=0):
+    """Reserve separate discovery routes within the existing cap; never qualify a buy."""
     selected = list(dict.fromkeys(existing))
     protected = set(protected)
-    ranked = sorted((s for s, row in pool.items() if s not in selected
-                     and (row["catalyst"] or row["setup"] or row.get("rebound"))),
-                    key=lambda s: (not pool[s]["catalyst"], not bool(pool[s]["setup"]),
-                                   -pool[s]["turnover"], s))
-    # Prefer replacing observation names or weaker legacy ranks, not approved peer/file lanes.
     available = [s for s in reversed(selected) if s not in protected]
-    new = ranked[:min(reserve, len(available))]
+    capacity = min(reserve, len(available))
+    eligible = {s:r for s,r in pool.items() if s not in selected and not r.get("extended")
+                and (r["catalyst"] or r["setup"] or r.get("rebound") or r.get("transition"))}
+    ranked = sorted(eligible, key=lambda s: (not pool[s]["catalyst"], not bool(pool[s]["setup"]),
+                     -pool[s]["turnover"], s))
+    new = []
+    def lane(predicate):
+        rows = sorted((s for s,r in eligible.items() if predicate(r) and s not in new),
+                      key=lambda s: (-pool[s].get("relative_strength", 0), -pool[s]["turnover"], s))
+        if rows and len(new) < capacity:
+            new.append(rows[wave % len(rows)])
+    # A daily catalyst retains priority; reserve independent discovery so absolute
+    # turnover cannot crowd out a quiet base or an early trend recovery every window.
+    lane(lambda r: r["catalyst"])
+    discovery_lanes = ["quiet_compression", "transition", "rebound"]
+    for name in discovery_lanes[wave % 3:] + discovery_lanes[:wave % 3]:
+        lane(lambda r: name in discovery_routes(r))
+    new.extend([s for s in ranked if s not in new][:max(0, capacity-len(new))])
     remove = set(available[:len(new)])
     return [s for s in selected if s not in remove] + new, new
 
@@ -177,6 +281,69 @@ def rotation(symbol, pool, tapes, baselines, at):
     return {}
 
 
+# The request scheduler and final evaluation must use the same volume policy.
+PATH_VOLUME = {"fundamental": 1.8, "rotation": 1.8, "rebound": 2.5, "demand": 2.5}
+PILOT_VOLUME = {"rotation": ("sector_rotation", 1.2), "rebound": ("bottom_reversal", 1.1)}
+
+
+def path_volume(path, ratio, pilot_enabled):
+    from volume_alert_pilot import in_band
+    original = PATH_VOLUME[path]
+    trial = PILOT_VOLUME.get(path)
+    pilot = bool(pilot_enabled and trial and ratio is not None and ratio < original
+                 and in_band(trial[0], ratio))
+    return trial[1] if pilot else original, pilot
+
+
+def book_request_candidates(symbols, pool, companies, tapes, baselines, instruments,
+                            venue, previous, *, volume_pilot=False, limit=4):
+    """Qualified *requests*, not buys. Reserve one slot for an otherwise blocked pilot."""
+    from exit_policy import classify_asset
+    from volume_alert_pilot import verified_stock
+    ranked, pilots, audit = [], [], {}
+    for code in symbols:
+        row, company = pool.get(code), companies.get(code)
+        tape, base = tapes.get(code, {}), baselines.get(code)
+        if not row or not company:
+            audit[code] = "company_or_setup_not_available"
+            continue
+        if not tape_ok(tape, require_cash=False) or not positive(base):
+            audit[code] = "tape_or_volume_reference_missing"
+            continue
+        ratio = (tape[2]["volume"] + tape[3]["volume"]) / (2 * base)
+        pilot = volume_pilot and verified_stock(venue, classify_asset(instruments[code])[0],
+                                                company, previous)
+        values = company.get("price_indicators") or {}
+        setup = values.get("swing_base") or values.get("prebreak_watch") or row.get("setup") or {}
+        possible = ["fundamental"] if row.get("catalyst") else []
+        if setup.get("kind") == "compression":
+            possible += ["rotation", "demand"]
+        if (row.get("rebound") or values.get("swing_reclaim_watch")
+                or (values.get("prebreak_watch") or {}).get("kind") == "rebound"
+                or (positive(values.get("price")) and positive(values.get("ma20"))
+                    and values["price"] < values["ma20"])):
+            possible.append("rebound")
+        # Retain the old >=1.8 request coverage even if setup changed during refresh.
+        paths = [path for path in possible if ratio >= path_volume(path, ratio, pilot)[0]]
+        pilot_only = ratio < 1.8 and bool(paths)
+        if ratio < 1.8 and not pilot_only:
+            audit[code] = "below_applicable_request_volume"
+            continue
+        rank = (not row.get("catalyst"), -ratio, code)
+        ranked.append(rank)
+        if pilot_only:
+            pilots.append(rank)
+        audit[code] = "request_budget_wait"
+    ranked.sort()
+    selected = ranked[:limit]
+    if pilots and limit > 0 and not any(r in pilots for r in selected):
+        selected = sorted([*selected[:limit-1], min(pilots)])
+    codes = [r[-1] for r in selected]
+    for code in codes:
+        audit[code] = "requested"
+    return codes, audit
+
+
 def assess(symbol, instrument, company, levels, tape, book, baseline, at, previous,
            venue, *, supported, peer=None, max_spread=.5, max_age=10, volume_pilot=False):
     """Return independent diagnostics plus a ready plan only after all gates pass."""
@@ -189,7 +356,9 @@ def assess(symbol, instrument, company, levels, tape, book, baseline, at, previo
     result = {"paths": {}, "peer": peer or {}}
     flags = result["gates"] = {
         "session": in_session(venue, at),
-        "daily": v.get("data_date") == previous and v.get("market_lag_sessions") == 0,
+        "daily": v.get("data_date") == previous and v.get("market_lag_sessions") == 0
+                 and v.get("history_continuity_ok") is not False
+                 and v.get("benchmark_continuity_ok") is not False,
         "liquidity": classify_asset(instrument)[0] == "stock" and
                     liquid(instrument,v),
         "risk": supported and company.get("filing_status") == "checked" and not company.get("nonchart_risk")
@@ -201,6 +370,7 @@ def assess(symbol, instrument, company, levels, tape, book, baseline, at, previo
                  strategy_market_context=company.get("strategy_market_context") or {},
                  nonchart_risk=company.get("nonchart_risk")), at)
     flags["market"] = route["market_regime"] not in {"stress", "unknown"}
+    result["market_route"] = {key: route[key] for key in ("market_regime", "reasons", "caveats", "inputs")}
     qtime = stamp((book or {}).get("event_time"))
     ask, bid = ((book or {}).get(k) for k in ("ask","bid"))
     spread = (ask-bid) if positive(ask) and positive(bid) else None
@@ -235,19 +405,15 @@ def assess(symbol, instrument, company, levels, tape, book, baseline, at, previo
         all(positive(v.get(k)) for k in ("price","ma20","low")) and
         v["price"] < v["ma20"] and v["low"] < v["price"] and v.get("obv_rising") is True
         and (number(v.get("relative_strength")) or 0) > 0)
-    lens = {"fundamental": (fundamental, "earnings_catalyst" if event.get("kind")=="earnings_surprise" else "event_catalyst",1.8),
-            "rotation": (bool(peer) and compressed, "trend",1.8),
-            "rebound": (reversal, "bottom_rebound",2.5), "demand": (standalone,"trend",2.5)}
+    lens = {"fundamental": (fundamental, "earnings_catalyst" if event.get("kind")=="earnings_surprise" else "event_catalyst"),
+            "rotation": (bool(peer) and compressed, "trend"),
+            "rebound": (reversal, "bottom_rebound"), "demand": (standalone,"trend")}
     if volume_pilot:
-        from volume_alert_pilot import verified_stock, in_band
+        from volume_alert_pilot import verified_stock
         volume_pilot = verified_stock(venue, classify_asset(instrument)[0], company, previous)
-    for path, (eligible, strategy, minimum) in lens.items():
-        original = minimum
-        trial = {"rotation": 1.2, "rebound": 1.1}.get(path)
-        pilot = (volume_pilot and trial is not None and ratio is not None and ratio < minimum
-                 and in_band("sector_rotation" if path == "rotation" else "bottom_reversal", ratio))
-        if pilot:
-            minimum = trial
+    for path, (eligible, strategy) in lens.items():
+        original = PATH_VOLUME[path]
+        minimum, pilot = path_volume(path, ratio, volume_pilot)
         checks = {"setup": eligible, "market_route": allows(route,strategy),
                   "volume": ratio is not None and ratio >= minimum}
         result["paths"][path] = checks
