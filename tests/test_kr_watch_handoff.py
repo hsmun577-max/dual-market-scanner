@@ -153,3 +153,139 @@ def test_published_but_unassigned_row_preserves_last_genuine_review_and_can_retr
     assert [x["symbol"] for x in prioritize(rows()[:4], progress)] == [
         "000003.KS", "000001.KS", "000000.KS", "000002.KS"
     ]
+
+
+def supply_fixture():
+    """No real ticker is privileged: all rows use the same prior-session evidence."""
+    from copy import deepcopy
+    values = dict(data_date=PREVIOUS, price=10000, volume=1000000, volume_ratio=.8,
+                  average_turnover_20d=9_000_000_000, ma20=9500, ma60=10500,
+                  return_5d=.05, return_20d=.1, relative_strength=.08, obv_rising=True,
+                  breakdown=False, overheated=False,
+                  swing_base=dict(kind="compression", support=9700, pivot=11000))
+    result, watch = [], []
+    for i in range(6):
+        symbol = f"{100+i:06d}.KS"
+        result.append(dict(market="KR", symbol=symbol, name=f"종목{i}", asset_type="stock", indicators=deepcopy(values)))
+        watch.append(dict(symbol=symbol, market="KR", status="qualified", disclosure_status="measured",
+                          reference_session=PREVIOUS, last_session=PREVIOUS, sessions=5,
+                          buy_days=4, intensity_pct=5.0+i, net_value=1e9*(6-i)))
+    return dict(results=result, supply_lead_watch_at=AT.isoformat(),
+                supply_lead_watch=dict(market="KR", items=watch))
+
+
+def test_supply_leads_before_alignment_or_volume_spike_are_carried_without_buy_plan():
+    from kr_watch_handoff import supply_lead_lines
+    report = supply_fixture()
+    snapshot = compact(report, SESSION, PREVIOUS, AT)
+    assert [r["symbol"] for r in snapshot["rows"]] == ["000100.KS", "000101.KS", "000102.KS"]
+    assert all(r["source"] == "supply_lead" for r in validated(snapshot, SESSION, PREVIOUS, AT))
+    assert all(set(r) == {"symbol", "source", "name", "observed_at"} for r in snapshot["rows"])
+    assert all("preopen_signal" not in r for r in report["results"])
+    assert "매수 신호 아님" in supply_lead_lines(snapshot)[0]
+    assert "종목0" in supply_lead_lines(snapshot)[1]
+
+
+def test_supply_lead_rejects_stale_missing_risky_or_already_overheated_observations():
+    report = supply_fixture()
+    watch = report["supply_lead_watch"]["items"]
+    watch[0]["last_session"] = "2026-12-15"
+    watch[1]["disclosure_status"] = "unavailable"
+    report["results"][2]["indicators"]["overheated"] = True
+    report["results"][3]["indicators"]["average_turnover_20d"] = 3_999_999_999
+    report["results"][4]["asset_type"] = "etf"
+    assert [r["symbol"] for r in compact(report, SESSION, PREVIOUS, AT)["rows"]] == ["000105.KS"]
+    report["supply_lead_watch_at"] = AT.replace(minute=51).isoformat()
+    assert compact(report, SESSION, PREVIOUS, AT)["rows"] == []
+
+
+def test_supply_lane_gets_fresh_slot_without_increasing_stream_budget_or_displacing_rank_head():
+    supply = validated(compact(supply_fixture(), SESSION, PREVIOUS, AT), SESSION, PREVIOUS, AT)
+    base = [f"{x:06d}" for x in range(200, 218)]
+    original = rows()
+    chosen, audit = allocate(base, original + supply)
+    assert len(chosen) == 18 and chosen[:12] == base[:12]
+    assert chosen[-3:] == ["000100", "000000", "000001"]
+    assert audit["000100"]["status"] == "reserved_for_recheck"
+    assert audit["000101"]["status"] == "not_assigned"
+    from kr_watch_handoff import prioritize
+    progress = (AT, {"000100.KS": ("reserved_for_recheck", "no_confirmed_breakout", AT)})
+    chosen, _ = allocate(base, prioritize(original + supply, progress))
+    assert "000101" in chosen and "000100" not in chosen
+
+
+def test_preopen_message_shows_names_as_observations_not_buys():
+    from scanner import brief_preopen_message
+    report = supply_fixture()
+    report["kr_watch_handoff"] = compact(report, SESSION, PREVIOUS, AT)
+    report["preopen_session"] = SESSION
+    message = brief_preopen_message(report, "KR")
+    assert "상승 전 수급 선행 재판정" in message
+    for i in range(3):
+        assert f"종목{i}" in message and f"00010{i}" in message
+    assert "상승 전 수급 선행 재판정" not in brief_preopen_message(report, "US")
+
+
+def test_quiet_daily_turnover_is_observed_without_relaxing_entry_liquidity():
+    from candidate_selection import liquidity_rejection_reason, observation_liquidity_rejection_reason
+    from nonchart_evidence import supply_lead_pool
+    from kis_intraday import OBSERVATION_STATUSES
+    report = supply_fixture()
+    quiet = report["results"][0]
+    quiet["indicators"]["volume"] = 300000  # 30억 vs actual 90억 average.
+    assert liquidity_rejection_reason(quiet, "KR") == "insufficient_liquidity"
+    assert observation_liquidity_rejection_reason(quiet, "KR") is None
+    assert quiet in supply_lead_pool(report)
+    snapshot = compact(report, SESSION, PREVIOUS, AT)
+    assert snapshot["rows"][0]["source"] == "supply_lead_quiet"
+    assert "supply_lead_quiet" in OBSERVATION_STATUSES
+    quiet["indicators"].pop("average_turnover_20d")
+    assert observation_liquidity_rejection_reason(quiet, "KR") == "insufficient_liquidity"
+    assert quiet not in supply_lead_pool(report)
+
+
+def test_fresh_measured_supply_with_positive_filing_can_be_observed_before_obv():
+    report = supply_fixture()
+    report["results"][0]["indicators"].update(obv_rising=False, relative_strength=-.01)
+    report["supply_lead_watch"]["items"][0]["catalyst"] = dict(
+        kind="contract", published_at="2026-12-16T17:00:00+09:00")
+    assert compact(report, SESSION, PREVIOUS, AT)["rows"][0]["symbol"] == "000100.KS"
+    report["supply_lead_watch"]["items"][0]["catalyst"]["published_at"] = "2026-12-17T08:51:00+09:00"
+    assert "000100.KS" not in [x["symbol"] for x in compact(report, SESSION, PREVIOUS, AT)["rows"]]
+
+
+def test_independent_institutional_theme_research_reaches_handoff_and_rejects_stale():
+    report = supply_fixture()
+    report["company_analysis_at"] = AT.isoformat()
+    report["theme_research_priority"] = {"KR": [
+        dict(symbol="000105.KS", market="KR", session=PREVIOUS, institutional_buy=True,
+             buying_peers=["peer"], outperformers=3, turnover_multiple=1.3, market_excess_pct=1.5)]}
+    snapshot = compact(report, SESSION, PREVIOUS, AT)
+    assert snapshot["rows"][-1]["symbol"] == "000105.KS"
+    assert snapshot["rows"][-1]["source"] == "theme_lead"
+    assert validated(snapshot, SESSION, PREVIOUS, AT)[-1]["source"] == "theme_lead"
+    report["theme_research_priority"]["KR"][0]["session"] = "2026-12-15"
+    assert len(compact(report, SESSION, PREVIOUS, AT)["rows"]) == 3
+
+
+def test_quiet_lead_live_missing_quote_or_volume_is_not_counted_as_observed():
+    from kr_watch_handoff import quiet_lead_recheck
+    gates = dict(complete_bars=True, quote_age_ok=True, spread_ok=True, same_slot_baseline=True)
+    assert quiet_lead_recheck(gates) == "observed"
+    assert quiet_lead_recheck(gates, subscribed=False) == "subscription_failed"
+    assert quiet_lead_recheck(dict(gates, complete_bars=False)) == "missing_bars"
+    assert quiet_lead_recheck(dict(gates, quote_age_ok=False, spread_ok=None)) == "missing_quote"
+    assert quiet_lead_recheck(dict(gates, quote_age_ok=False)) == "stale_quote"
+    assert quiet_lead_recheck(dict(gates, same_slot_baseline=False)) == "historical_volume_unverified"
+
+
+def test_local_backup_works_without_network_and_does_not_use_future_reports():
+    from kr_watch_handoff import add_local_backup
+    report = supply_fixture()
+    report["generated_at"] = AT.isoformat()
+    handoff = [dict(symbol="000100.KS", source="preopen", name="기존")]
+    merged, usable = add_local_backup(handoff, report, SESSION, PREVIOUS, AT)
+    assert usable and [r["symbol"] for r in merged] == ["000100.KS", "000101.KS", "000102.KS"]
+    assert merged[0]["source"] == "preopen"
+    report["generated_at"] = AT.replace(minute=51).isoformat()
+    assert add_local_backup(handoff, report, SESSION, PREVIOUS, AT) == (handoff, False)
