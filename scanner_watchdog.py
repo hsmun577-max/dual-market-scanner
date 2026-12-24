@@ -12,6 +12,9 @@ SEOUL = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
 QUEUE_AGE = timedelta(minutes=22)
 CHECK_LEAD = timedelta(minutes=85)
+# Start preopen backup early enough to survive a missing cron wake without moving
+# its actual delivery time. The preopen runner waits until target - 30 minutes.
+PREOPEN_CHECK_LEAD = timedelta(minutes=150)
 WITHHOLD_AFTER = timedelta(minutes=12)
 # Independent new regular-session windows after a scheduled collection is missed.
 FRESH_AFTER = timedelta(minutes=15)
@@ -85,8 +88,17 @@ def observed_runs(rows, title, now, target, lookback=timedelta(hours=5)):
         yield row,created,name.endswith(" [recovery]")
 
 
-def decision(rows, title, now, target):
-    if not target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER:
+def recovery_lead(file, market):
+    """Use the actual collector's safe prep lead, not one short global window."""
+    if file == "preopen-delivery.yml":
+        return PREOPEN_CHECK_LEAD
+    if file in FRESH_FILES and market in WINDOWS:
+        return max(CHECK_LEAD, timedelta(minutes=WINDOWS[market][2]))
+    return CHECK_LEAD
+
+
+def decision(rows, title, now, target, *, lead=CHECK_LEAD):
+    if not target-lead <= now <= target-WITHHOLD_AFTER:
         return "outside_recovery_window"
     candidates=list(observed_runs(rows,title,now,target))
     if any(row.get("status") in ACTIVE for row,_,_ in candidates):
@@ -154,7 +166,7 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_launch=None):
             fresh_after, fresh_until, lookback = FRESH_AFTER, FRESH_UNTIL, SCANNER_LOOKBACK
             fresh = target+fresh_after <= now <= target+fresh_until
         else:
-            scheduled = target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER
+            scheduled = target-recovery_lead(file, market) <= now <= target-WITHHOLD_AFTER
             fresh_after, fresh_until = FRESH_WINDOWS.get(market, (FRESH_AFTER, FRESH_UNTIL))
             lookback = timedelta(hours=5)
             fresh = file in FRESH_FILES and market in FRESH_MARKETS and target+fresh_after <= now <= target+fresh_until
@@ -179,7 +191,7 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_launch=None):
                     else:
                         row["dispatch_run"]=dispatch(file,dispatch_inputs(file,key,market,True))
             else:
-                row["reason"]=decision(cache[file],title,now,target)
+                row["reason"]=decision(cache[file],title,now,target,lead=recovery_lead(file, market))
                 if row["reason"]=="recover_missing_or_failed_run" and enabled:
                     if (clock() if clock else now) > target-WITHHOLD_AFTER:
                         row["reason"]="cutoff_elapsed_during_check"
