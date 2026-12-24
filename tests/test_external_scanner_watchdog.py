@@ -53,7 +53,7 @@ class TestExternalRecovery(unittest.TestCase):
 
     def test_cutoff_elapsed_during_lookup(self):
         result = self.check(clock=lambda: self.target - timedelta(minutes=11))[0]
-        self.assertEqual(result["dispatch_run"], "cutoff_elapsed_during_check")
+        self.assertEqual(result["reason"], "cutoff_elapsed_during_check")
         self.dispatch.assert_not_called()
 
     def test_weekend_has_no_market_slots(self):

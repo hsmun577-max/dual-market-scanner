@@ -106,7 +106,8 @@ def main():
     # run, if it sent, held the shared workflow lock through the target.
     scheduled = os.getenv('GITHUB_EVENT_NAME') == 'schedule' or os.getenv('SCANNER_AUTO_RECOVERY') == 'true'
     if now>=deadline or (scheduled and now>=target):
-        skip_delivery(args.market, now, 'missed_delivery_window', window); return
+        skip_delivery(args.market, now, 'missed_delivery_window', window)
+        raise SystemExit('Preopen delivery window missed; no stale resend')
     prepare_at=target-timedelta(minutes=30)
     while datetime.now(timezone.utc)<prepare_at:
         time.sleep(min(30,max(0,(prepare_at-datetime.now(timezone.utc)).total_seconds())))
@@ -256,6 +257,8 @@ def main():
             asset_regime.save_state(prepared['asset_regime'])
         except (OSError,ValueError,TypeError):
             print('Asset regime state not saved',flush=True)
+    if not result['sent'] and result['reason'] in {'missed_delivery_window', 'configuration_not_set'}:
+        raise SystemExit('Preopen delivery not sent: ' + result['reason'])
     if result['reason'] == 'telegram_acceptance_unconfirmed':
         raise SystemExit('Telegram acceptance unconfirmed; no automatic resend')
 

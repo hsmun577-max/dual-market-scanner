@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scanner_watchdog import CHECK_LEAD, QUEUE_AGE, SCANNER_FILE, WITHHOLD_AFTER, today_slots
+from scanner_watchdog import QUEUE_AGE, SCANNER_FILE, WITHHOLD_AFTER, recovery_lead, today_slots
 
 
 def calendar(now, days):
@@ -22,7 +22,7 @@ def calendar(now, days):
                 if workflow == SCANNER_FILE:
                     continue
                 target = target.astimezone(timezone.utc)
-                start_at, cutoff = target - CHECK_LEAD, target - WITHHOLD_AFTER
+                start_at, cutoff = target - recovery_lead(workflow, market), target - WITHHOLD_AFTER
                 row = [workflow, field, market, title, int(target.timestamp() * 1000),
                        int(start_at.timestamp() * 1000), int(cutoff.timestamp() * 1000)]
                 for date in {start_at.date(), cutoff.date()}:

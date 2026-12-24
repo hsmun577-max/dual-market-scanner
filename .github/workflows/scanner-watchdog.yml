@@ -3,7 +3,7 @@ on:
   schedule:
     - cron: '7,22,37,52 * * * 0-5'
   workflow_run:
-    workflows: ['Dual Market Scanner', 'Policy event early discovery index', 'Korea intraday Telegram']
+    workflows: ['Dual Market Scanner', 'Policy event early discovery index', 'Korea intraday Telegram', 'US premarket Telegram', 'Preopening analysis Telegram']
     branches: [main]
     types: [completed]
   push:
@@ -18,12 +18,18 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    # Only trusted default-branch schedule completions can wake the non-cron path.
-    # Nothing is consumed from the upstream run (no artifact, cache, payload input or ref).
+    # A completed recovery can wake the next venue even when the shared cron is late.
+    # Only same-repo main schedules and known recovery/manual full-scan completions.
+    # No upstream artifact, cache, input or code is consumed by this privileged job.
     if: >-
       github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'schedule' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       (github.event.workflow_run.event == 'schedule' ||
+        (github.event.workflow_run.event == 'workflow_dispatch' &&
+         (github.event.workflow_run.name == 'Dual Market Scanner' ||
+          contains(github.event.workflow_run.display_title, '[recovery]') ||
+          contains(github.event.workflow_run.display_title, '[fresh regular session]')))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
