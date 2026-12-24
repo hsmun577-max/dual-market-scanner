@@ -142,6 +142,12 @@ def classify_asset(row):
     name = str(row.get("name") or "")
     if is_fund(row) or FUND_NAME_TOKEN.search(name):
         return "fund", "listing_name"
+    # The provider's own class on the retained profile is positive evidence of a single
+    # stock. Without it a replay cannot tell a verified stock from an unknown listing and
+    # drops the plan, although a fund check above has already ruled a fund out.
+    company = row.get("company_analysis")
+    if isinstance(company, dict) and str(company.get("quote_type") or "").strip().upper() == "EQUITY":
+        return "stock", "quote_type"
     return "stock", "unclassified"
 
 
