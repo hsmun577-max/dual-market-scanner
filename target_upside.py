@@ -18,7 +18,7 @@ Backtest of the price part only (2026-01 to 2026-11, 358 KRX stocks, next-open e
 -3% stop, 20 sessions): 173 entries, 46% reached the target, +2.5% average. The first half
 of the period averaged +5.2% and the second half -0.3%, on 28 stocks, so the edge is not
 established. The forecast-score part has no history here and is untested.
-Alerts are off unless the repository variable TARGET_UPSIDE_ALERTS is "true".
+The workflow sends alerts; the repository variable TARGET_UPSIDE_ALERTS="false" turns them off.
 """
 from __future__ import annotations
 
