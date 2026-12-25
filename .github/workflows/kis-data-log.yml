@@ -1,0 +1,88 @@
+name: KIS pre-move data log
+# Storage only: records KIS opening/closing auction books, 체결강도, investor flows and the
+# day's DART list to the kis-log-data branch. No orders, no Telegram, no buy decision.
+# GitHub can start schedules hours late, so each phase has several start times; a run that
+# is too early exits, and the concurrency group keeps one run per phase at a time.
+on:
+  schedule:
+    - cron: '15 15 * * 0-4'  # 00:15 KST premarket
+    - cron: '45 16 * * 0-4'  # 01:45 KST premarket
+    - cron: '15 18 * * 0-4'  # 03:15 KST premarket
+    - cron: '45 19 * * 0-4'  # 04:45 KST premarket
+    - cron: '15 21 * * 0-4'  # 06:15 KST premarket
+    - cron: '0 23 * * 0-4'   # 08:00 KST close
+    - cron: '30 0 * * 1-5'   # 09:30 KST close
+    - cron: '0 2 * * 1-5'    # 11:00 KST close and after
+    - cron: '30 4 * * 1-5'   # 13:30 KST close and after
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [premarket, close, after]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || (contains(github.event.schedule, ' 2 * * 1-5') || contains(github.event.schedule, ' 4 * * 1-5')) && '["close","after"]' || (contains(github.event.schedule, ' 23 * * 0-4') || contains(github.event.schedule, ' 0 * * 1-5')) && '["close"]' || '["premarket"]') }}
+    concurrency:
+      group: kis-data-log-${{ matrix.phase }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Skip a phase already recorded today
+        id: done
+        run: |
+          day=$(TZ=Asia/Seoul date +%F)
+          if git fetch -q --depth=1 origin kis-log-data 2>/dev/null &&
+             git ls-tree -r --name-only FETCH_HEAD | grep -q "^kis-log/$day/${{ matrix.phase }}-"; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore the latest full scan
+        if: steps.done.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scans=$(gh run list --workflow scanner.yml --branch main --status success --limit 3 --json databaseId --jq '.[].databaseId') || exit 0
+          for scan in $scans; do
+            if gh run download "$scan" --name scan-results --dir scan-download; then
+              report=$(find scan-download -name latest.json -print -quit)
+              if [[ -n "$report" ]]; then mkdir -p opening-scan && cp "$report" opening-scan/latest.json && break; fi
+            fi
+          done
+      - name: Record
+        if: steps.done.outputs.skip != 'true'
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: python kis_data_log.py ${{ matrix.phase }}
+      - name: Commit records to the kis-log-data branch
+        if: steps.done.outputs.skip != 'true'
+        run: |
+          [[ -d kis-log ]] || exit 0
+          mv kis-log "$RUNNER_TEMP/kis-log"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            rm -rf "$RUNNER_TEMP/data" && mkdir "$RUNNER_TEMP/data" && cd "$RUNNER_TEMP/data"
+            git init -q && git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            if git fetch -q --depth=1 origin kis-log-data; then git checkout -q FETCH_HEAD; else git checkout -q --orphan kis-log-data; fi
+            cp -r "$RUNNER_TEMP/kis-log" .
+            git add kis-log
+            git diff --cached --quiet && exit 0
+            git commit -q -m "KIS data log $(TZ=Asia/Seoul date +%F) ${{ matrix.phase }}"
+            git push -q origin HEAD:kis-log-data && exit 0
+            sleep $((attempt * 10))
+          done
+          exit 1

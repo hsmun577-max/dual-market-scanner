@@ -1,0 +1,57 @@
+name: Rolling entry and analysis exit replay
+# Read-only research. No KIS keys, no orders and no Telegram: Yahoo five-minute bars only.
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: First session (YYYY-MM-DD, Seoul). Yahoo keeps about 60 days of 5-minute bars.
+        required: false
+        type: string
+      end_date:
+        description: Last session (YYYY-MM-DD, Seoul)
+        required: false
+        type: string
+      hold_sessions:
+        description: Sessions a replayed position may be held
+        required: false
+        default: '3'
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Judge every five minutes and compare exits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START: ${{ inputs.start_date }}
+          END: ${{ inputs.end_date }}
+          HOLD: ${{ inputs.hold_sessions }}
+        run: |
+          args=(--hold-sessions "${HOLD:-3}")
+          [[ -n "$START" ]] && args+=(--start "$START")
+          [[ -n "$END" ]] && args+=(--end "$END")
+          python replay_rolling_entries.py "${args[@]}"
+      - name: Test early-entry rules on the logged universe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOLD_SESSIONS: ${{ inputs.hold_sessions }}
+        run: python research_early_entry.py | tee early-entry-research.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rolling-entry-replay
+          path: |
+            rolling-entry-replay.json
+            early-entry-research.txt
+          if-no-files-found: warn
+          retention-days: 30

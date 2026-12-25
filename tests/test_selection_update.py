@@ -137,3 +137,24 @@ def test_rank_audit_disambiguates_candidate_and_cap_without_changing_picks():
     assert audit == {'005930': 'eligible', '047810': 'outside_live_rank_gain',
                      '000660': 'rank_limit', '035420': 'below_live_rank_turnover',
                      '000270': 'invalid_ranking_fields'}
+
+
+def test_leader_slots_cap_funds_and_keep_rank_order():
+    from kis_intraday import split_leader_slots
+    ranked = {"069500": "KODEX 200", "122630": "KODEX 레버리지", "005930": "삼성전자",
+              "360750": "TIGER 미국S&P500", "000660": "SK하이닉스", "114800": "KODEX 인버스",
+              "034020": "두산에너빌리티", "053800": "안랩", "263860": "지니언스",
+              "011070": "LG이노텍", "102110": "TIGER 200", "005380": "현대차"}
+    picked = split_leader_slots([], ranked, 9)
+    assert len(picked) == 9
+    assert [c for c in picked if "KODEX" in ranked[c] or "TIGER" in ranked[c]] == ["069500", "122630"]
+    assert picked == [c for c in ranked if c in picked]  # rank order kept
+    assert {"034020", "053800", "263860", "011070"} <= set(picked)
+
+
+def test_leader_slots_give_unused_stock_slots_to_funds():
+    from kis_intraday import split_leader_slots
+    ranked = {"069500": "KODEX 200", "122630": "KODEX 레버리지", "114800": "KODEX 인버스",
+              "005930": "삼성전자"}
+    assert split_leader_slots(["000660"], ranked, 9) == ["000660", "069500", "122630", "114800", "005930"]
+    assert split_leader_slots([], ranked, 3) == ["069500", "122630", "005930"]

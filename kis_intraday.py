@@ -1821,11 +1821,28 @@ def korean_intraday_leaders(market, app_key, app_secret, watch=None, audit=None)
             print(f"{market} 당일 공급계약 우선 감시: {', '.join(catalysts) or '없음'}")
         except (requests.RequestException, ValueError, TypeError) as exc:
             print(f"{market} DART 계약 후보 조회 실패 ({type(exc).__name__})")
-    selected = list(dict.fromkeys([*catalysts, *ranked]))[:len(SYMBOLS)]
+    selected = split_leader_slots(catalysts, ranked, len(SYMBOLS))
     if audit is not None:
         for code in ranked:
             audit[code] = "leader_selected" if code in selected else "leader_slot_limit"
     return {symbol: ranked[symbol] for symbol in selected}
+
+
+# Funds (KODEX 200, inverse and the like) top the turnover ranking on most days and used
+# to take five of the nine leader slots. They keep up to this many; stocks fill the rest,
+# and a fund still takes a slot that no ranked stock is left to fill.
+LEADER_FUND_SLOTS = 2
+
+
+def split_leader_slots(catalysts, ranked, total, fund_slots=LEADER_FUND_SLOTS):
+    """Same-day contract catalysts first, then stocks in rank order, funds capped."""
+    ordered = list(dict.fromkeys([*catalysts, *ranked]))
+    fund = {code for code in ordered if FUND_NAME.search(str(ranked.get(code) or ""))}
+    stocks = [code for code in ordered if code not in fund]
+    funds = [code for code in ordered if code in fund]
+    picked = stocks[:max(0, total - min(fund_slots, len(funds)))]
+    picked += funds[:total - len(picked)]
+    return [code for code in ordered if code in set(picked)]
 
 
 def select_intraday_leaders(rows, limit=None, outcomes=None):
@@ -4110,8 +4127,10 @@ def main():
             lookup_at = scheduled_open - timedelta(minutes=15)
             sleep(max(0, (lookup_at - datetime.now(local_zone)).total_seconds()))
             try:
-                leaders = korean_intraday_leaders(market, app_key, app_secret, watch=theme_observations,
-                                                   audit=leader_audit)
+                # A single connect timeout used to end the whole window (12/23, 12/24).
+                leaders = provider_call(korean_intraday_leaders, market, app_key, app_secret,
+                                        watch=theme_observations, audit=leader_audit,
+                                        attempts=3, backoff=(5, 15))
             except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
                 raise RuntimeError(f"KIS 장중 순위 조회 실패 ({type(exc).__name__})") from None
             symbols = list(leaders)
