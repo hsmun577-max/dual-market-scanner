@@ -1,0 +1,56 @@
+name: Target upside KRX candidates
+# 목표가 상승 후보: an additional strategy beside the existing buy strategy, which it does
+# not change. Runs after the KRX close. Alerts are sent only when the repository variable
+# TARGET_UPSIDE_ALERTS is "true"; otherwise candidates are kept in the state artifact.
+on:
+  schedule:
+    - cron: '50 7 * * 1-5'   # 16:50 KST
+    - cron: '20 10 * * 1-5'  # 19:20 KST backup; a processed session is skipped
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: target-upside
+  cancel-in-progress: false
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Restore state and latest full scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list --workflow target-upside.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId') || true
+          if [[ -n "$run" ]]; then
+            gh run download "$run" --name target-upside-state --dir state-download || true
+            found=$(find state-download -name target-upside-state.json -print -quit 2>/dev/null)
+            [[ -n "$found" ]] && cp "$found" target-upside-state.json
+          fi
+          scans=$(gh run list --workflow scanner.yml --branch main --status success --limit 3 --json databaseId --jq '.[].databaseId') || exit 0
+          for scan in $scans; do
+            if gh run download "$scan" --name scan-results --dir scan-download; then
+              report=$(find scan-download -name latest.json -print -quit)
+              if [[ -n "$report" ]]; then mkdir -p opening-scan && cp "$report" opening-scan/latest.json && break; fi
+            fi
+          done
+      - name: Pick candidates
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TARGET_UPSIDE_ALERTS: ${{ vars.TARGET_UPSIDE_ALERTS || 'false' }}
+        run: python target_upside.py --state target-upside-state.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: target-upside-state
+          path: target-upside-state.json
+          if-no-files-found: ignore
+          retention-days: 30
