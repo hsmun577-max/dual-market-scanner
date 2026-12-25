@@ -1,7 +1,7 @@
 name: Target upside KRX candidates
 # 목표가 상승 후보: an additional strategy beside the existing buy strategy, which it does
-# not change. Runs after the KRX close. Alerts are sent only when the repository variable
-# TARGET_UPSIDE_ALERTS is "true"; otherwise candidates are kept in the state artifact.
+# not change. Runs after the KRX close and sends alerts. Set the repository variable
+# TARGET_UPSIDE_ALERTS to "false" to keep candidates in the state artifact without alerts.
 on:
   schedule:
     - cron: '50 7 * * 1-5'   # 16:50 KST
@@ -45,7 +45,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TARGET_UPSIDE_ALERTS: ${{ vars.TARGET_UPSIDE_ALERTS || 'false' }}
+          TARGET_UPSIDE_ALERTS: ${{ vars.TARGET_UPSIDE_ALERTS || 'true' }}
         run: python target_upside.py --state target-upside-state.json
       - uses: actions/upload-artifact@v4
         if: always()
