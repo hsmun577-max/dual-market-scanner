@@ -6,7 +6,7 @@ each KRX session a stock is a candidate when all of these hold:
 * the scanner's own company forecast scores it at or above the existing score floor
   (``entry_policy.score_floor``), so earnings, demand, sector, events and flows back it;
 * it is in an uptrend (close above the 20-day average, the 20-day above the 60-day, and
-  the 60-day rising) and the day was not a surge of 8% or more;
+  the 60-day rising). A big up day is kept when the target is still far enough away;
 * its target is at least 5% above the close. The target is the nearest prior 60- or
   250-day high at least 3% above the close, and no higher than the forecast's base price
   when the forecast gives one;
@@ -34,7 +34,7 @@ SEOUL = ZoneInfo("Asia/Seoul")
 LABEL = "목표가 상승 후보"
 MIN_AVG_TRADE_VALUE = 4_000_000_000
 MIN_UPSIDE, MIN_RESISTANCE_GAP = 0.05, 0.03
-MAX_ATR_PCT, MAX_DAY_GAIN = 0.03, 0.08
+MAX_ATR_PCT = 0.03
 STOCK_STOP, FUND_STOP = 0.03, 0.02
 REPEAT_DAYS = 14
 
@@ -68,8 +68,6 @@ def assess(bars, forecast, *, floor, fund=False):
     ma60_before = st.mean(b[4] for b in bars[t - 79:t - 19])
     if not (close > ma20 > ma60 and ma60 > ma60_before):
         return None, "not_uptrend"
-    if close / bars[t - 1][4] - 1 >= MAX_DAY_GAIN:
-        return None, "surge_day"
     target = technical_target(bars, t)
     base = (forecast or {}).get("base_price")
     if target and isinstance(base, (int, float)) and base >= close * (1 + MIN_RESISTANCE_GAP):

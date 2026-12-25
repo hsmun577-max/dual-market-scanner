@@ -26,12 +26,10 @@ def test_uptrend_with_room_to_a_prior_high_is_a_candidate():
     assert pick["stop_price"] == round(pick["close"] * 0.97)
 
 
-def test_score_trend_surge_volatility_and_40eok_refusals():
+def test_score_trend_volatility_and_40eok_refusals():
     good = with_old_high(bars_up(), 14_000)
     assert tu.assess(good, {"composite_score": 50}, floor=53)[1] == "score_below_floor"
     assert tu.assess(good, None, floor=53)[1] == "score_below_floor"
-    surge = good[:-1] + [(good[-1][0], good[-2][4], good[-2][4] * 1.1, good[-2][4], good[-2][4] * 1.09, 1e6)]
-    assert tu.assess(surge, {"composite_score": 60}, floor=53)[1] == "surge_day"
     wild = with_old_high(bars_up(low_spread=0.08), 14_000)
     assert tu.assess(wild, {"composite_score": 60}, floor=53)[1] == "too_volatile_for_stop"
     thin = with_old_high(bars_up(volume=100), 14_000)
@@ -60,3 +58,12 @@ def test_run_skips_stale_bars_and_repeats_and_alert_is_labelled():
     assert tu.run(rows, {"000001.KS": bars}, day + timedelta(days=1), {}, lambda row: 53) == []  # stale
     text = "\n".join(tu.alert_lines(picks))
     assert "목표가 상승 후보" in text and "기존 매수 전략과 별개" in text and "손절 -3%" in text
+
+
+def test_a_big_up_day_is_kept_when_the_target_is_still_far_enough():
+    bars = with_old_high(bars_up(n=261), 16_000)
+    prev = bars[-2][4]
+    bars[-1] = (bars[-1][0], prev, prev * 1.09, prev, prev * 1.09, 1_000_000.0)
+    pick, reason = tu.assess(bars, {"composite_score": 60}, floor=53)
+    assert reason != "surge_day"
+    assert reason in (None, "too_volatile_for_stop")
