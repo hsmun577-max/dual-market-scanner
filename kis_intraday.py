@@ -2124,6 +2124,11 @@ def intraday_asset_class(symbol, overseas, company=None):
     return classify_asset(intraday_instrument(symbol, overseas, company))[0]
 
 
+# Read once per US run in main(); None (unread) never pauses anything.
+US_MOOD = None
+US_PAUSE_MOODS = {"하락", "변동성 큼"}
+
+
 def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, observation_only=False, prior_highs=(), company=None, sectors=(), volume_baseline=None,
                        require_pullback=False, allow_resistance_hold=False, theme_observation=False,
                        continuation_watch=False, enforce_gain_cap=False, impulse_setup=None, rotation_allowed=True,
@@ -2321,6 +2326,10 @@ def evaluate_candidate(bars, quote, closes, window, symbol, evidence, overseas, 
         return "insufficient_expected_reward", None
     if not allows(routing, selected):
         return 'strategy_market_mismatch', None
+    # US 하락 or VIX 25+: no strategy beat buying any stock in 6 years of daily bars, so new
+    # US buy alerts pause (market_mood). Inverse funds keep their own direction check.
+    if overseas and not inverse and US_MOOD in US_PAUSE_MOODS:
+        return 'us_market_mood_pause', None
     # The fixed stop is the instrument's own: −2% on a listed fund, −3% on a single stock.
     stop_pct = exit_policy_for(instrument).stop_pct
     stop = limit * (1 - stop_pct)
@@ -3526,6 +3535,7 @@ NO_SIGNAL_REASONS = {
     "stale_quote": "최신 호가 미확인",
     "vwap_unverified": "거래량 가중평균가 미확인",
     "strategy_market_mismatch": "시장 상황과 진입 전략 불일치",
+    "us_market_mood_pause": "미국 시장 하락·변동성 큼으로 새 매수 쉼",
     "missing_market": "시장 자료 미확인",
     "missing_event": "일정·공시 자료 미확인",
     "event_risk": "주요 일정·공시 위험",
@@ -4073,6 +4083,12 @@ def main():
         print("개장 시각 변경 거래일은 장중 알림을 건너뜁니다")
         return
     opens = datetime.combine(now.date(), OPEN_TIMES[market], local_zone)
+    if overseas:
+        global US_MOOD
+        from market_mood import current as market_moods
+        US_MOOD = market_moods(["US"], now.date()).get("US")
+        print(f"US market mood: {US_MOOD or '확인 불가'}"
+              + (" · 새 매수 알림 쉼" if US_MOOD in US_PAUSE_MOODS else ""), flush=True)
     if args.afternoon and not (market == "KRX" and args.intraday_leaders):
         parser.error("--afternoon requires KRX --intraday-leaders")
     if args.intraday_leaders:
