@@ -4110,8 +4110,10 @@ def main():
             lookup_at = scheduled_open - timedelta(minutes=15)
             sleep(max(0, (lookup_at - datetime.now(local_zone)).total_seconds()))
             try:
-                leaders = korean_intraday_leaders(market, app_key, app_secret, watch=theme_observations,
-                                                   audit=leader_audit)
+                # A single connect timeout used to end the whole window (12/23, 12/24).
+                leaders = provider_call(korean_intraday_leaders, market, app_key, app_secret,
+                                        watch=theme_observations, audit=leader_audit,
+                                        attempts=3, backoff=(5, 15))
             except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
                 raise RuntimeError(f"KIS 장중 순위 조회 실패 ({type(exc).__name__})") from None
             symbols = list(leaders)
