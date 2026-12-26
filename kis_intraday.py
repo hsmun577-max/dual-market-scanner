@@ -4390,7 +4390,9 @@ def main():
         from theme_rotation import load_context
         sector_snapshot = {"rows": sector_flow_snapshot("US" if overseas else "KR", datetime.now(local_zone))}
         rotation = load_context(Path("opening-scan/latest.json"), "US" if overseas else "KR",
-                                previous_session.isoformat())
+                                previous_session.isoformat(),
+                                **({"fallback_path":Path("opening-scan/kr-rotation.json"),
+                                    "at":datetime.now(local_zone)} if market=="KRX" else {}))
         if rotation.get("status")=="checked":
             sector_snapshot["rotation"] = rotation
         sector_snapshot["rows"].extend(rotation.get("official_industry") or [])
@@ -4489,6 +4491,8 @@ def main():
                 dump(snapshot, {"date": today, "actionable_sent": sent, "candidates": [list(row) for row in rows]})
             if rotation.get("status")=="checked":
                 delivery["rotation_session"] = rotation["session"]
+                if rotation.get("restore_source"):
+                    delivery["rotation_source"] = rotation["restore_source"]
                 delivery["rotation_checked_companies"] = sum(bool(c.get("theme_rotation")) for c in companies.values())
             if args.requested_now:
                 delivery["collection_lane"] = "requested_fresh_regular_session"
