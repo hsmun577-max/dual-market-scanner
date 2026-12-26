@@ -52,6 +52,35 @@ def plan(window: str, now: datetime) -> dict:
 
 
 
+def exchange_session(window: str, day: str):
+    """True or False from the exchange calendar for the window's venue; None if unavailable.
+
+    The calendar is offline data (no network), read only when a window was missed.
+    """
+    try:
+        import exchange_calendars
+    except ImportError:
+        return None
+    venue = "XNYS" if window.startswith("US-") else "XKRX"
+    return bool(exchange_calendars.get_calendar(venue).is_session(day))
+
+
+def missed_window(window: str, records) -> str | None:
+    """The error to raise for a missed window, or None.
+
+    A window that "already started" on a market holiday (Christmas, Lunar New Year, ...)
+    missed nothing: there was no session to collect. Only a missed trading session, or one
+    whose calendar cannot be read, stays an error.
+    """
+    for row in records:
+        if row.get("eligible") is False and row.get("reason") == "collection_window_already_started":
+            if exchange_session(window, row.get("session", "")) is False:
+                print(f"::notice::{window} {row.get('session')}: market holiday, no collection needed.")
+                return None
+            return "Trading window missed; collector and Telegram were not run."
+    return None
+
+
 def fresh_ready(window: str, now: datetime, created: datetime) -> bool:
     """A first-attempt fresh request created inside its bounded regular-session window."""
     if now.utcoffset() is None or created.utcoffset() is None or window not in FRESH_WINDOWS:
@@ -93,10 +122,17 @@ def run(window: str, phase: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("window", choices=WINDOWS)
-    parser.add_argument("phase", choices=("prep", "collect", "fresh"))
+    parser.add_argument("phase", choices=("prep", "collect", "fresh", "missed"))
     parser.add_argument("created", nargs="?")
     args = parser.parse_args()
-    if args.phase == "fresh":
+    if args.phase == "missed":
+        records = [json.loads(p.read_text()) for p in
+                   (Path(f"{args.window}-launch-{phase}.json") for phase in ("prep", "collect")) if p.exists()]
+        error = missed_window(args.window, records)
+        if error:
+            print(f"::error::{error}")
+            raise SystemExit(1)
+    elif args.phase == "fresh":
         if args.created is None or args.window not in FRESH_WINDOWS or not fresh_ready(
             args.window,
             datetime.now(ZoneInfo("UTC")),
