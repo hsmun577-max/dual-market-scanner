@@ -1411,7 +1411,7 @@ def download_company_history(tickers, market, retries=2):
             if ticker in batch.columns.get_level_values(0):
                 frames[ticker] = batch[ticker]
     missing = [ticker for ticker in tickers if ticker not in frames]
-    for ticker in missing[:12]:
+    for ticker in missing[:12] if retries else ():
         single = yf_download(ticker, period="6mo", auto_adjust=False, progress=False,
                              threads=False, timeout=15)
         if single is None or single.empty:
@@ -1428,6 +1428,77 @@ def download_company_history(tickers, market, retries=2):
               + (f" missing {', '.join(t for t in missing if t not in frames)}"
                  if any(t not in frames for t in missing) else ""))
     return frames
+
+
+
+def kr_recent_sessions_complete(frame, cutoff, *, count=21):
+    """Reject a same-date bar with a missing intervening trading session."""
+    import exchange_calendars as xc
+    import pandas as pd
+    try:
+        expected = xc.get_calendar("XKRX").sessions_in_range(
+            cutoff - timedelta(days=60), cutoff)[-count:]
+        closes = pd.to_numeric(frame["Close"], errors="coerce")
+        actual = pd.DatetimeIndex(closes.loc[closes.gt(0) & closes.map(math.isfinite)].index).date
+        return len(expected) == count and set(expected.date) <= set(actual)
+    except (ValueError, TypeError, AttributeError, IndexError, KeyError):
+        return False
+
+
+_KR_COMPANY_DAILY_CACHE = {}
+
+
+def recover_kr_company_history(frames, tickers, cutoff, *, cache=None):
+    """Restore absent, empty and stale batches through the existing KIS daily route."""
+    from kis_daily_recovery import recover
+    from kr_index_prices import recover as recover_index
+    frames = dict(frames or {})
+    cache = {} if cache is None else cache
+    for key in list(cache):
+        if key[0] != cutoff:
+            del cache[key]
+    sources = {}
+    gaps = []
+    routes = {}
+    for ticker in tickers:
+        frame = frames.get(ticker)
+        if ticker in MARKET_INDEX_SYMBOLS["KR"]:
+            frame, source = recover_index(frame, ticker, cutoff)
+            if source == "yahoo" and not kr_recent_sessions_complete(frame, cutoff):
+                from kr_index_prices import naver_closes
+                independent = naver_closes(ticker, cutoff)
+                if kr_recent_sessions_complete(independent, cutoff):
+                    frame, source = independent, "naver_session_repair"
+            frames[ticker] = frame
+            sources[ticker] = source
+            continue
+        if not re.fullmatch(r"[0-9]{6}\.K[QS]", ticker):
+            continue
+        routes[ticker] = ("KRX", ticker[:6])
+        try:
+            clean = clean_prices(completed_daily_prices(frame, "KR", through=cutoff))
+            fresh = clean.index[-1].date() == cutoff and kr_recent_sessions_complete(clean, cutoff)
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+            fresh = False
+        if fresh:
+            sources[ticker] = "yahoo_completed"
+        elif (cutoff, ticker) in cache:
+            frames[ticker] = cache[(cutoff, ticker)]
+            sources[ticker] = "kis_same_session_completed_history"
+        else:
+            gaps.append(ticker)
+            sources[ticker] = "daily_gap"
+    if gaps:
+        repaired, audit = recover([], gaps, routes, cutoff, budget=30)
+        print(f"KR intraday KIS daily recovery: {audit}", flush=True)
+        for ticker, frame in repaired.items():
+            if kr_recent_sessions_complete(frame, cutoff):
+                frames[ticker] = frame
+                cache[(cutoff, ticker)] = frame
+                sources[ticker] = "kis_daily_recovery"
+            else:
+                sources[ticker] = "kis_daily_session_gap"
+    return frames, sources
 
 
 def company_context(market, symbols, now):
@@ -1461,10 +1532,14 @@ def company_context(market, symbols, now):
     isolate_yfinance_cache()
     inverse_benchmarks = {INVERSE_BENCHMARKS[ticker] for ticker in mapped_tickers.values()
                           if ticker in INVERSE_BENCHMARKS}
-    history_prices = download_company_history(
-        [*mapped_tickers.values(), *benchmark_symbols, *sorted(inverse_benchmarks)], market)
+    history_tickers = [*mapped_tickers.values(), *benchmark_symbols, *sorted(inverse_benchmarks)]
     market_code = 'US' if overseas else 'KR'
     cutoff = last_completed_session(market_code, now)
+    history_prices = download_company_history(history_tickers, market, retries=2 if overseas else 0)
+    history_sources = {}
+    if not overseas:
+        history_prices, history_sources = recover_kr_company_history(
+            history_prices, history_tickers, cutoff, cache=_KR_COMPANY_DAILY_CACHE)
 
     def fetch(symbol):
         suffix = ".KQ" if symbol + ".KQ" in KR_SYMBOL_NAMES else ".KS"
@@ -1550,10 +1625,27 @@ def company_context(market, symbols, now):
         if history_prices is not None:
             try:
                 data = history_prices[mapped_tickers[symbol]]
-                benchmark = history_prices[index_symbol_for(mapped_tickers[symbol], market_code)]
+                benchmark_symbol = index_symbol_for(mapped_tickers[symbol], market_code)
+                benchmark = history_prices.get(benchmark_symbol)
                 data = clean_prices(completed_daily_prices(data, market_code, through=cutoff))
-                benchmark = clean_prices(completed_daily_prices(benchmark, market_code, through=cutoff))
+                if overseas and benchmark is None:
+                    raise KeyError(benchmark_symbol)
+                if benchmark is not None and "Close" not in benchmark:
+                    if overseas:
+                        raise KeyError(benchmark_symbol)
+                    benchmark = None
+                if benchmark is not None:
+                    benchmark = completed_daily_prices(benchmark, market_code, through=cutoff)
+                    if overseas:
+                        benchmark = clean_prices(benchmark)
+                    # The index calculation uses valid closes, not stock OHLCV or 65 bars.
+                    # A recovered 60-session index is sufficient for 20-session alignment.
                 indicators = calculate_indicators(data, benchmark)
+                if not overseas:
+                    indicators["history_continuity_ok"] = kr_recent_sessions_complete(data, cutoff)
+                    indicators["benchmark_continuity_ok"] = kr_recent_sessions_complete(benchmark, cutoff)
+                snapshot["price_history_source"] = history_sources.get(mapped_tickers[symbol], "yahoo")
+                snapshot["benchmark_history_source"] = history_sources.get(benchmark_symbol, "yahoo")
                 underlying = history_prices.get(INVERSE_BENCHMARKS.get(mapped_tickers[symbol]))
                 if underlying is not None:
                     underlying = completed_daily_prices(underlying, market_code, through=cutoff)
@@ -1563,7 +1655,7 @@ def company_context(market, symbols, now):
                 snapshot['price_history']=[dict(date=day.date().isoformat(),close=float(bar['Close']),
                     available_at=completed_bar_available_at(day.date(),'US' if overseas else 'KR'))
                     for day,bar in data.tail(35).iterrows()]
-            except (KeyError, ValueError, TypeError) as exc:
+            except (KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
                 snapshot["price_history_error"] = type(exc).__name__
         snapshot["available_at"] = datetime.now(now.tzinfo).isoformat()
         snapshot["checked_at"] = now.isoformat()
@@ -2419,6 +2511,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
     from us_premarket_books import SUPPORTED as US_PREMARKET, latest as latest_us_book, verified as verified_us_book
     us_premarket = samples_path.stem in US_PREMARKET and market == "US"
     swing_books = {}
+    swing_book_checks = {}
     nxt_retry_task = None
     alerted = set()
     if retry_nxt and market=="NXT":
@@ -2702,7 +2795,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     supported=not restricted and status=="supported",peer=peers,
                     max_spread=MAX_SPREAD_PCT,max_age=MAX_QUOTE_AGE,
                     volume_pilot=volume_alert_pilot and source=="stream" and swing_alerts)
-                result.update(legacy=decisions[code], context=status)
+                result.update(legacy=decisions[code], context=status,
+                              book_request=swing_book_checks.get(code, "not_requested"),
+                              daily_basis={key: (company.get("price_indicators") or {}).get(key)
+                                           for key in ("data_date", "market_ma20_date", "market_lag_sessions")},
+                              daily_source=company.get("price_history_source", "unrecorded"))
                 studies[code]=result
                 if (any(r[0]==code and r[4] is not None for r in candidates) or
                         decisions[code] in OBSERVATION_STATUSES.values()):
@@ -2726,7 +2823,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 if sampled["rows"]:
                     coverage["swing_live_themes"] = sampled
             coverage["swing_research"] = dict(mode="alerts" if swing_alerts else "shadow",
-                eligible_daily=len(swing_pool), live_slots=len(symbols), checked=studies)
+                eligible_daily=len(swing_pool), live_slots=len(symbols), checked=studies,
+                discovery=swing_entry.discovery_audit(swing_pool, symbols))
             if swing_alerts and len([r for r in candidates if r[4] is not None]) < 5 and alternatives:
                 code,plan,forecast = max(alternatives,key=lambda r: (not r[1].get("volume_alert_experiment"),
                                                 r[1]["actual_reward_risk"],r[2]["composite_score"],r[0]))
@@ -3078,23 +3176,29 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         await asyncio.sleep(max(0, (closes-datetime.now(KST)).total_seconds()-35))
         try:
             client = await asyncio.to_thread(_client)
-        except (RuntimeError, requests.RequestException, ValueError):
+        except (RuntimeError, requests.RequestException, ValueError, OSError):
+            swing_book_checks.update({code: "provider_unavailable" for code in symbols if code in swing_pool})
             return
         await asyncio.sleep(max(0, (closes-datetime.now(KST)).total_seconds()-8))
-        ordered = sorted((code for code in symbols if code not in rejected and code not in incomplete_tape
-                          and code in (companies or {}) and code in swing_pool
-                          and swing_entry.tape_ok(bars[code],require_cash=False) and swing_entry.positive(swing_volume.get(code))
-                          and (bars[code][2]["volume"]+bars[code][3]["volume"])/(2*swing_volume[code]) >= 1.8),
-                         key=lambda code:(not swing_pool[code]["catalyst"],
-                              -(bars[code][2]["volume"]+bars[code][3]["volume"])/(2*swing_volume[code]),code))
+        available = [code for code in symbols if code not in rejected and code not in incomplete_tape]
+        previous = last_completed_session("KR", closes).isoformat()
+        ordered, audit = swing_entry.book_request_candidates(
+            available, swing_pool, companies or {}, bars, swing_volume,
+            {code: intraday_instrument(code, False, (companies or {}).get(code, {})) for code in available},
+            market, previous, volume_pilot=volume_alert_pilot and swing_alerts)
+        swing_book_checks.update(audit)
         async def fetch(code):
             try:
                 book = await asyncio.to_thread(swing_book,client,code,market,datetime.now(KST))
-            except (RuntimeError, requests.RequestException, ValueError, TypeError, KeyError):
+            except (RuntimeError, requests.RequestException, ValueError, TypeError, KeyError, OSError):
+                swing_book_checks[code] = "provider_error"
                 return
             if book and datetime.now(KST)<closes:
                 swing_books[code]=book
-        await asyncio.gather(*(fetch(code) for code in ordered[:4]))
+                swing_book_checks[code] = "received"
+            else:
+                swing_book_checks[code] = "missing_or_late_book"
+        await asyncio.gather(*(fetch(code) for code in ordered))
 
     async def capture_bearish_indices():
         from rest_fallback import _client
@@ -4313,7 +4417,8 @@ def main():
                     swing_pool, symbols,
                     protected=set(opening_strength) | set(economic_symbols) |
                               {s for s in theme_observations
-                               if theme_observations[s].get("source") not in OBSERVATION_ONLY_SOURCES})
+                               if theme_observations[s].get("source") not in OBSERVATION_ONLY_SOURCES},
+                    wave=2 if args.afternoon else int(args.intraday_leaders))
             for code in added_swing:
                 row=swing_pool[code]
                 KR_SYMBOL_NAMES[row["symbol"]]=row["name"]

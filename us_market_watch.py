@@ -75,8 +75,8 @@ def _priority(row):
     # but it never supplies the timestamp, volume baseline or bid/ask for a buy verdict.
     eligible = row.gain > 0 and row.amount >= 100_000
     book = row.spread_pct is not None and row.spread_pct <= .5
-    return (-int(eligible), -int(book), -int(row.source == 'volume_surge'),
-            -row.amount, -row.gain, row.symbol, row.venue)
+    return (-int(eligible), -int(book), -row.amount, -row.gain,
+            -int(row.source == 'volume_surge'), row.symbol, row.venue)
 
 
 def screen(records, limit=LIMIT):
@@ -92,6 +92,10 @@ def screen(records, limit=LIMIT):
     # supplies most turnover. Fill remaining slots by measured strength and activity.
     starters = [next((r for r in filtered if r.venue == venue), None) for venue in EXCHANGES]
     front = sorted((r for r in starters if r is not None), key=_priority)
+    # Independently retain relative-volume discoveries, but do not let the
+    # provider's rank endpoint monopolize the first-stage cap.
+    surge = [r for r in filtered if r.source == "volume_surge" and r not in front]
+    front.extend(surge[:max(0, limit // 3 - sum(r.source == "volume_surge" for r in front))])
     return (front + [r for r in filtered if r not in front])[:limit]
 
 
@@ -106,7 +110,7 @@ def subscriptions(rows, events=(), limit=STREAM_SYMBOLS):
             chosen.append("D" + KIS_VENUE.get(row.symbol, row.venue) + row.symbol)
             by_ticker.add(row.symbol)
 
-    eligible = [r for r in screen(rows) if r.gain > 0 and r.amount >= 100_000]
+    eligible = sorted((r for r in screen(rows) if r.gain > 0 and r.amount >= 100_000), key=_priority)
     # Keep all active venues represented when space permits. An inverse ETF and
     # fresh event names can compete only if present in this same rank snapshot.
     for venue in EXCHANGES:
@@ -114,6 +118,17 @@ def subscriptions(rows, events=(), limit=STREAM_SYMBOLS):
     add(next((r for r in eligible if is_inverse(r.symbol,r.name)), None))
     for row in [r for r in eligible if r.symbol in event_tickers][:3]:
         add(row)
+    # The screening order includes relative-volume leaders. Re-rank by
+    # executable-market proxies here, reserving a bounded early-demand lane.
+    # All subsequent live quote, tape and risk gates remain unchanged.
+    eligible.sort(key=_priority)
+    by_symbol = {r.symbol:r for r in eligible}
+    surge_target = min(limit // 3, sum(r.source == "volume_surge" for r in eligible))
+    for row in eligible:
+        if sum(by_symbol[s].source == "volume_surge" for s in by_ticker) >= surge_target:
+            break
+        if row.source == "volume_surge":
+            add(row)
     for row in eligible:
         add(row)
     return chosen

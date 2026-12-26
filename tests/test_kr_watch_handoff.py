@@ -289,3 +289,14 @@ def test_local_backup_works_without_network_and_does_not_use_future_reports():
     assert merged[0]["source"] == "preopen"
     report["generated_at"] = AT.replace(minute=51).isoformat()
     assert add_local_backup(handoff, report, SESSION, PREVIOUS, AT) == (handoff, False)
+
+
+def test_corrected_contract_alone_does_not_bypass_compression_in_supply_handoff():
+    report = supply_fixture()
+    report["results"][0]["indicators"]["swing_base"] = {}
+    item = report["supply_lead_watch"]["items"][0]
+    item["catalyst"] = dict(kind="contract", title="[기재정정]단일판매ㆍ공급계약체결",
+                            published_at=AT.isoformat())
+    assert "000100.KS" not in [r["symbol"] for r in compact(report, SESSION, PREVIOUS, AT)["rows"]]
+    item["catalyst"]["title"] = "단일판매ㆍ공급계약체결"
+    assert "000100.KS" in [r["symbol"] for r in compact(report, SESSION, PREVIOUS, AT)["rows"]]
