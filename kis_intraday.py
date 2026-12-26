@@ -210,7 +210,7 @@ def breakout_v2(bars, quote, close_time, volume_baseline=None):
     return limit
 
 
-def protective_stop(bars, entry_limit, bid, overseas, stop_pct=0.02):
+def protective_stop(bars, entry_limit, bid, overseas, stop_pct):
     """Place the stop below the completed breakout candle's low.
 
     ``stop_pct`` is the instrument's own fixed stop (a fund is stopped at −2%, a single
@@ -3275,7 +3275,9 @@ def exit_watch(candidates, bars, after_bars, closes, observed_quotes=None):
             continue
         opening = bars.get(symbol) or {}
         baseline = [opening[slot]["volume"] for slot in (0, 1) if slot in opening]
-        policy = DEFAULT_EXIT_POLICY
+        # The stop is the signal's own fixed stop. A row without a usable one is not read as
+        # the fund policy (-2%): that would silently tighten a single stock's -3% stop.
+        policy = None
         fixed_stop = row[5]
         if (isinstance(fixed_stop, (int, float)) and not isinstance(fixed_stop, bool)
                 and isinstance(row[4], (int, float)) and not isinstance(row[4], bool)
@@ -3285,6 +3287,10 @@ def exit_watch(candidates, bars, after_bars, closes, observed_quotes=None):
                 policy = ExitPolicy(stop_pct=ratio)
         if row[6] and row[6][1] == "돌파 전 소액 매수":
             policy = starter_exit_policy(row[4],row[5],row[6][0]) or policy
+        if policy is None:
+            decisions.append(dict(symbol=symbol, entry=row[4],
+                                  decision=dict(action="unknown", reason="missing_fixed_stop")))
+            continue
         decision = evaluate_series(row[4], observations, policy=policy, entry_at=closes,
                                    baseline_volume=(sum(baseline) / len(baseline)) if baseline else None,
                                    bar_mode=bar_mode)
@@ -3324,7 +3330,9 @@ def format_exit_watch(market, decisions, closes, regime=None, *, brief=False):
             number = Decimal(str(value)).quantize(step, rounding=ROUND_DOWN)
             return ("$" + f"{number:,.2f}") if overseas else f"{number:,.0f}원"
         if decision["action"] == "unknown":
-            body.extend(["", f"• {name} ({ticker}) · 시세 미확인 · 매도 판정 보류"])
+            why = ("손절 기준 미확인" if decision.get("reason") == "missing_fixed_stop"
+                   else "시세 미확인")
+            body.extend(["", f"• {name} ({ticker}) · {why} · 매도 판정 보류"])
         elif decision["action"] == "exit":
             state = {"stop_loss": "손절", "take_profit": "기본 익절",
                      "surge_trailing_exit": "급등 후 거래량 급감·고점 하락 청산",
@@ -3339,7 +3347,8 @@ def format_exit_watch(market, decisions, closes, regime=None, *, brief=False):
             if decision["reason"] == "surge_hold":
                 state = "단기 급등 확인 → +6%에서 팔지 않고 트레일링 보유"
             else:
-                state = (f"기본 규칙 유지 (손절 −{row.get('stop_pct', DEFAULT_EXIT_POLICY.stop_pct):.0%}"
+                stop_label = f"−{row['stop_pct']:.0%}" if row.get("stop_pct") else "미확인"
+                state = (f"기본 규칙 유지 (손절 {stop_label}"
                          f" · 익절 +{DEFAULT_EXIT_POLICY.take_profit_pct:.0%})")
             extra = ""
             if decision["reason"] != "surge_hold" and decision.get("mode") == "fixed" and row.get("volume_baseline") is None:
