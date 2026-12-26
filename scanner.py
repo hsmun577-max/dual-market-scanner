@@ -2701,7 +2701,17 @@ def main():
         prepare_selected_analysis(report, persist_business_themes=True)
         if full_scan:
             from trigger_watch import attach_broker_research
-            attach_broker_research(report, last_completed_session("KR", checked).isoformat())
+            kr_research_session=last_completed_session("KR", checked).isoformat()
+            attach_broker_research(report, kr_research_session)
+            # Optional, read-only evidence. The first snapshot and an unavailable
+            # quote are not a revision and do not affect any buy/exit condition.
+            try:
+                import kis_analyst_research
+                from same_session_screen import load as prior_screens
+                report["kis_analyst_research"]=kis_analyst_research.collect(
+                    report,kr_research_session,datetime.now(timezone.utc),prior_screens())
+            except Exception as exc:
+                report["kis_analyst_research"]={"status":"research_error","reason":type(exc).__name__}
 
     import bearish_watch
     bearish_watch.attach(report, last_completed_session("US", datetime.now(timezone.utc)).isoformat())
