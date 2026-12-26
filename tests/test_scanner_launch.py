@@ -104,3 +104,24 @@ def test_watchdog_fresh_payload_reaches_real_workflow_collector_step(
     else:
         assert result.returncode != 0
         assert not any("kis_intraday.py" in call for call in recorded)
+
+
+def test_missed_window_on_a_market_holiday_is_not_an_error(monkeypatch, capsys):
+    import builtins
+    from scanner_launch import missed_window
+    missed = lambda day: [{"eligible": False, "reason": "collection_window_already_started", "session": day}]
+    # Christmas: both NYSE and KRX were closed, so the 12/25 runs missed nothing.
+    assert missed_window("US-late", missed("2026-12-25")) is None
+    assert missed_window("KRX", missed("2026-12-25")) is None
+    assert "market holiday" in capsys.readouterr().out
+    # A real trading session that was missed stays an error.
+    assert missed_window("US-open", missed("2026-12-24")).startswith("Trading window missed")
+    assert missed_window("KRX-leaders", missed("2026-12-24")).startswith("Trading window missed")
+    # Not a miss at all.
+    assert missed_window("US-open", [{"eligible": True, "reason": "ready", "session": "2026-12-24"}]) is None
+    assert missed_window("US-open", []) is None
+    # Without a readable calendar a miss is never excused.
+    real_import = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__", lambda name, *a, **k: (_ for _ in ()).throw(ImportError())
+                        if name == "exchange_calendars" else real_import(name, *a, **k))
+    assert missed_window("US-late", missed("2026-12-25")).startswith("Trading window missed")

@@ -177,15 +177,14 @@ jobs:
       - name: Mark a missed trading window as unsuccessful
         if: always()
         run: |
-          python3 - <<'PY'
-          import json, pathlib, sys
-          from os import environ
-          for phase in ("prep", "collect"):
-              p = pathlib.Path(f"{environ['SLOT']}-launch-{phase}.json")
-              if not p.exists():
-                  continue
-              row = json.loads(p.read_text())
-              if row.get("eligible") is False and row.get("reason") == "collection_window_already_started":
-                  print("::error::Trading window missed; collector and Telegram were not run.")
-                  sys.exit(1)
-          PY
+          # A market holiday is not a missed window. The calendar is read only when one was
+          # missed; without it the miss stays an error.
+          py=python3
+          if ! python3 -c 'import exchange_calendars' 2>/dev/null; then
+            # The runner's system Python refuses user installs; use a throwaway venv.
+            if python3 -m venv /tmp/calendar-venv >/dev/null 2>&1 &&
+               /tmp/calendar-venv/bin/pip install -q 'exchange-calendars>=4.8,<5' >/dev/null 2>&1; then
+              py=/tmp/calendar-venv/bin/python
+            fi
+          fi
+          "$py" scanner_launch.py "$SLOT" missed
