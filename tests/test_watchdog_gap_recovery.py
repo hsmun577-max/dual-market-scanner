@@ -74,7 +74,8 @@ def test_workflow_run_accepts_trusted_recovery_completions_not_pull_request_code
                      "[fresh regular session]", "name == 'Dual Market Scanner'"):
         assert required in guard
     step = next(s for s in body["jobs"]["check"]["steps"] if s.get("name") == "Check scanner run readiness")
-    assert "github.event_name == 'workflow_dispatch'" in step["env"]["AUDIT_ONLY"]
+    assert "github.event_name == 'workflow_dispatch' && !inputs.external_clock" in step["env"]["AUDIT_ONLY"]
+    assert body["on"]["workflow_dispatch"]["inputs"]["external_clock"]["default"] == "false"
     assert "vars.SCANNER_EXTERNAL_WATCHDOG == 'true'" in step["env"]["AUDIT_ONLY"]
 
 

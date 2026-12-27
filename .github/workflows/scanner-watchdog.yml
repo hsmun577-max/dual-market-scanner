@@ -10,6 +10,11 @@ on:
     branches: [main]
     paths: ['scanner_watchdog.py', '.github/workflows/scanner-watchdog.yml']
   workflow_dispatch:
+    inputs:
+      external_clock:
+        type: boolean
+        default: false
+        description: Outside scheduler (e.g. cron-job.org) wakes the live check when GitHub's cron is late
 permissions:
   contents: read
   actions: write
@@ -44,7 +49,10 @@ jobs:
       - name: Check scanner run readiness
         env:
           GH_TOKEN: ${{ github.token }}
-          AUDIT_ONLY: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || vars.SCANNER_EXTERNAL_WATCHDOG == 'true' }}
+          # A plain manual run stays a dry run. The outside clock's dispatch runs the same
+          # live check as the schedule: it only re-requests a missed window, once, before
+          # its cutoff, and needs a token with Actions write on this repository.
+          AUDIT_ONLY: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.external_clock) || vars.SCANNER_EXTERNAL_WATCHDOG == 'true' }}
         run: |
           args=()
           if [[ "$AUDIT_ONLY" == true ]]; then args=(--dry-run); fi
