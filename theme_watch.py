@@ -11,6 +11,9 @@ from theme_sectors import theme_membership
 from surge_continuation import GAIN_CAP as LEADER_GAIN_CAP
 
 SLOTS = 2
+# A name already near the 30% daily limit is usually locked and cannot be bought; it used to
+# take one of the two slots (2026-12-07: 한국정보인증 +29.9% ahead of tradable peers).
+LIMIT_LOCK_GAIN = 29.5
 
 CONTINUATION_SLOTS = 2
 
@@ -68,7 +71,7 @@ def rank_watch(ranks, *, fund_name):
             peers.setdefault(theme, set()).add(symbol)
     picks = [(-turnover, -gain, symbol, name, theme)
              for symbol, (turnover, gain, name, themes) in venues.items()
-             if gain > LEADER_GAIN_CAP
+             if LEADER_GAIN_CAP < gain < LIMIT_LOCK_GAIN
              for theme in themes if len(peers[theme]) >= 2]
     return _take(picks, 'intraday_theme')
 

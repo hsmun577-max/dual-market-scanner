@@ -24,7 +24,31 @@ FEEDS = {
 }
 
 
-def request_approval(app_key, app_secret):
+APPROVAL_RETRY_SECONDS = (3, 8)
+
+
+def request_approval(app_key, app_secret, *, retry_seconds=APPROVAL_RETRY_SECONDS, sleep=None):
+    """Approval key for the real-time feed, with two short retries.
+
+    2026-12-28 08:57 one unreadable response ended the whole KRX opening window
+    (no 09:00 alerts that day). A timeout or a 5xx is worth another try; a 4xx is not.
+    """
+    import time
+    sleep = sleep or time.sleep
+    for attempt in range(len(retry_seconds) + 1):
+        try:
+            return _request_approval_once(app_key, app_secret)
+        except _RetryableApproval as exc:
+            if attempt >= len(retry_seconds):
+                raise RuntimeError(str(exc)) from None
+            sleep(retry_seconds[attempt])
+
+
+class _RetryableApproval(RuntimeError):
+    pass
+
+
+def _request_approval_once(app_key, app_secret):
     try:
         response = requests.post(
             APPROVAL_URL,
@@ -32,11 +56,13 @@ def request_approval(app_key, app_secret):
             timeout=15,
             allow_redirects=False,
         )
+        if response.status_code >= 500:
+            raise _RetryableApproval(f"KIS 접속키 발급 실패 (HTTP {response.status_code})")
         if response.status_code != 200:
             raise RuntimeError(f"KIS 접속키 발급 실패 (HTTP {response.status_code})")
         approval = response.json().get("approval_key")
     except (requests.RequestException, ValueError, AttributeError):
-        raise RuntimeError("KIS 접속키 응답을 읽지 못했습니다") from None
+        raise _RetryableApproval("KIS 접속키 응답을 읽지 못했습니다") from None
     if not isinstance(approval, str) or not approval.strip():
         raise RuntimeError("KIS 접속키가 응답에 없습니다")
     return approval

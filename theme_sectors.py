@@ -126,6 +126,18 @@ KR_THEMES = (
         ("067920.KQ", "이글루"),
         # Own KpqC standard algorithm and NIST migration work, documented before this episode.
         ("018260.KS", "삼성에스디에스"),
+        # 2026-12-07/14/17/28: the sector moved as one (several limit-up), but these peers were
+        # outside the basket, so the live rank lane could not see a rising peer group.
+        ("042510.KQ", "라온시큐어"), ("136540.KQ", "윈스테크넷"), ("170790.KQ", "파이오링크"),
+        ("053300.KQ", "한국정보인증"), ("158430.KQ", "아톤"), ("290270.KQ", "휴네시온"),
+        ("054920.KQ", "한컴위드"),
+    )),
+    # 2026-12-22/23/28: rare-earth and magnet names rose together on China export-curb news.
+    # No basket existed, so none of them could enter the theme lane or the sector header.
+    ("희토류·영구자석", (
+        ("047400.KS", "유니온머티리얼"), ("000910.KS", "유니온"), ("011230.KS", "삼화전자"),
+        ("229640.KS", "LS에코에너지"), ("127120.KQ", "제이에스링크"), ("402490.KQ", "그린리소스"),
+        ("285490.KQ", "노바텍"), ("075970.KQ", "동국알앤에스"), ("081150.KQ", "티플랙스"),
     )),
     ("엔터·미디어", (
         ("352820.KS", "하이브"), ("035900.KQ", "JYP Ent."), ("041510.KQ", "에스엠"),
