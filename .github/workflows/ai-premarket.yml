@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'morning, evening, or replay'
+        description: 'morning, evening, replay, or check (tests KRX and the AI keys, sends nothing)'
         required: true
         default: evening
       dates:
@@ -54,6 +54,10 @@ jobs:
               break
             fi
           done
+          # First run: start from the seed history on its own branch instead of fetching 330 sessions.
+          if [[ ! -f ai-premarket-panel.csv.gz ]]; then
+            git fetch --depth 1 origin ai-premarket-seed && git show origin/ai-premarket-seed:ai-premarket-panel.csv.gz > ai-premarket-panel.csv.gz || rm -f ai-premarket-panel.csv.gz
+          fi
           true
       - name: Pick or settle
         env:
@@ -76,7 +80,7 @@ jobs:
           [[ "$MODE" == "replay" ]] && extra+=(--dates "$DATES")
           python ai_premarket.py --mode "$MODE" "${extra[@]}"
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.mode != 'replay'
+        if: always() && inputs.mode != 'replay' && inputs.mode != 'check'
         with:
           name: ai-premarket-state
           path: |

@@ -129,8 +129,19 @@ def update_panel(panel, through, fetch=krx_session):
     wanted = previous_sessions(through, HISTORY_SESSIONS)
     have = set(panel.date.dt.date) if len(panel) else set()
     missing = [d for d in wanted if d not in have]
-    with cf.ThreadPoolExecutor(2) as pool:
-        frames = [f for f in pool.map(fetch, missing) if f is not None and len(f)]
+    frames, failed = [], 0
+    for d in missing:          # one at a time: KRX blocks fast callers for a while
+        frame = fetch(d)
+        if frame is not None and len(frame):
+            frames.append(frame)
+            print(f"KRX {d}: {len(frame)} stocks", flush=True)
+            failed = 0
+        else:
+            failed += 1
+            print(f"KRX {d}: no data", flush=True)
+            if failed >= 3:
+                print("KRX is not answering; stopped fetching", flush=True)
+                break
     panel = pd.concat([panel, *frames], ignore_index=True) if frames else panel
     keep = pd.Timestamp(wanted[0])
     panel = panel[panel.date >= keep].drop_duplicates(["date", "code"], keep="last")
@@ -620,9 +631,32 @@ def build_morning(today, P, state, budget, api_key, client=None, index_loader=No
     return picks, status, judged
 
 
+def check(panel, today):
+    """Report whether the price history, KRX and the AI keys work. Sends nothing."""
+    ok = True
+    print(f"price history: {panel.date.nunique() if len(panel) else 0} sessions, last "
+          f"{panel.date.max().date() if len(panel) else None}")
+    last = previous_sessions(today - timedelta(days=1), 1)[-1]      # the last closed session
+    frame = krx_session(last)
+    print(f"KRX {last}: {'ok, %d stocks' % len(frame) if frame is not None and len(frame) else 'failed'}")
+    ok &= frame is not None and len(frame) > 0
+    probe = {"type": "object", "additionalProperties": False, "required": ["keep"],
+             "properties": {"keep": {"type": "array", "items": {"type": "integer"}}}}
+    for name, model in (("screen", GEMINI_SCREEN), ("judge", GEMINI_JUDGE)):
+        if not os.getenv("GEMINI_API_KEY"):
+            print("Gemini: no key"); ok = False; break
+        got = gemini(model, "Return the indexes of the items about weather.",
+                     "[0] 비가 온다\n[1] 주가가 올랐다", probe)
+        print(f"Gemini {name} ({model}): {'ok ' + json.dumps(got) if got is not None else 'failed'}")
+        ok &= got is not None
+    print("Claude key:", "set" if os.getenv("ANTHROPIC_API_KEY") else "not set (optional)")
+    print("DART key:", "set" if os.getenv("DART_API_KEY") else "not set")
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["morning", "evening", "replay"], required=True)
+    ap.add_argument("--mode", choices=["morning", "evening", "replay", "check"], required=True)
     ap.add_argument("--state", default="ai-premarket-state.json")
     ap.add_argument("--panel", default="ai-premarket-panel.csv.gz")
     ap.add_argument("--dates", default="", help="replay: comma-separated past session dates")
@@ -634,6 +668,8 @@ def main():
     budget = float(os.getenv("AI_MONTHLY_BUDGET_USD") or DEFAULT_BUDGET)
     api_key = os.getenv("DART_API_KEY", "").strip()
     panel = load_panel(args.panel)
+    if args.mode == "check":
+        return check(panel, today)
     if args.mode == "morning":
         if today.isoformat() not in [d.isoformat() for d in sessions_between(today, today)]:
             print("Not a KRX session"); return 0
