@@ -334,7 +334,11 @@ def usage_cost(model, usage):
 
 
 def _call(client, model, system, content, schema, effort, max_tokens=8000):
-    import anthropic
+    try:
+        import anthropic
+        api_errors = (anthropic.APIStatusError, anthropic.APIConnectionError)
+    except ImportError:       # a test client needs no SDK; the workflow installs it
+        api_errors = ()
     kwargs = dict(model=model, max_tokens=max_tokens, system=system,
                   messages=[{"role": "user", "content": content}],
                   output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}})
@@ -344,11 +348,8 @@ def _call(client, model, system, content, schema, effort, max_tokens=8000):
                                                    fallbacks="default", **kwargs)
         else:
             response = client.messages.create(**kwargs)
-    except anthropic.APIStatusError as error:
-        print(f"AI call failed ({model}): HTTP {error.status_code}")
-        return None, 0.0
-    except anthropic.APIConnectionError:
-        print(f"AI call failed ({model}): connection")
+    except api_errors as error:
+        print(f"AI call failed ({model}): {getattr(error, 'status_code', None) or type(error).__name__}")
         return None, 0.0
     cost = usage_cost(model, response.usage)
     if response.stop_reason != "end_turn":
