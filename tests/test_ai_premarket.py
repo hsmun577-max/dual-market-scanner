@@ -143,3 +143,12 @@ def test_messages_say_paper_only():
              "ai_cost": {"2026-12-29": .2}}
     summary = "\n".join(ap.summary_lines(state, date(2027, 1, 1)))
     assert "AI 비용 $0.20" in summary and "+1.08%" in summary
+
+
+def test_update_panel_stops_when_krx_stops_answering():
+    asked = []
+    def fetch(day):
+        asked.append(day)
+        return None
+    panel_, missing = ap.update_panel(pd.DataFrame(columns=ap.COLUMNS), date(2026, 12, 28), fetch)
+    assert len(asked) == 3 and panel_.empty and missing == ap.HISTORY_SESSIONS
