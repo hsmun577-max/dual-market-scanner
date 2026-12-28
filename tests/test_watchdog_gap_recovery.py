@@ -119,3 +119,26 @@ def test_external_check_forwards_late_run_proof_and_clock(monkeypatch):
                    missed_launch=missed)
     assert core.call_args.kwargs["missed_launch"] is missed
     assert core.call_args.kwargs["clock"] is clock
+
+
+def test_late_preopen_run_ends_quietly_only_after_an_earlier_delivery(monkeypatch):
+    from types import SimpleNamespace
+    target = datetime(2026, 12, 27, 22, 50, tzinfo=timezone.utc)
+    now = target + timedelta(minutes=25)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GH_TOKEN", "x")
+
+    def answer(runs):
+        return lambda *a, **k: SimpleNamespace(raise_for_status=lambda: None,
+                                               json=lambda: {"workflow_runs": runs})
+    recovery = {"id": 7, "display_title": "Preopening analysis Telegram NXT [recovery]",
+                "conclusion": "success", "updated_at": "2026-12-27T22:50:30Z"}
+    assert preopen_delivery.delivered_earlier("NXT", target, now, get=answer([recovery])) == 7
+    other = dict(recovery, display_title="Preopening analysis Telegram KRX [recovery]")
+    assert preopen_delivery.delivered_earlier("NXT", target, now, get=answer([other])) is None
+    yesterday = dict(recovery, updated_at="2026-12-26T22:50:30Z")
+    assert preopen_delivery.delivered_earlier("NXT", target, now, get=answer([yesterday])) is None
+    broken = lambda *a, **k: (_ for _ in ()).throw(OSError())
+    assert preopen_delivery.delivered_earlier("NXT", target, now, get=broken) is None
+    monkeypatch.delenv("GH_TOKEN")
+    assert preopen_delivery.delivered_earlier("NXT", target, now, get=answer([recovery])) is None
