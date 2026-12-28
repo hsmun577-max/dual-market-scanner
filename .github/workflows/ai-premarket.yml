@@ -1,0 +1,93 @@
+name: AI pre-open paper picks (KR)
+# [모의] An additional, paper-only strategy beside the existing scanner, which it does not change.
+# Mornings (about 08:05 KST) send at most 3 picks marked [모의]; after the close the run fills them
+# at the open and follows the stop and sell rule; Friday evening sends a weekly summary with the AI
+# cost. No orders are placed. AI keys are optional: GEMINI_API_KEY (free tier) is tried first,
+# ANTHROPIC_API_KEY only when the free call fails, capped by vars.AI_MONTHLY_BUDGET_USD (default 10).
+on:
+  schedule:
+    - cron: '5 23 * * 0-4'    # 08:05 KST morning list
+    - cron: '35 23 * * 0-4'   # 08:35 KST backup; a sent morning is skipped
+    - cron: '40 7 * * 1-5'    # 16:40 KST after the close
+    - cron: '30 9 * * 1-5'    # 18:30 KST backup
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'morning, evening, or replay'
+        required: true
+        default: evening
+      dates:
+        description: 'replay only: past session dates, comma separated (YYYY-MM-DD)'
+        required: false
+        default: ''
+      force:
+        description: 'morning only: send even after 09:00'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ai-premarket
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt "anthropic>=2.25,<3"
+      - name: Restore state and price history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The newest successful run that saved state (a replay run saves none).
+          runs=$(gh run list --workflow ai-premarket.yml --branch main --status success --limit 10 --json databaseId --jq '.[].databaseId') || true
+          for run in $runs; do
+            if gh run download "$run" --name ai-premarket-state --dir restore 2>/dev/null; then
+              [[ -f restore/ai-premarket-state.json ]] && cp restore/ai-premarket-state.json .
+              [[ -f restore/ai-premarket-panel.csv.gz ]] && cp restore/ai-premarket-panel.csv.gz .
+              break
+            fi
+          done
+          true
+      - name: Pick or settle
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_MONTHLY_BUDGET_USD: ${{ vars.AI_MONTHLY_BUDGET_USD || '10' }}
+          MODE: ${{ inputs.mode }}
+          DATES: ${{ inputs.dates }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [[ -z "$MODE" ]]; then
+            hour=$(TZ=Asia/Seoul date +%H)
+            if (( 10#$hour < 12 )); then MODE=morning; else MODE=evening; fi
+          fi
+          extra=()
+          [[ "$FORCE" == "true" ]] && extra+=(--force)
+          [[ "$MODE" == "replay" ]] && extra+=(--dates "$DATES")
+          python ai_premarket.py --mode "$MODE" "${extra[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode != 'replay'
+        with:
+          name: ai-premarket-state
+          path: |
+            ai-premarket-state.json
+            ai-premarket-panel.csv.gz
+          if-no-files-found: ignore
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'replay'
+        with:
+          name: ai-premarket-replay
+          path: ai-premarket-replay.json
+          if-no-files-found: ignore
+          retention-days: 30
