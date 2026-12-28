@@ -72,11 +72,13 @@ jobs:
         run: |
           [[ -d kis-log ]] || exit 0
           mv kis-log "$RUNNER_TEMP/kis-log"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           for attempt in 1 2 3; do
             rm -rf "$RUNNER_TEMP/data" && mkdir "$RUNNER_TEMP/data" && cd "$RUNNER_TEMP/data"
-            git init -q && git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            git init -q
+            # The identity belongs to this fresh repository, not the checkout.
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
             if git fetch -q --depth=1 origin kis-log-data; then git checkout -q FETCH_HEAD; else git checkout -q --orphan kis-log-data; fi
             cp -r "$RUNNER_TEMP/kis-log" .
             git add kis-log
