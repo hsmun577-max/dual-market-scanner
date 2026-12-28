@@ -62,13 +62,25 @@ def universe(watch_state=None, scan=None, ranked=(), limit=MAX_SYMBOLS):
     return codes[:limit]
 
 
+def safe_body(client, path, tr_id, params, attempts=2):
+    """One record's request, tried twice. A timeout on one symbol must not end the phase
+    (12/28 04:47 and 08:15 KST runs stopped on a single 5-second read timeout)."""
+    for attempt in range(attempts):
+        try:
+            return client.get_body(path, tr_id, params)
+        except Exception as error:
+            if attempt + 1 == attempts:
+                print(f"KIS_LOG {tr_id} {params.get('FID_INPUT_ISCD', '')}: {type(error).__name__}", flush=True)
+    return None
+
+
 def snapshot(client, kind, codes, at):
     rows = {}
     calls = {"premarket": (BOOK, PRICE, TRADES), "close": (BOOK, PRICE, TRADES), "after": (INVESTOR,)}[kind]
     for code in codes:
         row = {}
         for path, tr_id in calls:
-            body = client.get_body(path, tr_id, {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
+            body = safe_body(client, path, tr_id, {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
             if body:
                 row[tr_id] = {key: body.get(key) for key in ("output", "output1", "output2") if key in body}
         rows[code] = row or {"status": "unavailable"}
@@ -125,7 +137,7 @@ def main():
         if wait > 0:
             clock.sleep(wait)
         at = datetime.now(SEOUL)
-        rank = client.get_body(*RANK, RANK_PARAMS) or {}
+        rank = safe_body(client, *RANK, RANK_PARAMS) or {}
         ranked = [row.get("mksc_shrn_iscd") for row in rank.get("output") or []]
         codes = universe(load(args.watch_state), load(args.scan), ranked)
         record = snapshot(client, args.phase, codes, at)

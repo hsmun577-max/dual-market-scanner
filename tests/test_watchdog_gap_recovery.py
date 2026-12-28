@@ -142,3 +142,17 @@ def test_late_preopen_run_ends_quietly_only_after_an_earlier_delivery(monkeypatc
     assert preopen_delivery.delivered_earlier("NXT", target, now, get=broken) is None
     monkeypatch.delenv("GH_TOKEN")
     assert preopen_delivery.delivered_earlier("NXT", target, now, get=answer([recovery])) is None
+
+
+def test_late_preopen_lookup_asks_github_in_utc(monkeypatch):
+    from types import SimpleNamespace
+    seen = {}
+    def get(url, params, **kw):
+        seen.update(params)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"workflow_runs": []})
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GH_TOKEN", "x")
+    target = datetime.fromisoformat("2026-12-28T08:50:00+09:00")
+    preopen_delivery.delivered_earlier("KRX", target, target + timedelta(hours=1), get=get)
+    # 08:50 KST minus 6 hours is 17:50 UTC the day before; the KRX recovery ran at 22:06 UTC.
+    assert seen["created"] == ">=2026-12-27T17:50:00Z"

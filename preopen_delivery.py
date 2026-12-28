@@ -57,7 +57,8 @@ def delivered_earlier(market, target, now, get=None):
     repo, token = os.getenv("GITHUB_REPOSITORY"), os.getenv("GH_TOKEN")
     if not repo or not token:
         return None
-    since = (target - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The plan's times carry the venue's offset (+09:00); GitHub's filter reads UTC.
+    since = (target - timedelta(hours=6)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         response = (get or requests.get)(
             f"https://api.github.com/repos/{repo}/actions/workflows/preopen-delivery.yml/runs",
