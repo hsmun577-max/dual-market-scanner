@@ -46,6 +46,41 @@ def skip_delivery(market, now, reason, window=None):
     print("PREOPEN_SKIPPED=" + reason, flush=True)
 
 
+def delivered_earlier(market, target, now, get=None):
+    """Id of a successful run for this market's window that ended before ``now``, else None.
+
+    GitHub often starts the scheduled runs hours late; the watchdog's recovery run then
+    delivers on time and the late scheduled run can only refuse a stale resend. That refusal
+    is not a failure when the delivery already happened. Any API problem keeps the failure.
+    """
+    import requests
+    repo, token = os.getenv("GITHUB_REPOSITORY"), os.getenv("GH_TOKEN")
+    if not repo or not token:
+        return None
+    since = (target - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        response = (get or requests.get)(
+            f"https://api.github.com/repos/{repo}/actions/workflows/preopen-delivery.yml/runs",
+            params={"branch": "main", "status": "success", "created": f">={since}", "per_page": 50},
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            timeout=15)
+        response.raise_for_status()
+        runs = response.json().get("workflow_runs") or []
+    except Exception:
+        return None
+    title = f"Preopening analysis Telegram {market}"
+    for run in runs:
+        name = (run.get("display_title") or "").strip()
+        if name in (title, title + " [recovery]") and run.get("conclusion") == "success":
+            try:
+                updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+            except (KeyError, ValueError):
+                continue
+            if updated <= now and updated >= target - timedelta(hours=6):
+                return run.get("id")
+    return None
+
+
 def wait_until(target, *, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep):
     while (left := (target-clock()).total_seconds()) > 0:
         sleep(min(20,left))
@@ -107,6 +142,11 @@ def main():
     scheduled = os.getenv('GITHUB_EVENT_NAME') == 'schedule' or os.getenv('SCANNER_AUTO_RECOVERY') == 'true'
     if now>=deadline or (scheduled and now>=target):
         skip_delivery(args.market, now, 'missed_delivery_window', window)
+        earlier = delivered_earlier(args.market, target, now)
+        if earlier:
+            print(f"::notice::{args.market} preopen analysis was already delivered by run {earlier}; "
+                  "this late scheduled run has nothing to resend.", flush=True)
+            return
         raise SystemExit('Preopen delivery window missed; no stale resend')
     prepare_at=target-timedelta(minutes=30)
     while datetime.now(timezone.utc)<prepare_at:
