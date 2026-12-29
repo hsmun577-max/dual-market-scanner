@@ -105,14 +105,34 @@ def domestic_bars(client, symbol, opens, closes, *, market="KRX"):
 
 
 def domestic_quote(client, symbol, *, market="KRX"):
-    body = _get(client, "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
-                {"FID_COND_MRKT_DIV_CODE": "NX" if market == "NXT" else "J", "FID_INPUT_ISCD": symbol})
-    output = body.get("output") or {}
-    ask, bid = _number(output.get("askp1")), _number(output.get("bidp1"))
+    """Top of book and last trade for one Korean listing.
+
+    The order book is `inquire-asking-price-exp-ccn` (FHKST01010200, ``output1`` askp1/bidp1).
+    `inquire-price` (FHKST01010100) carries no book fields, so reading askp1/bidp1 from it
+    always came back empty and every live quote fell back to the previous close
+    (2026-12-29: 한화시스템 '보유' 수익률이 전일 종가 70,100원 기준으로 계산됨).
+    The last trade is the book's ``output2.stck_prpr``, else `inquire-price`'s.
+    """
+    venue = "NX" if market == "NXT" else "J"
+    params = {"FID_COND_MRKT_DIV_CODE": venue, "FID_INPUT_ISCD": symbol}
+    body = _get(client, "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
+                "FHKST01010200", params)
+    book = body.get("output1") or {}
+    detail = body.get("output2") or {}
+    if not isinstance(book, dict) or not isinstance(detail, dict):
+        return None
+    ask, bid = _number(book.get("askp1")), _number(book.get("bidp1"))
     if not ask or not bid or ask <= 0 or bid <= 0 or ask < bid:
         return None
+    price = _number(detail.get("stck_prpr"))
+    if not price or price <= 0:
+        output = _get(client, "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
+                      params).get("output") or {}
+        price = _number(output.get("stck_prpr")) if isinstance(output, dict) else None
+    if not price or price <= 0:
+        return None
     return {"bid": bid, "ask": ask, "spread_pct": round((ask - bid) * 200 / (ask + bid), 4),
-            "price": _number(output.get("stck_prpr")), "source": "KIS REST inquire-price"}
+            "price": price, "source": "KIS REST inquire-asking-price"}
 
 
 def overseas_bars(client, symbol, opens, closes, exchange=None):
