@@ -56,15 +56,30 @@ class RestFallbackTests(unittest.TestCase):
                 self.assertEqual(get.call_args.args[-1]["FID_COND_MRKT_DIV_CODE"], code)
                 self.assertEqual(get.call_args.args[-1]["FID_INPUT_HOUR_1"], "091500")
 
-    def test_domestic_quote_requires_a_real_ask_and_bid(self):
+    def test_domestic_quote_reads_the_order_book_endpoint(self):
         client = Mock(headers={})
-        with _patched_get({"output": {"askp1": "101", "bidp1": "100", "stck_prpr": "100"}}):
-            quote = rest_fallback.domestic_quote(client, "005930")
-        self.assertEqual(quote["ask"], 101)
-        self.assertEqual(quote["bid"], 100)
-        self.assertAlmostEqual(quote["spread_pct"], (101 - 100) * 200 / 201, places=4)
-        with _patched_get({"output": {"askp1": "0", "bidp1": "0"}}):
-            self.assertIsNone(rest_fallback.domestic_quote(client, "005930"))
+        book = {"output1": {"askp1": "79200", "bidp1": "79100"}, "output2": {"stck_prpr": "79100"}}
+        with patch("rest_fallback._get", return_value=book) as get:
+            quote = rest_fallback.domestic_quote(client, "272210")
+        self.assertEqual(get.call_args.args[2], "FHKST01010200")
+        self.assertEqual((quote["ask"], quote["bid"], quote["price"]), (79200, 79100, 79100))
+        self.assertAlmostEqual(quote["spread_pct"], 100 * 200 / 158300, places=4)
+
+    def test_inquire_price_alone_has_no_book_and_gives_no_quote(self):
+        # The real FHKST01010100 output: a last price but no askp1/bidp1.
+        price_only = {"output": {"stck_prpr": "79100", "prdy_vrss": "9000"}}
+        with patch("rest_fallback._get", return_value=price_only):
+            self.assertIsNone(rest_fallback.domestic_quote(Mock(headers={}), "272210"))
+
+    def test_last_price_falls_back_to_inquire_price(self):
+        responses = {"FHKST01010200": {"output1": {"askp1": "101", "bidp1": "100"}, "output2": {}},
+                     "FHKST01010100": {"output": {"stck_prpr": "100"}}}
+        with patch("rest_fallback._get", side_effect=lambda c, path, tr, params, **kw: responses[tr]):
+            self.assertEqual(rest_fallback.domestic_quote(Mock(headers={}), "005930")["price"], 100)
+
+    def test_domestic_quote_requires_a_real_ask_and_bid(self):
+        with _patched_get({"output1": {"askp1": "0", "bidp1": "0"}, "output2": {"stck_prpr": "100"}}):
+            self.assertIsNone(rest_fallback.domestic_quote(Mock(headers={}), "005930"))
 
 
 class _patched_get:

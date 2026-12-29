@@ -216,7 +216,9 @@ def quote_for(market, symbol, at, client=None):
     from exchange_calendars import get_calendar
     close = get_calendar("XKRX" if market == "KR" else "XNYS").session_close(
         session.isoformat()).to_pydatetime()
-    return value, f"{session:%m/%d} 종가", close
+    # During the session a close is not today's price: say the live read failed.
+    missed = " · 현재가 조회 실패" if session_state(market, at) == "open" else ""
+    return value, f"{session:%m/%d} 종가{missed}", close
 
 
 def quotes_for(rows, at):
