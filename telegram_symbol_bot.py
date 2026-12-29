@@ -10,8 +10,15 @@ from urllib.request import Request, urlopen
 
 from telegram_text import split_telegram_text
 
-HELP = "종목명이나 티커 하나를 보내주세요. 예) 삼성전자, 005930, NVDA\n보유 종목은 1:1 채팅에서 ‘보유’를 보내세요."
+HELP = ("종목명이나 티커 하나를 보내주세요. 예) 삼성전자, 005930, NVDA\n"
+        "보유 종목은 1:1 채팅에서 ‘보유’를 보내세요.\n"
+        "직접 등록: ‘매수 에스티팜 84348’ · 해제: ‘매도 에스티팜’")
 HOLDINGS_REQUEST = object()
+HOLDING_COMMAND_TIMEOUT = 90
+
+
+class HoldingCommand(tuple):
+    """A private ‘매수 종목 가격’ / ‘매도 종목’ request: (action, query, price)."""
 ANALYSIS_TIMEOUT = 240
 # 서버가 기다려 주는 long polling 한 번의 길이와, --serve가 기본으로 버티는 시간.
 LONG_POLL_SECONDS = 25
@@ -65,6 +72,11 @@ class Telegram:
         command, _, argument = text.partition(" ")
         if text == "보유" or command.split("@")[0].lower() == "/holdings":
             return HOLDINGS_REQUEST if chat.get("type") == "private" else None
+        from manual_holdings import parse_command
+        parsed = parse_command(text)
+        if parsed is not None:
+            # A holding and its price are personal: never registered from a group.
+            return HoldingCommand(parsed) if chat.get("type") == "private" else None
         if command.split("@")[0].lower() == "/analyze":
             return argument.strip()
         if chat.get("type") == "private":
@@ -100,6 +112,12 @@ def run_analysis(analyse, query):
         except (subprocess.SubprocessError, OSError, ValueError):
             print("Holdings status unavailable", flush=True)
             return "보유 목록 또는 시세를 확인하지 못했어요. 잠시 후 ‘보유’를 다시 보내주세요."
+    if isinstance(query, HoldingCommand):
+        try:
+            return holding_command_with_deadline(query)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            print("Holding command unavailable", flush=True)
+            return "보유 등록을 처리하지 못했어요. 잠시 후 같은 내용을 다시 보내주세요."
     if not query or query in {"/start", "/help"} or len(query) > 80:
         return HELP
     try:
@@ -178,10 +196,28 @@ def analyse_with_deadline(query):
     return json.loads(result.stdout)
 
 
-def holdings_with_deadline():
-    # Never give the read-only worker Telegram credentials.
+def worker_env():
+    """The worker's environment: no Telegram credentials, only the derived holdings key."""
+    from manual_holdings import KEY_ENV, key_from_token
     env = {k: v for k, v in os.environ.items()
            if k not in {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}}
+    if os.environ.get("TELEGRAM_BOT_TOKEN"):
+        env[KEY_ENV] = key_from_token(os.environ["TELEGRAM_BOT_TOKEN"]).decode()
+    return env
+
+
+def holding_command_with_deadline(command):
+    action, query, price = command
+    result = subprocess.run([sys.executable, "-m", "manual_holdings"], env=worker_env(),
+                            input=json.dumps(dict(action=action, query=query, price=price)),
+                            encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=HOLDING_COMMAND_TIMEOUT, check=True)
+    return json.loads(result.stdout)
+
+
+def holdings_with_deadline():
+    # Never give the read-only worker Telegram credentials.
+    env = worker_env()
     result = subprocess.run([sys.executable, "-m", "telegram_holdings"], env=env,
                             encoding="utf-8", stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=110, check=True)

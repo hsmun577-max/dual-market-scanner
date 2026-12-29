@@ -10,7 +10,8 @@ on:
       - '.github/workflows/telegram-symbol-analysis.yml'
 
 permissions:
-  contents: read
+  # write: the encrypted manual-holdings file on its own branch (매수/매도 commands).
+  contents: write
   actions: read
 
 concurrency:
