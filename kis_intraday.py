@@ -60,6 +60,8 @@ OBSERVATION_STATUSES = {
     "supply_lead_quiet": "supply_lead_quiet_observation_only",
 }
 OBSERVATION_ONLY_SOURCES = frozenset(OBSERVATION_STATUSES)
+# Today's news names are ordinary candidates: the standard entry gates, not the theme lane's.
+NEWS_LEAD_SOURCE = "news_lead"
 from tradable_signal import floor_order_price, support_stop_reason
 from provider_retry import call as provider_call, isolate_yfinance_cache, transient
 from scanner import (KR_SYMBOL_NAMES, MARKET_INDEX_SYMBOLS, US_SYMBOL_NAMES,
@@ -2475,7 +2477,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                 sectors=(sector_snapshot or {}).get("rows", []),
                 volume_baseline=(volume_baseline or {}).get(symbol), require_pullback=True,
                 allow_resistance_hold=True, theme_observation=symbol in theme_observations
-                                  and theme_observations[symbol].get("source") not in impulse_watch.RETEST_SOURCES,
+                                  and theme_observations[symbol].get("source") not in
+                                  impulse_watch.RETEST_SOURCES | {NEWS_LEAD_SOURCE},
                 impulse_setup=(theme_observations[symbol] if
                                theme_observations.get(symbol, {}).get("source") in impulse_watch.RETEST_SOURCES
                                else None),
@@ -4373,6 +4376,30 @@ def main():
                     theme_observations[code] = {"source": "supply_lead_quiet"}
             dump(Path("KRX-watch-recheck.json"), dict(session=today, scheduled_at=scheduled_open.isoformat(),
                                                      source_status=handoff_status, watch=recheck))
+        if market == "KRX":
+            # Today's 특징주·policy·report headlines, read just before the tape opens
+            # (08:5x, 09:50, 13:00) so pre-open reports and morning policy news are seen.
+            # The same entry gates apply; this only adds the name to the watched tape.
+            try:
+                import news_lead_watch
+                scan = json.loads(Path("opening-scan/latest.json").read_text(encoding="utf-8-sig"))
+                news_leads = news_lead_watch.discover(scan, previous_session.isoformat(),
+                                                      datetime.now(KST), exclude=set(symbols))
+                protected = (set(economic_symbols) | set(theme_observations) | set(opening_strength)
+                             | {code for code, item in recheck.items() if item.get("status") != "not_assigned"})
+                for code, item in news_leads.items():
+                    if len(symbols) >= 18:
+                        victim = next((s for s in reversed(symbols) if s not in protected), None)
+                        if victim is None:
+                            break
+                        symbols.remove(victim)
+                    symbols.append(code)
+                    theme_observations[code] = item
+                    protected.add(code)
+                    KR_SYMBOL_NAMES[item["symbol"]] = item["name"]
+                print(news_lead_watch.log_line(market, news_leads), flush=True)
+            except Exception as exc:
+                print(f"{market} 당일 뉴스·리포트 후보 조회 실패 ({type(exc).__name__})", flush=True)
         bearish_pool = {}
         if market=="KRX":
             reference = swing_pool or swing_entry.universe(Path("opening-scan/latest.json"),
@@ -4383,7 +4410,7 @@ def main():
                             if item.get('source') == issuer_surge_watch.SOURCE]
             filing_codes = [code for code, item in theme_observations.items() if item.get('source') == FILING_SOURCE]
             theme_codes = [code for code in theme_observations if theme_observations[code].get("source") not in
-                           (impulse_watch.RETEST_SOURCES | OBSERVATION_ONLY_SOURCES)]
+                           (impulse_watch.RETEST_SOURCES | OBSERVATION_ONLY_SOURCES | {NEWS_LEAD_SOURCE})]
             if filing_codes:
                 print(f"{market} 주요 공시 관찰(매수 아님): {', '.join(filing_codes)}", flush=True)
             if theme_codes:
