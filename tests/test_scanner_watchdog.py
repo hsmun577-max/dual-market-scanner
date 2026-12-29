@@ -285,3 +285,38 @@ def test_fresh_regular_can_replace_only_explicit_launch_only_failures():
             assert not audit(target+timedelta(minutes=121), get_runs=lambda *a: prior,
                              dispatch=send, enabled=True, missed_launch=lambda item: True)
             send.assert_not_called()
+
+
+def test_ai_morning_list_is_recovered_once_before_0805():
+    from zoneinfo import ZoneInfo
+    from scanner_watchdog import AI_FILE, AI_TITLE, ai_morning_decision, dispatch_inputs
+    seoul = ZoneInfo("Asia/Seoul")
+    target = datetime(2026, 12, 30, 8, 5, tzinfo=seoul)
+    now = datetime(2026, 12, 30, 7, 10, tzinfo=seoul)
+
+    def run(event, status="completed", conclusion="success", created=now - timedelta(minutes=20)):
+        return {"display_title": AI_TITLE, "event": event, "status": status, "conclusion": conclusion,
+                "created_at": created.isoformat()}
+    assert ai_morning_decision([], now, target) == "recover_missing_or_failed_run"
+    # Yesterday's late 13:34 morning cron and an evening run are outside the lookback.
+    assert ai_morning_decision([run("schedule", created=now - timedelta(hours=18))], now, target) \
+        == "recover_missing_or_failed_run"
+    assert ai_morning_decision([run("workflow_dispatch")], now, target) == "recovery_already_requested"
+    assert ai_morning_decision([run("schedule")], now, target) == "morning_already_ran"
+    assert ai_morning_decision([run("schedule", conclusion="failure")], now, target) == "recover_missing_or_failed_run"
+    assert ai_morning_decision([run("schedule", status="in_progress", conclusion=None)], now, target) == "runner_active"
+    assert ai_morning_decision([], target - timedelta(minutes=5), target) == "outside_recovery_window"
+    assert dispatch_inputs(AI_FILE, "mode", "morning", False) == {"mode": "morning"}
+
+
+def test_ai_morning_slot_on_kr_sessions_only_including_late_open():
+    from zoneinfo import ZoneInfo
+    from scanner_watchdog import AI_FILE
+    seoul = ZoneInfo("Asia/Seoul")
+
+    def ai_slots(day):
+        return [row for row in today_slots(datetime(*day, 7, 0, tzinfo=seoul)) if row[0] == AI_FILE]
+    assert len(ai_slots((2026, 12, 30))) == 1
+    assert ai_slots((2026, 12, 31)) == [] and ai_slots((2027, 1, 1)) == []
+    slot, = ai_slots((2027, 1, 4))              # KRX opens at 10:00 that day
+    assert slot[4].hour == 8 and slot[4].minute == 5
