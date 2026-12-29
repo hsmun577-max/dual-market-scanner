@@ -1,7 +1,7 @@
 """Private Telegram status for recorded scanner-signal positions, never account holdings."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import json
 import math
 import os
@@ -190,6 +190,35 @@ def load_states(at, runner=subprocess.run):
     return states, max(recent, default=None), fully_covered
 
 
+NXT_AFTER_HOURS = (time(15, 40), time(20, 0))
+
+
+def nxt_after_hours(market, at):
+    """Whether NXT's after-market (15:40–20:00 KST) is trading on a KRX session day."""
+    local = at.astimezone(KR_ZONE)
+    if market != "KR" or not NXT_AFTER_HOURS[0] <= local.time() < NXT_AFTER_HOURS[1]:
+        return False
+    from exchange_calendars import get_calendar
+    return bool(get_calendar("XKRX").is_session(local.date().isoformat()))
+
+
+def nxt_quote(symbol, at, client):
+    """The NXT after-market last trade with a real two-sided book, or None.
+
+    Only names listed on NXT trade there; any other name has no NXT book and keeps the
+    KRX close.
+    """
+    import rest_fallback
+    try:
+        quote = rest_fallback.domestic_quote(client, symbol.split(".")[0], market="NXT")
+    except Exception:
+        return None
+    value = positive((quote or {}).get("price"))
+    if value is None:
+        return None
+    return value, f"{at.astimezone(KR_ZONE):%m/%d %H:%M} NXT 애프터장", at
+
+
 def quote_for(market, symbol, at, client=None):
     from live_quote import fetch, session_state
     if session_state(market, at) == "open" and client is not None:
@@ -197,6 +226,10 @@ def quote_for(market, symbol, at, client=None):
         value = positive(tick.get("price")) if tick.get("status") == "observed" else None
         if value is not None:
             return value, f"{at.astimezone(KR_ZONE):%m/%d %H:%M} 장중 조회", at
+    if client is not None and nxt_after_hours(market, at):
+        after = nxt_quote(symbol, at, client)
+        if after is not None:
+            return after
 
     # Without a verified current quote, use only the most recent completed close.
     # A suspended name or a stale data provider is not advertised as current.
@@ -224,7 +257,8 @@ def quote_for(market, symbol, at, client=None):
 def quotes_for(rows, at):
     from live_quote import _client, session_state
     client = None
-    if any(session_state(row["market"], at) == "open" for row in rows):
+    if any(session_state(row["market"], at) == "open" or nxt_after_hours(row["market"], at)
+           for row in rows):
         client, _ = _client()
 
     def worker(row):

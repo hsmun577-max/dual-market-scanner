@@ -152,5 +152,26 @@ class BotTests(unittest.TestCase):
         self.assertEqual(bot.query(self.update("에스티팜")), "에스티팜")
 
 
+class AfterHoursQuoteTests(unittest.TestCase):
+    """NXT 애프터장(15:40–20:00) 시세로 보유 수익률을 본다(2026-12-29 요청)."""
+    AFTER = datetime(2026, 12, 29, 7, 10, tzinfo=timezone.utc)   # 16:10 KST, a KRX session day
+
+    def test_window(self):
+        self.assertTrue(telegram_holdings.nxt_after_hours("KR", self.AFTER))
+        self.assertFalse(telegram_holdings.nxt_after_hours("KR", datetime(2026, 12, 29, 6, 35, tzinfo=timezone.utc)))
+        self.assertFalse(telegram_holdings.nxt_after_hours("KR", datetime(2026, 12, 29, 11, 5, tzinfo=timezone.utc)))
+        self.assertFalse(telegram_holdings.nxt_after_hours("US", self.AFTER))
+        self.assertFalse(telegram_holdings.nxt_after_hours("KR", datetime(2026, 12, 27, 7, 10, tzinfo=timezone.utc)))
+
+    def test_after_hours_uses_the_nxt_book(self):
+        from unittest.mock import patch
+        book = dict(bid=79300, ask=79400, price=79400, spread_pct=0.13)
+        with patch("rest_fallback.domestic_quote", return_value=book) as quote:
+            value, label, _ = telegram_holdings.quote_for("KR", "272210.KS", self.AFTER, client=object())
+        self.assertEqual(quote.call_args.kwargs["market"], "NXT")
+        self.assertEqual(value, 79400)
+        self.assertIn("NXT 애프터장", label)
+
+
 if __name__ == "__main__":
     unittest.main()
