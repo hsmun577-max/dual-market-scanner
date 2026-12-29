@@ -2812,7 +2812,11 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
         coverage["volume_gate_sensitivity"] = volume_sensitivity(coverage["entry_gates"])
         print(f"{samples_path.stem} 판정 집계 {json.dumps(counts)} ({source})", flush=True)
         for symbol, status in decisions.items():
-            print(f"{samples_path.stem} {symbol} 판정 {status}", flush=True)
+            gate = coverage["entry_gates"].get(symbol) or {}
+            volume = gate.get("same_slot_volume")
+            extra = (f" 돌파 {gate.get('slot_3_break')} 거래량 {volume:.2f}배"
+                     if isinstance(volume, (int, float)) else "")
+            print(f"{samples_path.stem} {symbol} 판정 {status}{extra}", flush=True)
         dump(samples_path.with_name(f"{samples_path.stem}-decisions-replay.json"),
              {"signal_at": decision_at.isoformat(), "counts": counts, "symbols": decisions,
               "composite_scores": composite_scores, "source": source,
@@ -3715,6 +3719,17 @@ WATCH_NEXT = {
 }
 
 
+# A stock watched only because it neither broke the opening high nor drew volume (same-slot
+# volume at or below this ratio) is left off the watch list (user's request, 2026-12-29).
+WEAK_NO_BREAKOUT_VOLUME = 0.8
+
+
+def weak_no_breakout(status, audit):
+    ratio = (audit or {}).get("same_slot_volume")
+    return (status == "no_confirmed_breakout" and (audit or {}).get("slot_3_break") is False
+            and ratio is not None and ratio <= WEAK_NO_BREAKOUT_VOLUME)
+
+
 def named_watch_lines(market, decisions, audits, companies, catalysts, triggers, excluded, bearish=None):
     """Explain actual per-symbol outcomes; this renderer never promotes an observation."""
     overseas = market.startswith("US")
@@ -3727,6 +3742,8 @@ def named_watch_lines(market, decisions, audits, companies, catalysts, triggers,
         catalyst, trigger = catalysts.get(code) or {}, triggers.get(code) or {}
         status = (decisions or {}).get(code)
         audit = audits.get(code) or {}
+        if not (catalyst or trigger or bearish.get(code)) and weak_no_breakout(status, audit):
+            continue
         ticker = code[4:] if overseas else code
         bear = bearish.get(code) or {}
         name = (bear.get("name") or catalyst.get("name") or trigger.get("name")
