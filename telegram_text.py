@@ -288,6 +288,10 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
             ("⑥ 보유/매도 종목 · 스캐너 추적", positions),
         )
         # Two symbols can legitimately share an identical price/date detail line.
+        alerts = [line for line in positions if isinstance(line, str) and line.startswith("🚨")]
+        if alerts:
+            # A registered holding at its stop must not wait at the bottom of a long message.
+            sections = (("🚨 보유 종목 매도 검토", alerts), *sections)
         blocks = [(label, clean(body, dedupe=body is not positions)) for label, body in sections]
         return "\n\n".join("\n".join([label, *body]) for label, body in blocks if body)
     return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (

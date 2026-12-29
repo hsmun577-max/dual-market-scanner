@@ -236,7 +236,23 @@ def quotes_for(rows, at):
         return list(pool.map(worker, rows))
 
 
-def reply(at, load=load_states, lookup=quotes_for):
+def manual_lines(market, at, compact):
+    """The user's own registered holdings; never fails the scanner part of the reply."""
+    try:
+        from manual_holdings import market_lines
+        return market_lines(market, at, compact=compact)
+    except Exception as exc:
+        print(f"Manual holdings unavailable ({type(exc).__name__})", flush=True)
+        return ["직접 등록한 보유 종목을 읽지 못했어요."]
+
+
+def reply(at, load=load_states, lookup=quotes_for, manual=None):
+    own = (manual or manual_lines)(None, at, False)
+    scanner = scanner_reply(at, load, lookup)
+    return "\n\n".join([*(["\n".join(own)] if own else []), scanner])
+
+
+def scanner_reply(at, load=load_states, lookup=quotes_for):
     states, newest, complete = load(at)
     if newest is None:
         return "스캐너 보유 기록을 확인할 수 없어요. 실제 보유 여부를 뜻하지 않아요."
@@ -289,7 +305,13 @@ if __name__ == "__main__":
     print(json.dumps(result, ensure_ascii=False))
 
 
-def compact_report_rows(market, at, load=load_states):
+def compact_report_rows(market, at, load=load_states, manual=None):
+    """The user's registered holdings first, then saved scanner signals."""
+    own = (manual or manual_lines)(market, at, True)
+    return [*own, *scanner_report_rows(market, at, load)]
+
+
+def scanner_report_rows(market, at, load=load_states):
     """Read saved scanner signals only; ongoing actions and fills are not inferred."""
     from exit_watch import format_block
     try:
