@@ -32,7 +32,7 @@ import pandas as pd
 import ai_premarket as ap
 
 FUND_TYPES = (("pen", "6000"), ("trust", "3000"), ("pef", "3100"))
-FUND_SESSIONS = 30              # kept history; the signal needs 10
+FUND_SESSIONS = 60              # kept history; the signal needs 10
 TOP_SHARE = .05
 MAX_EXTENSION = 1.15
 MAX_DAY_GAIN = .20
@@ -45,31 +45,44 @@ MIN_PRICE = 1000
 FUND_COLUMNS = ["date", "code", "pen", "trust", "pef"]
 VERIFIED = "all_groups_verified"
 SIGNAL_FUND_SESSIONS = 10
+SIGNAL_PRICE_SESSIONS = 21  # 20 daily returns need 21 valid closes.
+FINAL_PRICE_COLUMNS = "date code name mkt open high low close value cap frgn".split()
+FINAL_PRICE_VERIFIED = "final_price_and_foreign_verified"
 FINAL_DATA_HOUR = 20  # KRX final flow publication (KST); earlier snapshots are not final.
 
 
 # ---------------------------------------------------------------- fund flows (KRX)
+def investor_group(rows):
+    # An empty group is not evidence that no investors traded. KRX may return []
+    # for a not-yet-published session or an API error.
+    if not isinstance(rows, list) or not rows:
+        return None
+    group = {}
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("ISU_SRT_CD") or "NETBID_TRDVAL" not in r:
+            return None
+        ticker = str(r["ISU_SRT_CD"])
+        value = ap._num(r["NETBID_TRDVAL"])
+        if not np.isfinite(value) or (ticker in group and group[ticker] != value):
+            return None
+        group[ticker] = value
+    return group
+
+
+def read_group(day, code, fetch):
+    s = day.strftime("%Y%m%d")
+    return investor_group(fetch(dict(bld="dbms/MDC/STAT/standard/MDCSTAT02401", locale="ko_KR",
+                                     mktId="ALL", invstTpCd=code, strtDd=s, endDd=s,
+                                     share="2", money="3", csvxls_isNo="false")))
+
+
 def fund_session(day, fetch=ap.krx):
     """Net buying (원) by pension funds, investment trusts and private funds for every stock."""
-    s = day.strftime("%Y%m%d")
     flows = {}
     for kind, code in FUND_TYPES:
-        rows = fetch(dict(bld="dbms/MDC/STAT/standard/MDCSTAT02401", locale="ko_KR", mktId="ALL",
-                          invstTpCd=code, strtDd=s, endDd=s, share="2", money="3", csvxls_isNo="false"))
-        # An empty group is not evidence that no investors traded. KRX may return []
-        # for a not-yet-published session or an API error. Only a successful nonempty,
-        # internally valid group allows absent individual names to mean no trades.
-        if not isinstance(rows, list) or not rows:
+        group = read_group(day, code, fetch)
+        if group is None:
             return None
-        group = {}
-        for r in rows:
-            if not isinstance(r, dict) or not r.get("ISU_SRT_CD") or "NETBID_TRDVAL" not in r:
-                return None
-            ticker = str(r["ISU_SRT_CD"])
-            value = ap._num(r["NETBID_TRDVAL"])
-            if not np.isfinite(value) or (ticker in group and group[ticker] != value):
-                return None
-            group[ticker] = value
         flows[kind] = group
     codes = sorted(set().union(*flows.values()))
     frame = pd.DataFrame([(pd.Timestamp(day), c, *(flows[k].get(c, 0.0) for k, _ in FUND_TYPES))
@@ -131,6 +144,83 @@ def load_funds(path):
     return frame
 
 
+def final_price_session(day, fetch=ap.krx):
+    """Separate final-session price/foreign cache, never use the AI intraday price cache.
+    Caller must request only past final sessions (final_session)."""
+    rows = fetch(dict(bld="dbms/MDC/STAT/standard/MDCSTAT01501", locale="ko_KR",
+                      mktId="ALL", trdDd=day.strftime("%Y%m%d"), share="1", money="1",
+                      csvxls_isNo="false"))
+    if not isinstance(rows, list) or not rows:
+        return None
+    foreign = read_group(day, "9000", fetch)
+    if foreign is None:
+        return None
+    result, seen = [], set()
+    fields = ("TDD_OPNPRC", "TDD_HGPRC", "TDD_LWPRC", "TDD_CLSPRC", "ACC_TRDVAL", "MKTCAP")
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        if row.get("MKT_ID") not in ("STK", "KSQ"):
+            continue
+        ticker, name = row.get("ISU_SRT_CD"), row.get("ISU_ABBRV")
+        if not ticker or not name or ticker in seen:
+            return None
+        seen.add(ticker)
+        values = [ap._num(row.get(field)) for field in fields]
+        # KRX lists suspended/nontraded stocks too. Do not fabricate their bars.
+        if not all(np.isfinite(v) for v in values):
+            continue
+        o, h, l, c, value, cap = values
+        if not (0 < l <= min(o, c) <= max(o, c) <= h and value > 0 and cap > 0):
+            continue
+        result.append((pd.Timestamp(day), str(ticker), name, row["MKT_ID"], *values,
+                       foreign.get(str(ticker), 0.0)))
+    if not result:
+        return None
+    return pd.DataFrame(result, columns=FINAL_PRICE_COLUMNS).assign(**{FINAL_PRICE_VERIFIED: True})
+
+
+def load_final_panel(path):
+    p = Path(path)
+    if not p.exists():
+        return pd.DataFrame(columns=[*FINAL_PRICE_COLUMNS, FINAL_PRICE_VERIFIED])
+    frame = pd.read_csv(p, dtype={"code": str})
+    frame["date"] = pd.to_datetime(frame.date)
+    # Explicit evidence is mandatory. An AI price cache can contain intraday bars and
+    # substituted zero foreign flow, so legacy/no-provenance rows must never be reused.
+    if FINAL_PRICE_VERIFIED not in frame:
+        raise ValueError("Not a verified final-price cache; use a separate --panel path")
+    return frame[frame[FINAL_PRICE_VERIFIED].eq(True)].copy()
+
+
+def update_final_panel(panel, through, fetch=final_price_session, *, pending=()):
+    wanted = ap.previous_sessions(through, ap.HISTORY_SESSIONS)
+    have = set(panel.date.dt.date) if len(panel) else set()
+    start = max(0, len(wanted) - (SIGNAL_PRICE_SESSIONS + 5 - 1))
+    for d in pending:
+        d = pd.Timestamp(d).date()
+        if d in wanted:
+            start = min(start, max(0, wanted.index(d) - SIGNAL_PRICE_SESSIONS + 1))
+    frames, failed = [], 0
+    for d in [d for d in wanted[start:] if d not in have]:
+        frame = fetch(d)
+        if frame is not None and len(frame) and frame[FINAL_PRICE_VERIFIED].eq(True).all():
+            frames.append(frame)
+            print(f"KRX final price/foreign {d}: {len(frame)} stocks", flush=True)
+            failed = 0
+        else:
+            failed += 1
+            print(f"KRX final price/foreign {d}: unverified", flush=True)
+            if failed >= 3:
+                break
+    if frames:
+        panel = pd.concat([f for f in (panel, *frames) if len(f)], ignore_index=True)
+    if panel.empty:
+        return panel
+    return panel[panel.date >= pd.Timestamp(wanted[0])].drop_duplicates(
+        ["date", "code"], keep="last").sort_values(["code", "date"]).reset_index(drop=True)
+
+
 # ---------------------------------------------------------------- signal
 def signal_frame(panel, funds):
     """Per stock and session: what the signal needs, known after that session's close."""
@@ -144,6 +234,7 @@ def signal_frame(panel, funds):
         P[c] = pd.to_numeric(P[c], errors="coerce").fillna(0.0)
     P["has_funds"] = P.date.isin(verified_days)
     g = P.groupby("code", sort=False)
+    P["price_start21"] = g.date.shift(SIGNAL_PRICE_SESSIONS - 1)
     P["val20"] = g.value.transform(lambda s: s.rolling(20, min_periods=15).mean())
     P["ma20"] = g.close.transform(lambda s: s.rolling(20).mean())
     P["chg"] = g.close.transform(lambda s: s.pct_change())
@@ -157,11 +248,13 @@ def signal_frame(panel, funds):
     return P
 
 
-def base_signals(F, asof, recent_codes=()):
+def base_signals(F, asof, recent_codes=(), *, expected_price_start=None):
     """Stocks that meet the rule apart from the calm filter after the close of `asof`. Each starts
     the 20-session wait, as in the research, whether or not it is calm enough to record."""
     day = F[(F.date == asof) & (F.val20 >= ap.MIN_AVG_TURNOVER) & (F.close >= MIN_PRICE)
             & (F.fund_days >= 10) & F.dom10c.notna()].copy()
+    if expected_price_start is not None:
+        day = day[day.price_start21 == expected_price_start]
     if day.empty:
         return day.assign(rank=pd.Series(dtype=float), calm=pd.Series(dtype=bool))
     day["rank"] = day.dom10c.rank(pct=True)
@@ -194,15 +287,25 @@ def recent_codes(state, F, asof):
 
 
 # ---------------------------------------------------------------- paper log
-def settle(state, panel):
+def settle(state, panel, *, sessions=None):
     """Work out each record from the prices again, so a second run on the same day changes nothing."""
     P = panel.sort_values(["code", "date"])
     by_code = {c: g.reset_index(drop=True) for c, g in P.groupby("code")}
+    days = sorted({pd.Timestamp(d) for d in (P.date if sessions is None else sessions)})
     for t in state.get("trades", []):
         rows = by_code.get(t["code"])
-        if rows is None:
-            continue
-        after = rows[rows.date > pd.Timestamp(t["signal_date"])].reset_index(drop=True)
+        day = pd.Timestamp(t["signal_date"])
+        if not days or P.empty or day < max(days[0], P.date.min()):
+            continue  # Prior records outside retained history must not be reclassified.
+        expected = [d for d in days if d > day][:LIMIT_DAYS + HOLD_DAYS - 1]
+        by_day = {} if rows is None else {pd.Timestamp(r.date): r for _, r in rows.iterrows()}
+        path = []
+        for d in expected:
+            if d not in by_day:
+                break
+            path.append(by_day[d])
+        incomplete = len(path) < len(expected)
+        after = pd.DataFrame(path, columns=P.columns).reset_index(drop=True)
         for k in ("fill_date", "entry", "exit_date", "exit", "why", "ret", "last", "days"):
             t.pop(k, None)
         t["status"] = "대기"
@@ -217,6 +320,8 @@ def settle(state, panel):
         if fill_i is None:
             if len(after) >= LIMIT_DAYS:
                 t["status"] = "미체결"
+            elif incomplete:
+                t["status"] = "경로 미확인"
             continue
         t.update(fill_date=after.date[fill_i].date().isoformat(), entry=price, status="보유")
         stop = price * (1 - ap.STOCK_STOP_PCT)
@@ -231,6 +336,8 @@ def settle(state, panel):
                 t.update(exit_date=r.date.date().isoformat(), exit=float(r.close), why="20거래일", status="끝")
         if t.get("exit") is not None:
             t["ret"] = round((t["exit"] / price - 1 - ap.ROUND_TRIP_COST) * 100, 2)
+        elif incomplete:
+            t["status"] = "경로 미확인"
     return state
 
 
@@ -247,7 +354,7 @@ def summary_lines(state, today, days=7):
     lines = [f"🧪 [모의] 국내 기관 펀드 신호 주간 기록 · {today.isoformat()}",
              "실제 매수 신호가 아니에요. 신호대로 지정가로 샀다면 어땠는지만 기록해요.",
              f"이번 주 신호 {len(new)}건, 체결 {sum(1 for t in new if t.get('entry'))}건",
-             f"미판정 {len(pending)}거래일 · 사후 재현 {sum(bool(t.get('retrospective')) for t in new)}건(실시간 성과 아님)",
+             f"미판정 {len(pending)}거래일 · 경로 미확인 {sum(t.get('status') == '경로 미확인' for t in trades)}건 · 사후 재현 {sum(bool(t.get('retrospective')) for t in new)}건(실시간 성과 아님)",
              f"이번 주 끝난 기록 {len(done)}건"
              + (f", 평균 {np.mean([t['ret'] for t in done]):+.2f}%, 승 {sum(t['ret'] > 0 for t in done)}건" if done else ""),
              f"보유 중 {len(held)}건"
@@ -302,9 +409,11 @@ def run_evening(today, panel, funds, state, catch_up=5, *, sessions=None, observ
         end = days.index(session) + 1
         window = days[max(0, end - SIGNAL_FUND_SESSIONS):end]
         missing_funds = [d.date().isoformat() for d in window if d not in fund_days]
-        missing_prices = [d.date().isoformat() for d in window if d not in price_days]
+        price_window = days[max(0, end - SIGNAL_PRICE_SESSIONS):end]
+        missing_prices = [d.date().isoformat() for d in price_window if d not in price_days]
         reason = ("earlier_session_pending" if blocked else
                   "incomplete_window" if len(window) < SIGNAL_FUND_SESSIONS or missing_funds or missing_prices
+                  or len(price_window) < SIGNAL_PRICE_SESSIONS
                   else None)
         old = evenings.get(day, {})
         if reason:
@@ -319,7 +428,8 @@ def run_evening(today, panel, funds, state, catch_up=5, *, sessions=None, observ
             state.setdefault("superseded", []).append({"date": day, "evening": old,
                                                       "trades": prior_trades})
         state["trades"] = [t for t in state["trades"] if t["signal_date"] != day]
-        hits = base_signals(F, session, recent_codes(state, F, session))
+        hits = base_signals(F, session, recent_codes(state, F, session),
+                            expected_price_start=price_window[0])
         new = []
         retrospective = (session < today or (observed_at is not None and
                          pd.Timestamp(observed_at).date() > session.date()))
@@ -335,7 +445,7 @@ def run_evening(today, panel, funds, state, catch_up=5, *, sessions=None, observ
                          "retrospective": retrospective}
         added += new
     if not panel.empty:
-        settle(state, panel[panel.date <= today])
+        settle(state, panel[panel.date <= today], sessions=days)
     return added
 
 
@@ -359,7 +469,7 @@ def maybe_send_summary(state, today, status, send=None):
 
 def main():
     ap_ = argparse.ArgumentParser()
-    ap_.add_argument("--panel", default="ai-premarket-panel.csv.gz")
+    ap_.add_argument("--panel", default="fund-flow-final-price-panel.csv.gz")
     ap_.add_argument("--funds", default="fund-flow-panel.csv.gz")
     ap_.add_argument("--state", default="fund-flow-state.json")
     args = ap_.parse_args()
@@ -368,13 +478,14 @@ def main():
     state = load_state(args.state)
     pending = [day for day, row in state.get("evenings", {}).items()
                if row.get("status") != "complete"]
-    panel = ap.load_panel(args.panel)
-    if panel.empty or panel.date.max().date() < today:
-        panel, _ = ap.update_panel(panel, today)
-        panel.to_csv(args.panel, index=False)
-    funds = update_funds(load_funds(args.funds), today, pending=pending)
+    bounded_fetch = lambda form: ap.krx(form, attempts=2)
+    panel = update_final_panel(load_final_panel(args.panel), today,
+                               fetch=lambda d: final_price_session(d, bounded_fetch), pending=pending)
+    panel.to_csv(args.panel, index=False)
+    funds = update_funds(load_funds(args.funds), today,
+                         fetch=lambda d: fund_session(d, bounded_fetch), pending=pending)
     funds.to_csv(args.funds, index=False)
-    sessions = ap.previous_sessions(today, FUND_SESSIONS)
+    sessions = ap.previous_sessions(today, ap.HISTORY_SESSIONS)
     added = run_evening(today, panel, funds, state, sessions=sessions, observed_at=now.isoformat())
     Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
     status = state.get("evenings", {}).get(today.isoformat(), {}).get("status", "pending")

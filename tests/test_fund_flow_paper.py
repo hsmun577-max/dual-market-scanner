@@ -2,6 +2,7 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import fund_flow_paper as ff
 
@@ -239,3 +240,54 @@ def test_initial_empty_prices_and_funds_are_pending_not_exception():
     assert state["evenings"][day.isoformat()]["status"] == "pending"
     assert state["evenings"][day.isoformat()]["missing_prices"] == [day.isoformat()]
     assert state["evenings"][day.isoformat()]["missing_funds"] == [day.isoformat()]
+
+
+def _price_row():
+    return dict(ISU_SRT_CD="000001", ISU_ABBRV="가", MKT_ID="STK",
+                TDD_OPNPRC="10000", TDD_HGPRC="10100", TDD_LWPRC="9900",
+                TDD_CLSPRC="10050", ACC_TRDVAL="5000000000", MKTCAP="100000000000")
+
+
+def test_final_price_cache_rejects_empty_foreign_group():
+    def fetch(form):
+        return [_price_row()] if "trdDd" in form else []
+    assert ff.final_price_session(date(2026, 12, 30), fetch) is None
+
+
+def test_final_price_cache_uses_final_price_and_valid_foreign_flow(tmp_path):
+    def fetch(form):
+        return [_price_row()] if "trdDd" in form else [
+            {"ISU_SRT_CD": "000001", "NETBID_TRDVAL": "200000000"}]
+    result = ff.final_price_session(date(2026, 12, 30), fetch)
+    assert result[ff.FINAL_PRICE_VERIFIED].all()
+    assert result.close.tolist() == [10050]
+    assert result.frgn.tolist() == [2e8]
+    path = tmp_path / "panel.csv"
+    result.drop(columns=[ff.FINAL_PRICE_VERIFIED]).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="separate --panel"):
+        ff.load_final_panel(path)
+    result.to_csv(path, index=False)
+    assert len(ff.load_final_panel(path)) == 1
+
+
+def test_price_window_requires_21_verified_sessions_for_20_daily_returns():
+    P = _panel(n=30)
+    sessions = sorted(P.date.unique())
+    missing = pd.Timestamp(sessions[-15])
+    state = {"trades": [], "evenings": {}}
+    last = pd.Timestamp(sessions[-1]).date()
+    ff.run_evening(last, P[P.date != missing], _funds(P), state, sessions=sessions)
+    assert state["evenings"][last.isoformat()]["status"] == "pending"
+    assert missing.date().isoformat() in state["evenings"][last.isoformat()]["missing_prices"]
+
+
+def test_settlement_does_not_skip_missing_exchange_session():
+    P = _trade_panel([(100,100,100,100),(100,100,97.5,99),(99,99,95,96)])
+    sessions = sorted(P.date.unique())
+    state = {"trades": [dict(code="000001",name="가",signal_date="2026-11-02",limit=98.0)]}
+    ff.settle(state, P[P.date != sessions[1]], sessions=sessions)
+    assert state["trades"][0]["status"] == "경로 미확인"
+    assert "ret" not in state["trades"][0]
+    ff.settle(state, P, sessions=sessions)
+    assert state["trades"][0]["status"] == "끝"
+    assert state["trades"][0]["why"] == "손절"
