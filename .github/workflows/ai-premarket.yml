@@ -72,17 +72,27 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           AI_MONTHLY_BUDGET_USD: ${{ vars.AI_MONTHLY_BUDGET_USD || '10' }}
           MODE: ${{ inputs.mode }}
+          SCHEDULE: ${{ github.event.schedule }}
           DATES: ${{ inputs.dates }}
           FORCE: ${{ inputs.force }}
         run: |
           if [[ -z "$MODE" ]]; then
-            hour=$(TZ=Asia/Seoul date +%H)
-            if (( 10#$hour < 12 )); then MODE=morning; else MODE=evening; fi
+            # By the cron that fired, not the clock: scheduled runs often start hours late, and a
+            # 16:40 run that starts after midnight must still settle the evening, not send a morning.
+            case "$SCHEDULE" in
+              "40 7 * * 1-5"|"30 9 * * 1-5") MODE=evening ;;
+              *) MODE=morning ;;
+            esac
           fi
           extra=()
           [[ "$FORCE" == "true" ]] && extra+=(--force)
           [[ "$MODE" == "replay" ]] && extra+=(--dates "$DATES")
           python ai_premarket.py --mode "$MODE" "${extra[@]}"
+          # A late evening run that lands after midnight but before 09:00 also sends that morning's
+          # list (once per session; the morning run skips a list already sent).
+          if [[ -z "${{ inputs.mode }}" && "$MODE" == "evening" ]] && (( 10#$(TZ=Asia/Seoul date +%H) < 9 )); then
+            python ai_premarket.py --mode morning || true
+          fi
       - name: "[모의] Domestic fund buying record (after the close; no buy alert)"
         if: always() && (inputs.mode == '' || inputs.mode == 'evening')
         continue-on-error: true
