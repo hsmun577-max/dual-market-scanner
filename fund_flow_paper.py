@@ -3,7 +3,7 @@
 An addition beside the existing scanner, which it does not change. After each close it reads
 KRX net buying by pension funds (연기금), investment trusts (투신) and private funds (사모) for every
 stock, finds the signal below, and records what a limit order would have done. Nothing is sent
-per signal; Friday evening one weekly summary marked [모의] goes to Telegram.
+per signal; after the week's last session one weekly summary marked [모의] goes to Telegram.
 
 Signal, known after the close of session t (research on all KOSPI/KOSDAQ stocks, rule chosen on
 2025 and checked unchanged on 2026; see research-nonchart/fund_flow in the task notes):
@@ -75,7 +75,8 @@ def update_funds(funds, through, fetch=fund_session):
             print(f"KRX funds {d}: no data", flush=True)
             if failed >= 3:
                 break
-    funds = pd.concat([funds, *frames], ignore_index=True) if frames else funds
+    if frames:
+        funds = pd.concat([f for f in (funds, *frames) if len(f)], ignore_index=True)
     funds = funds[funds.date >= pd.Timestamp(wanted[0])].drop_duplicates(["date", "code"], keep="last")
     return funds.sort_values(["code", "date"]).reset_index(drop=True)
 
@@ -254,23 +255,23 @@ def main():
     ap_.add_argument("--state", default="fund-flow-state.json")
     args = ap_.parse_args()
     now = datetime.now(ap.KST)
-    today = now.date()
-    if not ap.sessions_between(today, today):
-        print("Not a KRX session"); return 0
-    if now.time() < datetime.strptime("15:40", "%H:%M").time():
-        print("Before the close; nothing to record"); return 0
+    day = ap.last_closed_session(now)       # a late run after midnight records the session before
     panel = ap.load_panel(args.panel)
-    if panel.empty or panel.date.max().date() != today:
-        print(f"Price history has no {today} session yet; that session waits for the next run")
-    funds = update_funds(load_funds(args.funds), today)
+    if panel.empty or panel.date.max().date() < day:
+        panel, _ = ap.update_panel(panel, day)
+        panel.to_csv(args.panel, index=False)
+    if panel.empty or panel.date.max().date() != day:
+        print(f"Price history has no {day} session yet; that session waits for the next run")
+    funds = update_funds(load_funds(args.funds), day)
     funds.to_csv(args.funds, index=False)
     state = load_state(args.state)
-    added = run_evening(today, panel, funds, state)
+    added = run_evening(day, panel, funds, state)
     Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
-    print(f"[모의] fund signals {today}: {[(t['code'], t['name'], t['limit']) for t in added]}")
-    if today.weekday() == 4 and not state.get("summaries", {}).get(today.isoformat()):
-        ap.send(summary_lines(state, today))
-        state.setdefault("summaries", {})[today.isoformat()] = True
+    print(f"[모의] fund signals through {day}: {[(t['code'], t['name'], t['limit']) for t in added]}")
+    summaries = state.setdefault("summaries", {})
+    if ap.ends_week(day) and day.isoformat() in state["evenings"] and day.isoformat() not in summaries:
+        ap.send(summary_lines(state, day))
+        summaries[day.isoformat()] = True
         Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
     return 0
 

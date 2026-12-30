@@ -124,6 +124,24 @@ def previous_sessions(end, count):
     return [d.date() for d in cal.sessions_window(last, -count)]
 
 
+CLOSE_DONE = "15:40"            # KRX data for a session is published after this (KST)
+
+
+def last_closed_session(now):
+    """The newest session whose close is over at `now` (KST). A late evening run that starts after
+    midnight still belongs to the session before it."""
+    today = now.date()
+    if sessions_between(today, today) and now.time() >= datetime.strptime(CLOSE_DONE, "%H:%M").time():
+        return today
+    return previous_sessions(today - timedelta(days=1), 1)[-1]
+
+
+def ends_week(day):
+    """True when `day` is the last session of its week, so the weekly summary covers it."""
+    after = sessions_between(day + timedelta(days=1), day + timedelta(days=8))
+    return not after or after[0].isocalendar()[1] != day.isocalendar()[1]
+
+
 def update_panel(panel, through, fetch=krx_session):
     """Add the sessions missing up to `through`, keeping the last HISTORY_SESSIONS."""
     wanted = previous_sessions(through, HISTORY_SESSIONS)
@@ -690,16 +708,19 @@ def main():
         Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
         send(morning_lines(today, picks, status, cost))
     elif args.mode == "evening":
-        panel, missing = update_panel(panel, today)
+        day = last_closed_session(now)          # a late run after midnight settles the session before
+        panel, missing = update_panel(panel, day)
         panel.to_csv(args.panel, index=False)
         closed = settle(state, features(panel))
-        Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
         lines = []
         if closed:
-            lines = [f"🧪 [모의] 기록 마감 · {today.isoformat()}"] + [
+            lines = [f"🧪 [모의] 기록 마감 · {day.isoformat()}"] + [
                 f"• {t['name']} ({t['code']}) · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)" for t in closed]
-        if today.weekday() == 4:
-            lines += ([""] if lines else []) + summary_lines(state, today)
+        summaries = state.setdefault("summaries", {})
+        if ends_week(day) and day.isoformat() not in summaries:
+            lines += ([""] if lines else []) + summary_lines(state, day)
+            summaries[day.isoformat()] = True
+        Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
         if lines:
             send(lines)
     else:

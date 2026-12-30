@@ -152,3 +152,19 @@ def test_update_panel_stops_when_krx_stops_answering():
         return None
     panel_, missing = ap.update_panel(pd.DataFrame(columns=ap.COLUMNS), date(2026, 12, 28), fetch)
     assert len(asked) == 3 and panel_.empty and missing == ap.HISTORY_SESSIONS
+
+
+def test_a_late_evening_run_after_midnight_belongs_to_the_session_before():
+    from datetime import datetime
+    kst = ap.KST
+    assert ap.last_closed_session(datetime(2026, 12, 30, 0, 56, tzinfo=kst)) == date(2026, 12, 29)
+    assert ap.last_closed_session(datetime(2026, 12, 30, 15, 39, tzinfo=kst)) == date(2026, 12, 29)
+    assert ap.last_closed_session(datetime(2026, 12, 30, 16, 40, tzinfo=kst)) == date(2026, 12, 30)
+    assert ap.last_closed_session(datetime(2026, 12, 31, 2, 0, tzinfo=kst)) == date(2026, 12, 30)   # market closed
+    assert ap.last_closed_session(datetime(2027, 1, 2, 10, 0, tzinfo=kst)) == date(2026, 12, 30)
+
+
+def test_weekly_summary_follows_the_last_session_of_the_week():
+    assert ap.ends_week(date(2026, 12, 30))      # 12/31 and 1/1 are closed
+    assert not ap.ends_week(date(2026, 12, 29))
+    assert ap.ends_week(date(2027, 1, 8))
