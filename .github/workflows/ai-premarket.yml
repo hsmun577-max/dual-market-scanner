@@ -12,6 +12,7 @@ on:
     - cron: '35 23 * * 0-4'   # 08:35 KST backup; a sent morning is skipped
     - cron: '40 7 * * 1-5'    # 16:40 KST after the close
     - cron: '30 9 * * 1-5'    # 18:30 KST backup
+    - cron: '15 11 * * 1-5'   # 20:15 KST final KRX fund snapshot (paper only)
   workflow_dispatch:
     inputs:
       mode:
@@ -55,6 +56,7 @@ jobs:
               [[ -f restore/ai-premarket-panel.csv.gz ]] && cp restore/ai-premarket-panel.csv.gz .
               [[ -f restore/fund-flow-state.json ]] && cp restore/fund-flow-state.json .
               [[ -f restore/fund-flow-panel.csv.gz ]] && cp restore/fund-flow-panel.csv.gz .
+              [[ -f restore/fund-flow-final-price-panel.csv.gz ]] && cp restore/fund-flow-final-price-panel.csv.gz .
               break
             fi
           done
@@ -64,6 +66,7 @@ jobs:
           fi
           true
       - name: Pick or settle
+        if: github.event.schedule != '15 11 * * 1-5'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -109,6 +112,7 @@ jobs:
             ai-premarket-panel.csv.gz
             fund-flow-state.json
             fund-flow-panel.csv.gz
+            fund-flow-final-price-panel.csv.gz
           if-no-files-found: ignore
           retention-days: 30
       - uses: actions/upload-artifact@v4
