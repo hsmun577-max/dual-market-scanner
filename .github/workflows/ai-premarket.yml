@@ -2,8 +2,10 @@ name: AI pre-open paper picks (KR)
 # [모의] An additional, paper-only strategy beside the existing scanner, which it does not change.
 # Mornings (about 08:05 KST) send at most 3 picks marked [모의]; after the close the run fills them
 # at the open and follows the stop and sell rule; Friday evening sends a weekly summary with the AI
-# cost. No orders are placed. AI keys are optional: GEMINI_API_KEY (free tier) is tried first,
-# ANTHROPIC_API_KEY only when the free call fails, capped by vars.AI_MONTHLY_BUDGET_USD (default 10).
+# cost. After the close a second [모의] record follows domestic fund buying (fund_flow_paper.py,
+# no buy alert; a Friday weekly summary only). No orders are placed. AI keys are optional:
+# GEMINI_API_KEY (free tier) is tried first, ANTHROPIC_API_KEY only when the free call fails,
+# capped by vars.AI_MONTHLY_BUDGET_USD (default 10).
 on:
   schedule:
     - cron: '5 23 * * 0-4'    # 08:05 KST morning list
@@ -51,6 +53,8 @@ jobs:
             if gh run download "$run" --name ai-premarket-state --dir restore 2>/dev/null; then
               [[ -f restore/ai-premarket-state.json ]] && cp restore/ai-premarket-state.json .
               [[ -f restore/ai-premarket-panel.csv.gz ]] && cp restore/ai-premarket-panel.csv.gz .
+              [[ -f restore/fund-flow-state.json ]] && cp restore/fund-flow-state.json .
+              [[ -f restore/fund-flow-panel.csv.gz ]] && cp restore/fund-flow-panel.csv.gz .
               break
             fi
           done
@@ -79,6 +83,13 @@ jobs:
           [[ "$FORCE" == "true" ]] && extra+=(--force)
           [[ "$MODE" == "replay" ]] && extra+=(--dates "$DATES")
           python ai_premarket.py --mode "$MODE" "${extra[@]}"
+      - name: "[모의] Domestic fund buying record (after the close; no buy alert)"
+        if: always() && (inputs.mode == '' || inputs.mode == 'evening')
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python fund_flow_paper.py
       - uses: actions/upload-artifact@v4
         if: always() && inputs.mode != 'replay' && inputs.mode != 'check'
         with:
@@ -86,6 +97,8 @@ jobs:
           path: |
             ai-premarket-state.json
             ai-premarket-panel.csv.gz
+            fund-flow-state.json
+            fund-flow-panel.csv.gz
           if-no-files-found: ignore
           retention-days: 30
       - uses: actions/upload-artifact@v4
