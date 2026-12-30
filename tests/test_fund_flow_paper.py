@@ -111,3 +111,131 @@ def test_a_jumpy_base_signal_still_starts_the_wait():
     state = {"trades": [], "evenings": {(last - pd.Timedelta(days=7)).date().isoformat(): {"base": ["000001"], "recorded": []}}}
     assert "000001" in ff.recent_codes(state, F, last)
     assert ff.signals(F, last, ff.recent_codes(state, F, last)).empty
+
+
+def test_empty_investor_group_is_unverified_not_zero():
+    calls = []
+    def fetch(form):
+        calls.append(form["invstTpCd"])
+        return [] if form["invstTpCd"] == "3000" else [
+            {"ISU_SRT_CD": "000001", "NETBID_TRDVAL": "1,000"}]
+    assert ff.fund_session(date(2026, 12, 30), fetch) is None
+    assert calls == ["6000", "3000"]
+
+
+def test_nonempty_verified_groups_allow_individual_absence_to_be_zero():
+    def fetch(form):
+        return [{"ISU_SRT_CD": "000002" if form["invstTpCd"] == "3000" else "000001",
+                 "NETBID_TRDVAL": "1000"}]
+    result = ff.fund_session(date(2026, 12, 30), fetch)
+    assert result[ff.VERIFIED].all()
+    assert result.loc[result.code == "000001", "trust"].item() == 0
+    assert result.loc[result.code == "000002", "trust"].item() == 1000
+
+
+def test_malformed_group_is_not_complete():
+    assert ff.fund_session(date(2026, 12, 30), lambda _: [
+        {"ISU_SRT_CD": "000001", "NETBID_TRDVAL": "bad"}]) is None
+
+
+def test_legacy_cache_is_unverified_and_replaced_by_whole_day(tmp_path, monkeypatch):
+    P = _panel(n=20)
+    f = _funds(P)
+    path = tmp_path / "fund.csv"
+    f.to_csv(path, index=False)
+    old = ff.load_funds(path)
+    assert not ff.complete_fund_days(old)
+    days = [d.date() for d in sorted(P.date.unique())]
+    monkeypatch.setattr(ff.ap, "previous_sessions", lambda *_: days)
+    def fetch(day):
+        return f[(f.date == pd.Timestamp(day)) & (f.code == "000001")].copy()
+    result = ff.update_funds(old, days[-1], fetch)
+    last = result[result.date == pd.Timestamp(days[-1])]
+    assert last.code.tolist() == ["000001"]
+    assert last[ff.VERIFIED].all()
+    assert pd.Timestamp(days[-1]) in ff.complete_fund_days(result)
+    assert pd.Timestamp(days[0]) not in ff.complete_fund_days(result)
+
+
+def test_late_funds_replay_prior_missing_day_and_later_day_in_order():
+    P = _panel(codes=tuple(f"{i:06d}" for i in range(1, 41)))
+    funds = _funds(P)
+    sessions =(sorted(P.date.unique()))
+    a, b, c = [pd.Timestamp(d) for d in sessions[-3:]]
+    state = {"trades": [], "evenings": {}}
+    ff.run_evening(a.date(), P, funds, state)
+    missing = funds[funds.date != b]
+    ff.run_evening(c.date(), P, missing, state)
+    assert state["evenings"][b.date().isoformat()]["status"] == "pending"
+    assert state["evenings"][c.date().isoformat()]["reason"] == "earlier_session_pending"
+    ff.run_evening(c.date(), P, funds, state)
+    assert [state["evenings"][d.date().isoformat()]["status"] for d in (a,b,c)] == ["complete"] * 3
+    assert state["evenings"][b.date().isoformat()]["retrospective"] is True
+    assert [t["signal_date"] for t in state["trades"] if t["code"] == "000001"] == [a.date().isoformat()]
+    before = len(state["superseded"])
+    ff.run_evening(c.date(), P, funds, state)
+    assert len(state["superseded"]) == before
+
+
+def test_existing_legacy_gap_is_recovered_and_future_cooldown_does_not_leak():
+    P = _panel(codes=tuple(f"{i:06d}" for i in range(1, 41)))
+    funds = _funds(P)
+    a,b,c = [pd.Timestamp(d) for d in sorted(P.date.unique())[-3:]]
+    state = {"trades": [], "evenings": {
+        a.date().isoformat(): {"status": "complete", "base": [], "recorded": []},
+        c.date().isoformat(): {"base": ["000001"], "recorded": []}}}
+    ff.run_evening(c.date(), P, funds, state)
+    assert state["evenings"][b.date().isoformat()]["status"] == "complete"
+    assert state["evenings"][c.date().isoformat()]["status"] == "complete"
+    assert [t["signal_date"] for t in state["trades"] if t["code"] == "000001"] == [b.date().isoformat()]
+
+
+def test_missing_calendar_session_cannot_look_like_zero_signals():
+    P = _panel()
+    sessions = sorted(P.date.unique())
+    day = pd.Timestamp(sessions[-2])
+    missing = P[P.date != day]
+    state = {"trades": [], "evenings": {}}
+    ff.run_evening(pd.Timestamp(sessions[-1]).date(), missing, _funds(P), state, sessions=sessions)
+    rec = state["evenings"][pd.Timestamp(sessions[-1]).date().isoformat()]
+    assert rec["status"] == "pending"
+    assert day.date().isoformat() in rec["missing_prices"]
+
+
+def test_final_release_boundary(monkeypatch):
+    from datetime import datetime
+    monkeypatch.setattr(ff.ap, "previous_sessions", lambda end, count: [end])
+    assert ff.final_session(datetime(2026, 12, 30, 19, 59)) == date(2026, 12, 29)
+    assert ff.final_session(datetime(2026, 12, 30, 20, 0)) == date(2026, 12, 30)
+
+
+def test_pending_days_are_not_presented_as_completed_signals():
+    state = {"evenings": {"2026-12-29": {"status": "pending"}}, "trades": [
+        {"signal_date": "2026-12-29", "code": "000001", "name": "가", "limit": 100, "status": "대기"}]}
+    result = "\n".join(ff.summary_lines(state, date(2026, 12, 30)))
+    assert "이번 주 신호 0건" in result
+    assert "미판정 1거래일" in result
+    assert "000001" not in result
+
+
+def test_summary_zero_acceptance_remains_retryable(monkeypatch):
+    monkeypatch.setattr(ff.ap, "ends_week", lambda _: True)
+    state = {"trades": [], "evenings": {}}
+    day = date(2026, 12, 30)
+    assert not ff.maybe_send_summary(state, day, "pending", lambda _: 1)
+    assert not ff.maybe_send_summary(state, day, "complete", lambda _: 0)
+    assert not state.get("summaries")
+    assert ff.maybe_send_summary(state, day, "complete", lambda _: 1)
+    assert state["summaries"][day.isoformat()]
+    assert not ff.maybe_send_summary(state, day, "complete", lambda _: 1)
+
+
+def test_initial_empty_prices_and_funds_are_pending_not_exception():
+    panel = _panel(n=1).iloc[:0]
+    funds = pd.DataFrame(columns=[*ff.FUND_COLUMNS, ff.VERIFIED])
+    state = {"trades": [], "evenings": {}}
+    day = date(2026, 12, 30)
+    ff.run_evening(day, panel, funds, state, sessions=[day])
+    assert state["evenings"][day.isoformat()]["status"] == "pending"
+    assert state["evenings"][day.isoformat()]["missing_prices"] == [day.isoformat()]
+    assert state["evenings"][day.isoformat()]["missing_funds"] == [day.isoformat()]

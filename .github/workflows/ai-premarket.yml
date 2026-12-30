@@ -12,6 +12,7 @@ on:
     - cron: '35 23 * * 0-4'   # 08:35 KST backup; a sent morning is skipped
     - cron: '40 7 * * 1-5'    # 16:40 KST after the close
     - cron: '30 9 * * 1-5'    # 18:30 KST backup
+    - cron: '15 11 * * 1-5'   # 20:15 KST final KRX fund snapshot (paper only)
   workflow_dispatch:
     inputs:
       mode:
@@ -64,6 +65,7 @@ jobs:
           fi
           true
       - name: Pick or settle
+        if: github.event.schedule != '15 11 * * 1-5'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
