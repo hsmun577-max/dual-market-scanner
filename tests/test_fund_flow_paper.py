@@ -291,3 +291,24 @@ def test_settlement_does_not_skip_missing_exchange_session():
     ff.settle(state, P, sessions=sessions)
     assert state["trades"][0]["status"] == "끝"
     assert state["trades"][0]["why"] == "손절"
+
+
+def test_steady_gain_is_tagged_not_filtered():
+    codes = tuple(f"{i:06d}" for i in range(1, 41))
+    P = _panel(n=80, codes=codes)
+    state = {"trades": [], "evenings": {}}
+    ff.run_evening(P.date.max().date(), P, _funds(P), state)
+    assert [(t["code"], t["steady"]) for t in state["trades"]] == [("000001", True)]   # every day up
+    short = _panel(n=40, codes=codes)                    # under 61 closes: unknown, still recorded
+    state = {"trades": [], "evenings": {}}
+    ff.run_evening(short.date.max().date(), short, _funds(short), state)
+    assert [(t["code"], t["steady"]) for t in state["trades"]] == [("000001", None)]
+
+
+def test_weekly_summary_compares_steady_and_other_records():
+    jumpy = dict(code="000002", name="나", signal_date="2026-12-01", limit=1.0, status="끝", ret=-3.3,
+                 exit_date="2026-12-29", why="손절", days=2, steady=False)
+    steady = dict(jumpy, code="000003", ret=4.0, why="20거래일", days=20, steady=True)
+    text = "\n".join(ff.summary_lines({"trades": [jumpy, steady], "evenings": {}}, date(2026, 12, 31)))
+    assert "꾸준한 상승: 끝난 기록 1건, 평균 +4.00%" in text and "그 밖: 끝난 기록 1건, 평균 -3.30%" in text
+    assert "표시 미확인" not in text

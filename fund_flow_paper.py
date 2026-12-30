@@ -13,6 +13,8 @@ Signal, known after the close of session t (research on all KOSPI/KOSDAQ stocks,
 * close above its 20-day average, at most 15% above it, no single day up 20% or more in 10 sessions
 * calm: the daily move's spread (standard deviation) over 20 sessions is at most 4%
 * foreigners net buyers over 20 sessions
+Each record is also tagged steady when its 60-session rise came from more up days than down days
+(Da, Gurun & Warachka 2014); the weekly summary compares the groups. The tag filters nothing.
 One signal per stock per 20 sessions (a base signal that is too jumpy to record still starts the wait).
 
 Paper trade: a limit buy at the signal close -2%, good for the next 5 sessions (filled at the open
@@ -46,6 +48,8 @@ FUND_COLUMNS = ["date", "code", "pen", "trust", "pef"]
 VERIFIED = "all_groups_verified"
 SIGNAL_FUND_SESSIONS = 10
 SIGNAL_PRICE_SESSIONS = 21  # 20 daily returns need 21 valid closes.
+STEADY_SESSIONS = 61        # the steady-gain tag needs 60 daily returns; a tag only, never a gate
+STEADY_MAX_ID = 0.0
 FINAL_PRICE_COLUMNS = "date code name mkt open high low close value cap frgn".split()
 FINAL_PRICE_VERIFIED = "final_price_and_foreign_verified"
 FINAL_DATA_HOUR = 20  # KRX final flow publication (KST); earlier snapshots are not final.
@@ -196,7 +200,7 @@ def load_final_panel(path):
 def update_final_panel(panel, through, fetch=final_price_session, *, pending=()):
     wanted = ap.previous_sessions(through, ap.HISTORY_SESSIONS)
     have = set(panel.date.dt.date) if len(panel) else set()
-    start = max(0, len(wanted) - (SIGNAL_PRICE_SESSIONS + 5 - 1))
+    start = max(0, len(wanted) - (max(SIGNAL_PRICE_SESSIONS, STEADY_SESSIONS) + 5 - 1))
     for d in pending:
         d = pd.Timestamp(d).date()
         if d in wanted:
@@ -241,6 +245,15 @@ def signal_frame(panel, funds):
     P["spread20"] = g.chg.transform(lambda s: s.rolling(20).std())
     P["maxday10"] = g.chg.transform(lambda s: s.rolling(10).max())
     P["frgn20"] = g.frgn.transform(lambda s: s.rolling(20).sum())
+    # Steady gain ("frog in the pan", Da, Gurun & Warachka 2014): over 60 sessions, a rise made of
+    # more up days than down days. id60 = sign(60-day return) x (% down days - % up days); <= 0 is
+    # steady. Needs 61 valid closes; with fewer the tag stays unknown. It filters nothing.
+    P["ret60"] = g.close.transform(lambda s: s / s.shift(STEADY_SESSIONS - 1) - 1)
+    up = (P.chg > 0).astype(float).groupby(P.code, sort=False).transform(
+        lambda s: s.rolling(STEADY_SESSIONS - 1).mean())
+    down = (P.chg < 0).astype(float).groupby(P.code, sort=False).transform(
+        lambda s: s.rolling(STEADY_SESSIONS - 1).mean())
+    P["id60"] = np.sign(P.ret60) * (down - up)
     P["dom"] = P.pen + P.trust + P.pef
     P["dom10"] = g.dom.transform(lambda s: s.rolling(10).sum())
     P["fund_days"] = g.has_funds.transform(lambda s: s.astype(float).rolling(10).sum())
@@ -361,10 +374,16 @@ def summary_lines(state, today, days=7):
              + (f", 평가 평균 {np.mean([(t['last'] / t['entry'] - 1) * 100 for t in held]):+.2f}%" if held else ""),
              f"시작 뒤 끝난 기록 {len(total)}건"
              + (f", 평균 {np.mean([t['ret'] for t in total]):+.2f}%" if total else "")]
+    for label, want in (("꾸준한 상승", True), ("그 밖", False), ("표시 미확인", None)):
+        group = [t for t in total if t.get("steady") is want]
+        if group or want is not None:
+            lines.append(f"  {label}: 끝난 기록 {len(group)}건"
+                         + (f", 평균 {np.mean([t['ret'] for t in group]):+.2f}%" if group else ""))
+    tag = lambda t: " · 꾸준한 상승" if t.get("steady") is True else ""
     for t in done[:10]:
-        lines.append(f"• {t['name']} ({t['code']}) · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
+        lines.append(f"• {t['name']} ({t['code']}){tag(t)} · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
     for t in [t for t in new if not t.get("exit_date")][:10]:
-        lines.append(f"• 신호 {t['signal_date']} {t['name']} ({t['code']}) · 지정가 {t['limit']:,.0f}원 · {t['status']}")
+        lines.append(f"• 신호 {t['signal_date']} {t['name']} ({t['code']}){tag(t)} · 지정가 {t['limit']:,.0f}원 · {t['status']}")
     lines.append("규칙: 연기금·투신·사모 10일 순매수 상위 5%, 20일선 위, 하루 변동 4% 이하, 외국인 20일 순매수 · "
                  "신호 종가 -2% 지정가 5일 · 손절 -3% · 20거래일 뒤 종가")
     return lines
@@ -437,6 +456,8 @@ def run_evening(today, panel, funds, state, catch_up=5, *, sessions=None, observ
             new.append(dict(code=r.code, name=r["name"], signal_date=day,
                             close=float(r.close), limit=round(float(r.close) * (1 - LIMIT_BELOW), 2),
                             rank=round(float(r["rank"]), 4), spread20=round(float(r.spread20) * 100, 2),
+                            id60=None if pd.isna(r.id60) else round(float(r.id60), 3),
+                            steady=None if pd.isna(r.id60) else bool(r.id60 <= STEADY_MAX_ID),
                             retrospective=retrospective,
                             recorded_at=observed_at))
         state["trades"].extend(new)
