@@ -111,3 +111,18 @@ def test_a_jumpy_base_signal_still_starts_the_wait():
     state = {"trades": [], "evenings": {(last - pd.Timedelta(days=7)).date().isoformat(): {"base": ["000001"], "recorded": []}}}
     assert "000001" in ff.recent_codes(state, F, last)
     assert ff.signals(F, last, ff.recent_codes(state, F, last)).empty
+
+
+def test_steady_gain_is_tagged_not_filtered():
+    P = _panel(n=80, codes=tuple(f"{i:06d}" for i in range(1, 41)))
+    F = ff.signal_frame(P, _funds(P))
+    row = F[(F.code == "000001") & (F.date == P.date.max())].iloc[0]
+    assert row.id60 < 0                                   # every day up: steady
+    state = {"trades": [], "evenings": {}}
+    ff.run_evening(P.date.max().date(), P, _funds(P), state)
+    assert [t["steady"] for t in state["trades"]] == [True]
+    jumpy = dict(code="000002", name="나", signal_date="2026-12-01", limit=1.0, status="끝", ret=-3.3,
+                 exit_date="2026-12-29", why="손절", days=2, steady=False)
+    steady = dict(jumpy, code="000003", ret=4.0, why="20거래일", days=20, steady=True)
+    text = "\n".join(ff.summary_lines({"trades": [jumpy, steady]}, date(2026, 12, 31)))
+    assert "꾸준한 상승: 끝난 기록 1건, 평균 +4.00%" in text and "그 밖: 끝난 기록 1건, 평균 -3.30%" in text

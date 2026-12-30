@@ -13,6 +13,8 @@ Signal, known after the close of session t (research on all KOSPI/KOSDAQ stocks,
 * close above its 20-day average, at most 15% above it, no single day up 20% or more in 10 sessions
 * calm: the daily move's spread (standard deviation) over 20 sessions is at most 4%
 * foreigners net buyers over 20 sessions
+Each record is also tagged steady when its 60-session rise came from more up days than down days
+(Da, Gurun & Warachka 2014); the weekly summary compares the two groups. The tag filters nothing.
 One signal per stock per 20 sessions (a base signal that is too jumpy to record still starts the wait).
 
 Paper trade: a limit buy at the signal close -2%, good for the next 5 sessions (filled at the open
@@ -41,6 +43,7 @@ LIMIT_DAYS = 5
 HOLD_DAYS = 20
 COOLDOWN = 20
 MIN_PRICE = 1000
+STEADY_MAX_ID = 0.0             # tag only: records are kept either way and compared in the summary
 FUND_COLUMNS = ["date", "code", "pen", "trust", "pef"]
 
 
@@ -105,6 +108,12 @@ def signal_frame(panel, funds):
     P["spread20"] = g.chg.transform(lambda s: s.rolling(20).std())
     P["maxday10"] = g.chg.transform(lambda s: s.rolling(10).max())
     P["frgn20"] = g.frgn.transform(lambda s: s.rolling(20).sum())
+    # Steady gain ("frog in the pan", Da, Gurun & Warachka 2014): over 60 sessions, a rise made of
+    # more up days than down days. id60 = sign(60-day return) x (% down days - % up days); <= 0 is steady.
+    P["ret60"] = g.close.transform(lambda s: s / s.shift(60) - 1)
+    up = (P.chg > 0).astype(float).groupby(P.code, sort=False).transform(lambda s: s.rolling(60).mean())
+    down = (P.chg < 0).astype(float).groupby(P.code, sort=False).transform(lambda s: s.rolling(60).mean())
+    P["id60"] = np.sign(P.ret60) * (down - up)
     P["dom"] = P.pen + P.trust + P.pef
     P["dom10"] = g.dom.transform(lambda s: s.rolling(10).sum())
     P["fund_days"] = g.has_funds.transform(lambda s: s.astype(float).rolling(10).sum())
@@ -205,10 +214,16 @@ def summary_lines(state, today, days=7):
              + (f", 평가 평균 {np.mean([(t['last'] / t['entry'] - 1) * 100 for t in held]):+.2f}%" if held else ""),
              f"시작 뒤 끝난 기록 {len(total)}건"
              + (f", 평균 {np.mean([t['ret'] for t in total]):+.2f}%" if total else "")]
+    for label, keep in (("꾸준한 상승", True), ("그 밖", False)):
+        group = [t for t in total if bool(t.get("steady")) == keep]
+        lines.append(f"  {label}: 끝난 기록 {len(group)}건"
+                     + (f", 평균 {np.mean([t['ret'] for t in group]):+.2f}%" if group else ""))
     for t in done[:10]:
-        lines.append(f"• {t['name']} ({t['code']}) · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
+        tag = " · 꾸준한 상승" if t.get("steady") else ""
+        lines.append(f"• {t['name']} ({t['code']}){tag} · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
     for t in [t for t in new if not t.get("exit_date")][:10]:
-        lines.append(f"• 신호 {t['signal_date']} {t['name']} ({t['code']}) · 지정가 {t['limit']:,.0f}원 · {t['status']}")
+        tag = " · 꾸준한 상승" if t.get("steady") else ""
+        lines.append(f"• 신호 {t['signal_date']} {t['name']} ({t['code']}){tag} · 지정가 {t['limit']:,.0f}원 · {t['status']}")
     lines.append("규칙: 연기금·투신·사모 10일 순매수 상위 5%, 20일선 위, 하루 변동 4% 이하, 외국인 20일 순매수 · "
                  "신호 종가 -2% 지정가 5일 · 손절 -3% · 20거래일 뒤 종가")
     return lines
@@ -240,7 +255,9 @@ def run_evening(today, panel, funds, state, catch_up=5):
         for _, r in hits[hits.calm].iterrows():
             new.append(dict(code=r.code, name=r["name"], signal_date=day,
                             close=float(r.close), limit=round(float(r.close) * (1 - LIMIT_BELOW), 2),
-                            rank=round(float(r["rank"]), 4), spread20=round(float(r.spread20) * 100, 2)))
+                            rank=round(float(r["rank"]), 4), spread20=round(float(r.spread20) * 100, 2),
+                            id60=None if pd.isna(r.id60) else round(float(r.id60), 3),
+                            steady=bool(pd.notna(r.id60) and r.id60 <= STEADY_MAX_ID)))
         state["trades"].extend(new)
         state["evenings"][day] = {"base": hits.code.tolist(), "recorded": [t["code"] for t in new]}
         added += new
