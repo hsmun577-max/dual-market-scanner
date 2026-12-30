@@ -4099,10 +4099,19 @@ def main():
         print(f"{market} 휴장일")
         return
     regular_open = calendar.session_open(today).tz_convert(local_zone).time()
-    if regular_open != (time(9, 30) if overseas else OPEN_TIMES["KRX"]):
-        print("개장 시각 변경 거래일은 장중 알림을 건너뜁니다")
-        return
-    opens = datetime.combine(now.date(), OPEN_TIMES[market], local_zone)
+    usual_open = time(9, 30) if overseas else OPEN_TIMES["KRX"]
+    late_by = timedelta(0)
+    if regular_open != usual_open:
+        late_by = (datetime.combine(now.date(), regular_open)
+                   - datetime.combine(now.date(), usual_open))
+        if market != "KRX" or late_by <= timedelta(0):
+            print("개장 시각 변경 거래일은 장중 알림을 건너뜁니다")
+            return
+        # e.g. the first session of the year opens at 10:00: the KRX windows move with the open
+        # (the 13:15 afternoon window stays), so the day still gets its intraday alerts.
+        print(f"개장 시각 변경 거래일: {regular_open:%H:%M} 개장에 맞춰 "
+              f"{int(late_by.total_seconds() // 60)}분 늦춰 수집합니다", flush=True)
+    opens = datetime.combine(now.date(), OPEN_TIMES[market], local_zone) + late_by
     if overseas:
         global US_MOOD
         from market_mood import current as market_moods

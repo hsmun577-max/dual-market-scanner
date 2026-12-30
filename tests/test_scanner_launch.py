@@ -125,3 +125,26 @@ def test_missed_window_on_a_market_holiday_is_not_an_error(monkeypatch, capsys):
     monkeypatch.setattr(builtins, "__import__", lambda name, *a, **k: (_ for _ in ()).throw(ImportError())
                         if name == "exchange_calendars" else real_import(name, *a, **k))
     assert missed_window("US-late", missed("2026-12-25")).startswith("Trading window missed")
+
+
+def test_late_open_day_moves_the_krx_windows_with_the_open():
+    """2027-01-04 opens at 10:00; the 07:02 cron still prepares and 09:00 is not 'already started'."""
+    at = lambda t: datetime.fromisoformat(f"2027-01-04T{t}:00+09:00")
+    early = plan("KRX", at("07:02"))
+    assert early["eligible"] and early["collection_at"].startswith("2027-01-04T10:00")
+    assert plan("KRX", at("09:05"))["eligible"]
+    assert plan("KRX", at("10:01"))["reason"] == "collection_window_already_started"
+    assert plan("KRX-leaders", at("10:30"))["collection_at"].startswith("2027-01-04T11:05")
+    assert plan("KRX-afternoon", at("12:00"))["collection_at"].startswith("2027-01-04T13:15")
+    assert plan("NXT", at("07:00"))["collection_at"].startswith("2027-01-04T08:00")
+    assert plan("KRX", datetime.fromisoformat("2026-12-30T09:05:00+09:00"))["reason"] == "collection_window_already_started"
+
+
+def test_watchdog_keeps_late_open_krx_slots_shifted():
+    from scanner_watchdog import today_slots
+    slots = {market: target for _, _, market, title, target in today_slots(datetime.fromisoformat("2027-01-04T06:00:00+09:00"))
+             if title.startswith("Korea intraday")}
+    assert slots["KRX"].strftime("%H:%M") == "10:00"
+    assert slots["KRX-leaders"].strftime("%H:%M") == "11:05"
+    assert slots["KRX-afternoon"].strftime("%H:%M") == "13:15"
+    assert "NXT" not in slots
