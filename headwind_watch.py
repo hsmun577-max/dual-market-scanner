@@ -130,11 +130,14 @@ def format_block(items, market=None):
     if not groups:
         return []
     lines = [HEADING]
+    from market_labels import section, tag
     for name in sorted(groups):
         rows = groups[name]
-        if market is None and len(groups) > 1:
-            lines.append(f"[{MARKET_LABELS.get(name, name)}]")
-        lines.extend(format_line(item) for item in rows[:MAX_PER_MARKET])
+        mixed = market is None and len(groups) > 1
+        if mixed:
+            lines.append(section(name))
+        prefix = (tag(name) + " ") if mixed and tag(name) else ""
+        lines.extend(format_line(item).replace("• ", f"• {prefix}", 1) for item in rows[:MAX_PER_MARKET])
         if len(rows) > MAX_PER_MARKET:
             lines.append(f"   외 {len(rows) - MAX_PER_MARKET}건 (분석자료 참고)")
     lines.append(NOTE)

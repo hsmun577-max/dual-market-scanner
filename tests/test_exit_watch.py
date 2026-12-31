@@ -360,7 +360,7 @@ def test_brief_intraday_sell_alert_uses_actual_signal_price_not_later_price():
              decision={"action": "exit", "reason": "stop_loss", "exit_price": 9700.0}),
         dict(symbol="000660", entry=10000.0, decision={"action":"unknown"}),
     ], NOW, brief=True)
-    assert text.startswith("🔴 매도 신호 1건")
+    assert text.startswith("🇰🇷 국장 · 🔴 매도 신호 1건")
     assert "9,700원 · 가정 수익률 -3.00%" in text
     assert "체결 미확인" in text
     assert "후속 호가 미확인" in text

@@ -494,7 +494,8 @@ def format_block(items, session=None):
     items = list(items or [])
     if not items:
         return []
-    lines = [HEADING]
+    from market_labels import title as market_title
+    lines = [market_title('KR', HEADING, venue='NXT')]
     for item in items:
         code = item.get('code') or ''
         label = SESSION_LABELS.get(item.get('session') or session)

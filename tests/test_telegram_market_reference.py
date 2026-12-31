@@ -51,8 +51,8 @@ def test_intraday_send_has_reference_even_for_no_buy():
                                     counts={"no_confirmed_breakout": 3})
     assert result["sent"]
     message = post.call_args.kwargs["json"]["text"]
-    assert message.startswith("① 자산 흐름")
-    assert "🟡 국내 정규장 · 매수 조건 충족 없음" in message
+    assert message.startswith("🇰🇷 국장 · KRX 정규장\n━━━━━━━━━━━━━━━━━━━━\n\n① 자산 흐름")
+    assert "🟡 🇰🇷 국장 · KRX 정규장 · 매수 조건 충족 없음" in message
     assert "오늘 강세 테마" in message and "반도체" in message
     assert result["accepted_theme_sections"] == [{"section": "regular", "part": 1}]
 

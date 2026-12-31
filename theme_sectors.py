@@ -1161,7 +1161,9 @@ def format_theme_block(snapshot, market=None, limit=4):
         return [f"세부 테마: {snapshot['error']}"] if snapshot.get("error") else []
     market = market or snapshot.get("market")
     label = MARKET_LABELS.get(market, market or "시장")
-    head = f"세부 테마 · {_theme_stamp(snapshot, market)} · 거래대금 유입 순"
+    from market_labels import tag as market_tag
+    flag = market_tag(market)
+    head = f"{flag + ' ' if flag else ''}세부 테마 · {_theme_stamp(snapshot, market)} · 거래대금 유입 순"
     if snapshot.get("benchmark_return_pct") is not None:
         pct = snapshot["benchmark_return_pct"]
         if snapshot.get("benchmark_aligned", True):

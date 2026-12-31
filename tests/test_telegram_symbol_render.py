@@ -27,7 +27,7 @@ def reply(row=ROW, entry=None, reason=None, state="open"):
 def test_confirmed_reply_puts_real_contract_first():
     text = reply(entry=ENTRY)
     assert text.splitlines()[:2] == [
-        "🟢 매수 조건 충족 | 삼성전자 (005930)",
+        "🇰🇷 국장 · 🟢 매수 조건 충족 | 삼성전자 (005930)",
         "진입 확인가 100,000원 · 목표가 106,000원 · 손절가 97,000원",
     ]
     assert "10:00:30까지 유효" in text
@@ -37,12 +37,12 @@ def test_confirmed_reply_puts_real_contract_first():
 
 def test_conditional_plan_cannot_inherit_unconfirmed_execution_prices():
     text = reply(entry={**ENTRY, "trade_ready": False}, reason="invalid_orderbook")
-    assert text.startswith("🟡 조건부 관찰 (매수 확정 아님)")
+    assert text.startswith("🇰🇷 국장 · 🟡 조건부 관찰 (매수 확정 아님)")
     assert text.splitlines()[1] == "관찰 가격 99,000원~100,000원"
     assert "대기 이유: 매수·매도 호가 확인 불가" in text
     for excluded in ("106,000", "97,000", "150,000", "invalid_orderbook"):
         assert excluded not in text
-    assert reply(entry=ENTRY, state="closed").startswith("🟡")
+    assert reply(entry=ENTRY, state="closed").startswith("🇰🇷 국장 · 🟡")
 
 
 def test_english_provider_copy_is_rendered_as_a_korean_category():
@@ -52,6 +52,7 @@ def test_english_provider_copy_is_rendered_as_a_korean_category():
                                            "kind": "confirmed_news"}},
            "supply_line": "거래대금·OBV 자료만 확인"}
     text = reply(row)
+    assert text.startswith("🇺🇸 미국장 · ")
     assert "NVIDIA (NVDA)" in text
     assert "재료: 확인된 뉴스" in text
     assert "거래대금·누적 거래량 지표" in text
@@ -61,7 +62,7 @@ def test_english_provider_copy_is_rendered_as_a_korean_category():
 def test_risk_takes_priority_over_plans_and_quotes():
     row = {**ROW, "nonchart_risk": {"title": "Unverified disclosure title", "label": "유상증자·CB·감자"}}
     text = reply(row, entry=ENTRY)
-    assert text.startswith("🔴 위험 공시로 제외")
+    assert text.startswith("🇰🇷 국장 · 🔴 위험 공시로 제외")
     assert "제외 이유: 유상증자·전환사채·감자" in text
     assert "진입 확인가" not in text and "관찰 가격" not in text
 

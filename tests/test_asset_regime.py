@@ -314,7 +314,7 @@ class HeaderWiringTests(unittest.TestCase):
             None, [dict(market='KR', rank=1, name='반도체', return_pct=1.2)], None,
             regime=self.block())
         lines = text.split('\n')
-        self.assertTrue(lines[0].startswith('🟡 분석 결과'))
+        self.assertTrue(lines[0].startswith('🇰🇷 국장 · KRX 정규장 · 🟡 분석 결과'))
         self.assertIn('📈 글로벌 자산 흐름', text)
         self.assertIn('🌡️ 시장 분위기: ', text)
         self.assertIn('오늘의 주요 섹터', text)
@@ -323,14 +323,14 @@ class HeaderWiringTests(unittest.TestCase):
         text = kis_intraday.format_notification(
             'KRX', [], datetime(2026, 11, 24, 9, 15, tzinfo=kis_intraday.KST),
             None, [dict(market='KR', rank=1, name='반도체', return_pct=1.2)], None)
-        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertTrue(text.startswith('🇰🇷 국장 · KRX 정규장 · 🟡 분석 결과'))
         self.assertIn('오늘의 주요 섹터', text)
 
     def test_exit_watch_puts_exit_status_before_context(self):
         text = kis_intraday.format_exit_watch(
             'KRX', [], datetime(2026, 11, 24, 9, 30, tzinfo=kis_intraday.KST),
             regime=self.block())
-        self.assertTrue(text.startswith('매도 규칙 점검'))
+        self.assertTrue(text.startswith('🇰🇷 국장 · KRX 정규장 · 매도 규칙 점검'))
         self.assertIn('📈 글로벌 자산 흐름', text)
 
     def test_daily_summary_puts_decision_before_market_context(self):
@@ -355,7 +355,8 @@ class HeaderWiringTests(unittest.TestCase):
                 patch('scanner.requests.post', side_effect=post):
             result = scanner.send_telegram_summary(report)
         self.assertTrue(result['sent'])
-        self.assertTrue(sent['text'].startswith('🟡 분석 결과'))
+        # 시장 배지가 맨 첫 줄 — 전체 스캔 요약은 두 시장을 함께 싣는다.
+        self.assertTrue(sent['text'].startswith('🇰🇷 국장 · 🇺🇸 미국장 · 🟡 분석 결과'))
         self.assertIn('📈 글로벌 자산 흐름', sent['text'])
         self.assertIn('오늘의 주요 섹터', sent['text'])
 
@@ -379,13 +380,13 @@ class HeaderWiringTests(unittest.TestCase):
                 patch('scanner.delivery_status', return_value=(True, 'ok')), \
                 patch('scanner.requests.post', side_effect=post):
             scanner.send_telegram_summary(report)
-        self.assertTrue(sent['text'].startswith('🟡 분석 결과'))
+        self.assertTrue(sent['text'].startswith('🇰🇷 국장 · 🇺🇸 미국장 · 🟡 분석 결과'))
         self.assertIn('오늘의 주요 섹터', sent['text'])
 
     def test_requested_report_puts_decision_before_market_context(self):
         text = tradable_signal.format_requested_report(
             ['오늘의 주요 섹터'], [], dict(completed=True), NOW, regime=self.block())
-        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertTrue(text.startswith('🇰🇷 국장 · 🟡 분석 결과'))
         self.assertIn('📈 글로벌 자산 흐름', text)
         self.assertIn('오늘의 주요 섹터', text)
 

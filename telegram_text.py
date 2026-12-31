@@ -182,8 +182,14 @@ def majority_rising(row):
 
 
 def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None,
-                   previous_session=None, concise_gaps=False, theme_window=None):
-    """One fixed summary order. Past-close data never appears as today's strength."""
+                   previous_session=None, concise_gaps=False, theme_window=None, venue=None):
+    """One fixed summary order. Past-close data never appears as today's strength.
+
+    메시지 맨 첫 줄은 시장 배지다(🇰🇷 국장 / 🇺🇸 미국장, 거래소를 알면 뒤에 붙인다).
+    종목 코드만으로는 국장·미국장이 구분되지 않아, 어느 시장의 알림인지 첫 줄에서
+    보이게 한다(2026-12-31).
+    """
+    from market_labels import header as market_header
     from theme_sectors import format_theme_block, format_early_theme_lines
     from theme_rotation import lines as rotation_lines
     from datetime import datetime
@@ -293,8 +299,10 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
             # A registered holding at its stop must not wait at the bottom of a long message.
             sections = (("🚨 보유 종목 매도 검토", alerts), *sections)
         blocks = [(label, clean(body, dedupe=body is not positions)) for label, body in sections]
-        return "\n\n".join("\n".join([label, *body]) for label, body in blocks if body)
-    return "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
+        body = "\n\n".join("\n".join([label, *body]) for label, body in blocks if body)
+        head = "\n".join(market_header(market, venue))
+        return f"{head}\n\n{body}" if body else head
+    body = "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
         ("① 자산 흐름·유리한 방향",["투자에 유리한 자산",*(asset or ["자산 시세 미확인"]),
           "시황 분석",*(market_notes or ["시황 자료 미확인"])],"자산 시세 미확인"),
         *([("② 오늘 강세 테마",current,"당일 기준 강세 자료 미확인")] if current or (
@@ -305,3 +313,4 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
         ("⑤ 관찰 대상",observation,"표시할 관찰 대상 없음"),
         ("⑥ 보유/매도 종목 · 스캐너 추적",positions,"저장된 추적 상태 미확인 · 실제 체결 아님"),
     ))
+    return f"{chr(10).join(market_header(market, venue))}\n\n{body}"

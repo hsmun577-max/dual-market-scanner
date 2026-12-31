@@ -32,6 +32,7 @@ from candidate_selection import (INVERSE_BENCHMARKS, instrument_rejection_reason
                                  market_headwind_reason, meets_price_floor, rank_market_candidates)
 from theme_sectors import sector_section, theme_membership, theme_sector_snapshot
 from telegram_text import ordered_report, rest_note, split_telegram_text, telegram_stock_payload
+from market_labels import badge, title as market_title
 from exit_policy import DEFAULT_EXIT_POLICY, classify_asset, exit_policy_for
 from plan_rule import block_rule, shared_parts
 import today_buy
@@ -3311,7 +3312,7 @@ def format_exit_watch(market, decisions, closes, regime=None, *, brief=False):
         return _brief_exit_alert(overseas, decisions, closes)
     regime_lines = asset_regime.header_lines(regime)
     lines = [
-        f"매도 규칙 점검 · {closes:%m/%d %H:%M} {'ET' if overseas else 'KST'} 신호 기준",
+        market_title(market, f"매도 규칙 점검 · {closes:%m/%d %H:%M} {'ET' if overseas else 'KST'} 신호 기준", venue=market),
         "실제 체결은 확인되지 않았습니다. 신호가 기준가로 계산한 참고 판정입니다."]
     # 이 블록의 종목은 그 세션에 나간 매수 신호로 산 종목이다. 머리에 한 줄로 모아 보이고
     # 각 줄 앞에는 배지를 붙인다(2026-12-01 지시: "당일매수한종목은 메세지에 눈에잘띄게").
@@ -3366,7 +3367,7 @@ def _brief_exit_alert(overseas, decisions, closes):
     unknown = [row for row in decisions if row["decision"]["action"] == "unknown"]
     heading = (f"🔴 매도 신호 {len(exited)}건" if exited else
                "🟡 매도 감시 · 판정 보류" if unknown else "🟡 매도 감시 · 신호 없음")
-    lines = [f"{heading} · {closes.astimezone(KST):%m/%d %H:%M} 한국시간 신호 기준",
+    lines = [f"{badge('US' if overseas else 'KR')} · {heading} · {closes.astimezone(KST):%m/%d %H:%M} 한국시간 신호 기준",
              "매수 신호의 기준가로 계산 · 실제 체결 미확인"]
     for row in [*exited, *unknown]:
         info = intraday_instrument(row["symbol"], overseas, None)
@@ -3448,7 +3449,7 @@ def format_notification(market, candidates, closes, companies=None, sectors=None
     # `regime`은 호출부가 한 번 조회해 넘긴다(테스트·발송 경로가 시세를 다시 받지 않는다).
     regime_lines = asset_regime.header_lines(regime)
     context_lines = (regime_lines + header + premarket_lines + kr_premarket_lines)
-    lines = [f"{heading} · {timestamp}"]
+    lines = [market_title(market, f"{heading} · {timestamp}", venue=market)]
     if not confirmed:
         if assessed:
             lines.append(f"판정 완료 {assessed}종목 · 매수 조건 충족 없음")
@@ -3593,13 +3594,13 @@ def intraday_data_gap_lines(market, decisions, *, limit=8):
 def brief_intraday_message(market, candidates, at, companies=None, counts=None, *, expired=False):
     companies = companies or {}
     overseas = market.startswith("US")
-    area = {"KRX": "국내 정규장", "NXT": "넥스트레이드", "US-early": "미국 프리장",
-            "US-late": "미국 프리장", "US-open": "미국 정규장"}.get(market, "장중")
+    # 매수 신호 머리줄: 시장 배지 + 거래소/세션(예: 🇰🇷 국장 · KRX 정규장, 🇺🇸 미국장 · 프리장).
+    area_title = market_title(market, venue=market)
     zone = ZoneInfo("America/New_York") if overseas else KST
     label = f"{at.astimezone(zone):%m/%d %H:%M:%S}" + (" 뉴욕" if overseas else " 한국")
     ready = confirmed_intraday_rows(candidates, companies)
     if expired:
-        return f"🟡 {area} · 매수 보류\n{label} 판정 · 유효시간 만료. 이 메시지로 매수하지 말고 새 신호를 기다리세요."
+        return f"🟡 {area_title} · 매수 보류\n{label} 판정 · 유효시간 만료. 이 메시지로 매수하지 말고 새 신호를 기다리세요."
     if not ready:
         details = sorted((counts or {}).items(), key=lambda row: (-row[1], row[0]))
         only_data_gaps = bool(details) and all(status in DATA_GAP_REASONS for status, _ in details)
@@ -3611,7 +3612,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                             for status, _ in details):
             line = ("실시간 시세 검증 실패 · 매수 판정 보류" if only_data_gaps else
                     "확정 매수 없음 · 일부 시세 확인 안 됨")
-        lines = [f"🟡 {area} · {line}", label, "지금 매수할 확정 신호는 없어요. 관찰 종목은 추가 확인이 필요해요."]
+        lines = [f"🟡 {area_title} · {line}", label, "지금 매수할 확정 신호는 없어요. 관찰 종목은 추가 확인이 필요해요."]
         if details:
             gaps = sum(n for status, n in details if status in DATA_GAP_REASONS)
             if gaps:
@@ -3620,7 +3621,7 @@ def brief_intraday_message(market, candidates, at, companies=None, counts=None, 
                 f"{NO_SIGNAL_REASONS.get(status, '기타 진입 조건 미충족')} {n}" for status, n in details[:2]))
         return "\n".join(lines)
     deadline = (at + timedelta(seconds=30)).astimezone(KST)
-    lines = [f"🟢 {area} · 매수 신호 {len(ready)}종목", f"{label} 판정 · 체결 미확인",
+    lines = [f"🟢 {area_title} · 매수 신호 {len(ready)}종목", f"{label} 판정 · 체결 미확인",
              f"한국시간 {deadline:%m/%d %H:%M:%S}까지 · 새 매도호가가 진입 상한 이하면 지정가 검토",
              "상한 초과·호가 미확인·시간 만료 시 매수 보류. 지지선이나 손절가를 깨면 진입 금지"]
     shown = []
@@ -3873,7 +3874,7 @@ def notify(market, candidates, closes, token, chat_id, companies=None, sectors=N
                               decision=decision.splitlines(),observation=[*watch,*summary.splitlines()],
                               positions=tracked or (),at=closes,concise_gaps=True,
                               theme_window="premarket" if mode == "preopen" or market in {
-                                  "NXT", "US-early", "US-late"} else "regular")
+                                  "NXT", "US-early", "US-late"} else "regular", venue=market)
 
     # Only repeat requests that are known not to have reached/been accepted
     # by Telegram. A read timeout or a broken response can occur *after* send.
