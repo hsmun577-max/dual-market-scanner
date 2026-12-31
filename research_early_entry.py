@@ -1,8 +1,8 @@
 """Read-only research: do simple early-entry rules on five-minute bars catch rising stocks?
 
 Universe: every single stock the live Korea intraday collector judged in the retained run
-logs, judged every session (not only on the day it was listed), with the owner's 40억
-average trading value floor. A "riser" session reaches +7% intraday or closes +5% above
+logs, judged every session (not only on the day it was listed), with the owner's 37억
+average trading value floor (2026-12-31). A "riser" session reaches +7% intraday or closes +5% above
 the prior close. Each rule fires at most once per stock per session between 09:10 and
 14:30, enters at the next bar open with a limit 0.5% above the signal close, and is exited
 with the -3% stock stop and the exits of ``replay_rolling_entries``. No orders, no
@@ -110,7 +110,7 @@ def main(hold_sessions=3):
         for day in sess_list(days):
             if day < first_day: continue  # leave history for baselines
             av = avg_value(days, day)
-            if av is None or av < 4e9: continue  # owner's 40억 average trading value rule
+            if av is None or av < 3.7e9: continue  # owner's 37억 average trading value rule
             rz = riser(days, day)
             if rz is None: continue
             risers_total += rz['up']
@@ -129,7 +129,7 @@ def main(hold_sessions=3):
                     watched.append((sym, day.isoformat(), rule, sig['at'].strftime('%H:%M'),
                                     round(sig['gain']*100, 1) if 'gain' in sig else None,
                                     rz['high_at'].strftime('%H:%M'), t and {k: v['net_pct'] for k, v in t['exits'].items()}))
-    print('stock-days with 40억+:', 'risers', risers_total)
+    print('stock-days with 37억+:', 'risers', risers_total)
     for rule in RULES:
         R = res[rule]; s = r.summarize(R['trades'])
         print(f"\n== {rule}: signals {R['signals']}, on riser days {R['on_riser']} "

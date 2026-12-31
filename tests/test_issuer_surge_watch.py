@@ -38,7 +38,7 @@ def test_low_average_turnover_stock_is_observed_without_a_buy(tmp_path, monkeypa
     from theme_watch import add_watch_symbols
 
     data = report()
-    assert MIN_AVERAGE_TURNOVER['KR'] == 4_000_000_000
+    assert MIN_AVERAGE_TURNOVER['KR'] == 3_700_000_000
     assert liquidity_rejection_reason(data['results'][0], 'KR') == 'insufficient_liquidity'
     results = watch.attach(data, DAY, AT, lookup=read)
     assert results['checked'] == 1

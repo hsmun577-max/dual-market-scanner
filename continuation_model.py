@@ -19,7 +19,7 @@ FEATURES = ("gain", "prior_5d", "prior_20d", "volume_log", "log_turnover",
             "index_return", "index_5d", "locked_range", "kosdaq")
 TARGET = 0.10
 CANDIDATE_GAIN = 0.08
-VOLUME_MIN = 4_000_000_000
+VOLUME_MIN = 3_700_000_000   # KR 20-day average turnover floor, 37억 (2026-12-31)
 SCHEMA = "krx_next_close_continuation_v1"
 
 

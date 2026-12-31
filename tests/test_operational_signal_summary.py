@@ -179,7 +179,7 @@ def test_over_ten_is_not_a_buy_without_a_fresh_next_session_continuation_setup()
         company['price_indicators']['volume_ratio'] = 1.19
         assert k.evaluate_candidate(*base, **opts) == ('continuation_previous_volume', None)
         company['price_indicators']['volume_ratio'] = 1.5
-        company['price_indicators']['average_turnover_20d'] = 3.99e9
+        company['price_indicators']['average_turnover_20d'] = 3.69e9
         assert k.evaluate_candidate(*base, **opts) == ('continuation_liquidity', None)
         company['price_indicators']['average_turnover_20d'] = 8e9
         bars[4]['volume'] = 75
@@ -204,7 +204,7 @@ def test_impulse_route_requires_live_retest_and_does_not_override_ten_percent_ga
         assert k.evaluate_candidate(*args, **{**opts, 'volume_baseline': 480})[1] is None
         assert k.evaluate_candidate(*args, **{**opts, 'impulse_setup': {
             'trigger': 10030, 'reference_close': 9900}}) == ('impulse_retest_unconfirmed', None)
-        company['price_indicators']['average_turnover_20d'] = 3.99e9
+        company['price_indicators']['average_turnover_20d'] = 3.69e9
         assert k.evaluate_candidate(*args, **opts) == ('impulse_liquidity', None)
         company['price_indicators'].update(price=9100, average_turnover_20d=8e9, volume_ratio=1.5)
         opts['impulse_setup']['reference_close'] = 9100
