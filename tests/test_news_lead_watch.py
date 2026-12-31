@@ -87,3 +87,54 @@ class DiscoverTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+DEFENSE = {"방산·수출": (("방산", "방위산업"), ("272210.KS", "000880.KS", "012450.KS")), **THEMES}
+
+
+class AiLinkTests(unittest.TestCase):
+    """2026-12-30 "ai가 분석하고 연결하도록해": a headline that names no stock reaches a theme via the AI."""
+    now = datetime(2026, 12, 29, 8, 45, tzinfo=KST)
+    strike = [article("macro", "트럼프 \"미국, 쿠바 공습 개시\"…F-35로 드론·미사일 시설 타격", 1, 20)]
+
+    def test_ai_link_adds_theme_members_that_pass_the_quality_screen(self):
+        seen = {}
+
+        def call(system, content, schema):
+            seen.update(content=content, enum=schema["properties"]["links"]["items"]["properties"]["theme"]["enum"])
+            return {"links": [{"theme": "방산·수출", "headline": 0, "confidence": "high",
+                               "reason": "미국 군사 행동으로 방산 수요 기대"}]}
+        found = nl.discover(SCAN, SESSION, self.now, headlines=[], themes=DEFENSE,
+                            macro_headlines=self.strike, ai_call=call)
+        self.assertIn("쿠바 공습", seen["content"])
+        self.assertEqual(set(seen["enum"]), set(DEFENSE))
+        self.assertEqual(set(found), {"272210", "000880"})          # 012450 has no scan row
+        self.assertEqual(found["272210"]["ai"]["confidence"], "high")
+        self.assertTrue(found["272210"]["basis"].startswith("AI 연결 방산"))
+        self.assertIn("방산 수요", nl.log_line("KRX", found))
+
+    def test_named_stocks_rank_ahead_of_ai_theme_members(self):
+        news = [article("report", "서진시스템 목표가 상향 - SK증권", 8, 10),
+                article("feature", "[특징주] OCI홀딩스 강세", 8, 20)]
+        call = lambda *a: {"links": [{"theme": "방산·수출", "headline": 0, "confidence": "medium", "reason": "r"}]}
+        found = nl.discover(SCAN, SESSION, self.now, headlines=news, themes=DEFENSE,
+                            macro_headlines=self.strike, ai_call=call, limit=3)
+        self.assertEqual(list(found)[:2], ["178320", "010060"])
+
+    def test_bad_answers_and_low_confidence_add_nothing(self):
+        for answer in ({"links": [{"theme": "없는테마", "headline": 0, "confidence": "high", "reason": "r"}]},
+                       {"links": [{"theme": "방산·수출", "headline": 5, "confidence": "high", "reason": "r"}]},
+                       {"links": [{"theme": "방산·수출", "headline": 0, "confidence": "low", "reason": "r"}]},
+                       None):
+            found = nl.discover(SCAN, SESSION, self.now, headlines=[], themes=DEFENSE,
+                                macro_headlines=self.strike, ai_call=lambda *a, answer=answer: answer)
+            self.assertEqual(found, {})
+
+    def test_no_key_skips_the_ai_step(self):
+        import os
+        old = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            self.assertEqual(nl.ai_links(self.strike, DEFENSE, nl.session_start(SESSION), self.now), [])
+        finally:
+            if old is not None:
+                os.environ["GEMINI_API_KEY"] = old
