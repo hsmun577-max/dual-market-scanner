@@ -104,7 +104,8 @@ def entries(report, market=None, now=None):
     '당일 매수'라고 쓰지 않는다.
     """
     report = report or {}
-    fallback = report.get("preopen_session")
+    sessions = report.get("market_sessions")
+    sessions = sessions if isinstance(sessions, dict) else {}
     found, seen = [], set()
     for row in report.get("results") or []:
         if not isinstance(row, dict):
@@ -116,6 +117,9 @@ def entries(report, market=None, now=None):
         if not isinstance(plan, dict) or plan.get("status") != "conditional_buy":
             continue
         # 계획마다 붙는 `expires_session`이 기준이고, 없는 옛 산출물만 보고서 세션으로 본다.
+        # 보고서에 시장별 세션(`market_sessions`)이 있으면 그 시장의 값을 먼저 쓴다.
+        fallback = sessions.get(row_market) if row_market else None
+        fallback = fallback or report.get("preopen_session")
         session = _day(plan.get("expires_session") or fallback)
         if session is None or session != today(row_market, now):
             continue

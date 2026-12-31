@@ -343,18 +343,24 @@ def confirmed_news(company, at, market=None, hours=None):
 def is_earnings_catalyst(evidence):
     """실적이 재료인가 — 그렇다면 매수 상한은 전일 종가다.
 
-    촉매 종류는 `kind`로 갈리지만(`confirmed_news`는 계약 기사일 수도, 실적 기사일 수도 있다),
-    매수 밴드를 정하는 것은 기사의 형식이 아니라 내용이다. 잠정실적 공시와 '영업익 253% 급증'
-    같은 실적 헤드라인은 시장이 그 숫자를 이미 반영해 시가를 정하므로 전일 종가 위를 사지
-    않는다(10년 백테스트 기대값 −0.04%). 공급계약·임상은 갭업 체결로 연다(+2%, +0.55~+0.64%).
+    촉매 종류는 `kind`로 갈리지만(`confirmed_news`는 계약 기사일 수도, 실적 기사일 수도 있고
+    `event_catalyst`(economic_graph 링크)도 정책·산업 뉴스일 수도 있다), 매수 밴드를 정하는
+    것은 기사의 형식이 아니라 내용이다. 잠정실적 공시와 '영업익 253% 급증' 같은 실적
+    헤드라인은 시장이 그 숫자를 이미 반영해 시가를 정하므로 전일 종가 위를 사지 않는다
+    (10년 백테스트 기대값 −0.04%). 공급계약·임상은 갭업 체결로 연다(+2%, +0.55~+0.64%).
     """
     evidence = evidence or {}
     kind = str(evidence.get("kind") or "")
     if kind == "earnings_surprise":
         return True
-    if kind == "confirmed_news":
-        return bool(_EARNINGS_WORDS.search(str(evidence.get("summary") or "")))
-    return False
+    if kind == "confirmed_contract":
+        return False
+    # 확인된 기사(`confirmed_news`)와 이벤트 호재(`event_catalyst`)는 헤드라인 원문을
+    # `summary`에 싣는다. 원문이 없는 옛 기록은 실적이라고 단정하지 않는다(기존 동작 유지).
+    text = str(evidence.get("summary") or evidence.get("headline") or "")
+    if not text:
+        return False
+    return bool(_EARNINGS_WORDS.search(text))
 
 
 def entry_ceiling_pct(evidence):

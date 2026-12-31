@@ -30,6 +30,30 @@ def completed_bar_available_at(day,market):
     except (ImportError,ValueError):
         return (datetime.combine(day,time.min,zone)+timedelta(days=1)).isoformat()
 
+def _link_headline(company,link):
+    """The headline of the article this graph link came from, when it is known.
+
+    `economic_graph.frames` keeps the scoped sentence and its pointer, not the title, so
+    the title is read back from `event_analysis.assessed_events` (or the issuer news list)
+    by the same event id / URL. Never falls back to the generic link fields: `path` and
+    `uncertainty` mention 매출 for every link and would make every catalyst look like an
+    earnings story.
+    """
+    for key in ('headline','title'):
+        text=str(link.get(key) or '').strip()
+        if text:return text
+    analysis=company.get('event_analysis') or {}
+    identity=link.get('event_id') or link.get('source_url')
+    url=link.get('source_url')
+    for event in [*(analysis.get('assessed_events') or []),*(company.get('news') or [])]:
+        if not isinstance(event,dict):continue
+        if ((identity and event.get('event_id')==identity)
+                or (url and url in (event.get('url'),event.get('source_url')))):
+            text=str(event.get('headline') or event.get('title') or '').strip()
+            if text:return text
+    return ''
+
+
 def catalyst_context(company,indicators,price,at,sectors):
     result=dict(eligible=False,reason='no_verified_fresh_catalyst')
     graph=company.get('event_analysis',{}).get('economic_graph',{})
@@ -77,7 +101,12 @@ def catalyst_context(company,indicators,price,at,sectors):
     reaction=max(0,(price/reference-1)*100)
     eligible=(extension<=1.5 and reaction<=1.5*atr and indicators.get('obv_rising') is True
               and indicators.get('volume_ratio',0)>=1.2 and not indicators.get('breakdown'))
+    headline=_link_headline(company,link)
+    # `event_catalyst` 경로도 실적 뉴스인지 가릴 수 있게 유형과 헤드라인 원문을 싣는다.
+    # 촉매 종류는 헤드라인이 정한다(`catalyst_track.is_earnings_catalyst`).
     return dict(eligible=eligible,reason='supported_catalyst' if eligible else 'catalyst_price_risk',
+        kind='event_catalyst',event_kind=link.get('kind'),summary=headline[:120],
+        headline=headline[:120],observed_at=published.isoformat(),
         event_id=link.get('event_id'),source_url=link['source_url'],available_at=published.isoformat(),
         publication_verified=True,availability_basis=link.get('availability_basis'),
         sector_names=sorted(set(matched)),price_before_known_event=reference,

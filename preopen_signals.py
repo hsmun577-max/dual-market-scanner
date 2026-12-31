@@ -205,15 +205,35 @@ def _expected_session(previous_session,market):
     return previous_session
 
 
-def evaluate_preopen(report, previous_session, at=None, market=None):
+def preopen_session_for(report,market=None):
+    """그 시장의 계획 세션(그 시장의 다음 거래일).
+
+    두 시장의 다음 거래일은 휴장일이 다르면 갈린다(예: KRX 연말 휴장 → 2027-01-04,
+    US → 2026-12-31). `evaluate_preopen_markets`가 시장별 값을 `market_sessions`에 보존하므로
+    메시지·`today_buy`는 그 시장의 값을 먼저 읽고, 없으면 보고서 전역 `preopen_session`을 본다.
+    """
+    report=report or {}
+    targets=report.get('market_sessions')
+    if market and isinstance(targets,dict) and isinstance(targets.get(market),str):
+        return targets[market]
+    value=report.get('preopen_session')
+    if isinstance(value,dict):
+        return _expected_session(value,market) if market else None
+    return value
+
+
+def evaluate_preopen(report, previous_session, at=None, market=None, target_session=None):
     """Score the analysed candidates into conditional plans.
 
     ``previous_session`` is either one date or a mapping of market to date, because the
     Korean and US scans close on different local days. ``market`` restricts the pass to
     one market so a multi-market report can merge the two without double counting.
+    ``target_session`` is the session the plans are for; when omitted the report's
+    ``preopen_session`` is used (a single-market delivery keeps it as one date).
     """
     at=at or datetime.now(timezone.utc)
     if at.utcoffset() is None: raise ValueError('Timezone-aware decision time required')
+    session=target_session if target_session is not None else preopen_session_for(report,market)
     counts=Counter(); missing=Counter(); caveats=Counter(); recommendations=[]; advance=[]; catalyst_picks=[]; rebound_picks=[]; early_picks=[]; observations=[]; watch=[]; risk_exclusions=[]
     shadow_alternatives=[]; shadow_checked=0
     for row in report.get('results',[]):
@@ -312,23 +332,23 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
             status='catalyst_score_below_policy'
         elif lift_reason and ready_evidence and allows(routing, 'earnings_catalyst'):
             status,plan=catalyst_plan(row,forecast,catalyst_evidence,at,reference_date,
-                report.get('preopen_session'),score,'earnings_catalyst')
+                session,score,'earnings_catalyst')
             if plan: strategy='earnings_catalyst'
         elif rebound and allows(routing, rebound['strategy']):
             status,plan=rebound_track.rebound_plan(rebound,values,reference_date,
-                report.get('preopen_session'),at,row.get('market') or market or 'KR',
+                session,at,row.get('market') or market or 'KR',
                 next_open=rebound_track.observed_open(values),
                 caveats=forecast.get('caveats',[]))
             if plan: strategy=plan['strategy']
         elif early and allows(routing, 'early_ma_alignment'):
-            status,plan=early_lane(row,forecast,at,reference_date,report.get('preopen_session'),score)
+            status,plan=early_lane(row,forecast,at,reference_date,session,score)
             if plan:
                 strategy=plan['strategy']
         elif blocked := trend_gate(row,trend_reason,event_support,score):
             status=blocked
         elif catalyst and allows(routing, 'event_catalyst'):
             status,plan=catalyst_plan(row,forecast,forecast.get('catalyst_context',{}),at,
-                reference_date,report.get('preopen_session'),score,'event_catalyst')
+                reference_date,session,score,'event_catalyst')
             if plan: strategy='event_catalyst'
         elif not reward['allowed']:
             status='insufficient_expected_reward'
@@ -354,7 +374,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 entry_basis='source_dated_catalyst_pullback_band' if catalyst else 'previous_session_close_limit_not_current_market_quote',
                 fresh_execution_quote_required=True,
                 target_basis='upside_scenario_not_expected_return' if catalyst else 'base_scenario',
-                expires_session=report.get('preopen_session'),
+                expires_session=session,
                 take_profit_pct=policy.take_profit_pct,
                 take_profit_mode=policy.take_profit_mode,exit_policy=policy_snapshot(policy),
                 **stop_basis(row))
@@ -372,7 +392,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
             shared_block=shared_block, reference_date=reference_date)
         if not shared_block:
             checks = parallel_plan_checks(
-                row,forecast,at,reference_date,report.get('preopen_session'),
+                row,forecast,at,reference_date,session,
                 routing=routing,score=score,rebound=rebound,early=early,trend_reason=trend_reason,
                 event_support=event_support,reward=reward,catalyst=catalyst,lift_reason=lift_reason,
                 ready_evidence=ready_evidence,catalyst_evidence=catalyst_evidence)
@@ -390,7 +410,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
             risk_exclusions.append(dict(symbol=row.get('symbol'),market=row.get('market'),
                 name=row.get('name'),kind=risk.get('kind'),label=risk.get('label'),
                 title=risk.get('title'),published_at=risk.get('published_at')))
-        if values.get('market_above_ma20') is False and status != 'conditional_buy':
+        if values.get('market_above_ma20') is False and status != 'conditional_buy' and headwind_watch.gate_held(row, status):
             item = headwind_watch.observation(row)
             if item:
                 watch.append(item)
@@ -490,12 +510,15 @@ def evaluate_preopen_markets(report, at=None):
              if market in sessions and any(row.get('market')==market and 'company_analysis' in row
                                            for row in report.get('results',[]))]
     caller_session=report.get('preopen_session') if isinstance(report.get('preopen_session'),str) else None
+    targets={}
     for market in markets:
         # ``preopen_session`` is the session the plan is for; the reference session the
         # entry limit comes from is passed separately, so a plan is never dated before it
-        # was made.
-        report['preopen_session']=caller_session or next_session(sessions[market],market) or sessions[market]
-        parts[market]=evaluate_preopen(report,sessions[market],at,market=market)
+        # was made. 시장마다 다음 거래일이 다르므로(KRX 연말 휴장 → 2027-01-04, US → 2026-12-31)
+        # 전역 문자열을 덮어쓰지 않고 `market_sessions`에 시장별로 보존한다.
+        target=caller_session or next_session(sessions[market],market) or sessions[market]
+        targets[market]=target
+        parts[market]=evaluate_preopen(report,sessions[market],at,market=market,target_session=target)
     if not parts:
         report['buy_evaluation']=dict(completed=False,decision_completed=0,data_excluded=0,
             connected=True,mode='conditional_preopen',scope='analysed_candidates',
@@ -529,8 +552,10 @@ def evaluate_preopen_markets(report, at=None):
     report['buy_evaluation']=merged
     report['buy_evaluation_by_market']=parts
     report['preopen_sessions']=dict(sessions)
-    # Keep the caller's single session when it set one (the preopen delivery does); the
-    # per-market dates stay in ``preopen_sessions`` so a signal never expires on a dict.
+    # 시장별 계획 세션. 메시지·`today_buy.entries`는 `preopen_session_for`로 이 값을 먼저 읽는다.
+    report['market_sessions']=dict(targets)
+    # Keep the caller's single session when it set one; otherwise name the first market's
+    # session (KR first) instead of whatever market happened to run last.
     if not isinstance(report.get('preopen_session'),str):
-        report['preopen_session']=sessions.get('KR') or sessions.get('US')
+        report['preopen_session']=targets.get('KR') or targets.get('US')
     return merged,parts
