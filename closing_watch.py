@@ -9,6 +9,8 @@ import math
 
 import requests
 
+from candidate_selection import MIN_AVERAGE_TURNOVER
+
 KST = ZoneInfo("Asia/Seoul")
 SPAN = timedelta(minutes=20)
 MIN_BASELINE = 3
@@ -133,7 +135,7 @@ def prepare(client, universe, cut, days, expected, deadline, clock):
             references[code] = daily_reference(client,code,expected)
         except ERRORS:
             references[code] = None
-        if not references[code] or references[code][1] < 4_000_000_000:
+        if not references[code] or references[code][1] < MIN_AVERAGE_TURNOVER["KR"]:
             continue
         vols = []
         for day in days:
@@ -197,7 +199,7 @@ def run(path, *, clock=lambda: datetime.now(KST), wait=None):
             break
         name = names[code]
         ref = references.get(code)
-        if ref is None or ref[1] < 4_000_000_000:
+        if ref is None or ref[1] < MIN_AVERAGE_TURNOVER["KR"]:
             report["results"].append(dict(symbol=name["symbol"],observed_at=clock().isoformat(),
                 status="daily_reference_unverified" if ref is None else "turnover_below_floor"))
             continue
