@@ -664,7 +664,10 @@ def calculate_indicators(data, benchmark=None):
     from swing_entry import daily_structure as swing_structure
     swing_base = (swing_structure(list(data[["Open","High","Low","Close"]].tail(20)
                           .itertuples(index=False,name=None))) if "Open" in data.columns else {})
+    from reward_diagnostics import completed_structure
+    entry_structure = completed_structure(list(zip(high.tail(20).tolist(), low.tail(20).tolist())), price)
     return {
+        "entry_structure": entry_structure,
         prebreak_key: prebreak,
         "swing_base": swing_base,
         "early_surge": surge,

@@ -221,7 +221,10 @@ def validate_entry(row,quote,at,session_open):
     if plan.get('track')=='early_entry':
         # Priced from this session's own open, so it sits before the previous-close limit.
         reward = reward_check(row, ask, forecast.get('base_price'), bid)
-        if not reward['allowed']:return reject('insufficient_expected_reward')
+        if not reward['allowed']:
+            from reward_diagnostics import diagnostic
+            return dict(reject('insufficient_expected_reward'), reward_diagnostics=diagnostic(
+                row, ask, bid=bid, structural=(row.get('indicators') or {}).get('entry_structure')))
         return early_entry(plan,quote,at,result,seen,row.get('market') or 'KR',score,
                            dict(min_score=required, **reward))
     limit=number(plan.get('entry_limit'));floor=number(plan.get('entry_floor'))
@@ -260,7 +263,10 @@ def validate_entry(row,quote,at,session_open):
             if volume_ratio < MIN_ENTRY_VOLUME_RATIO:
                 return reject('entry_volume_below_floor')
     reward = reward_check(row, ask, base, bid)
-    if not reward['allowed']:return reject('insufficient_expected_reward')
+    if not reward['allowed']:
+        from reward_diagnostics import diagnostic
+        return dict(reject('insufficient_expected_reward'), reward_diagnostics=diagnostic(
+            row, ask, bid=bid, structural=(row.get('indicators') or {}).get('entry_structure')))
     blocked = live_support_rejection(quote, row, limit, bid)
     if blocked:
         return dict(result, **blocked)

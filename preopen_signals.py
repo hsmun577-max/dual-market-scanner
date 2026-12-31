@@ -221,6 +221,7 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         row.pop('preopen_signal',None)
         row.pop('advance_signal',None)
         row.pop('preopen_shadow',None)
+        row.pop('reward_diagnostics',None)
         if 'company_analysis' not in row or row.get('after_close_research_only'):
             continue
         company=row['company_analysis']; forecast=row.get('company_forecast',{})
@@ -362,6 +363,13 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
                 row['preopen_signal']['require_live_volume'] = True
             recommendations.append(row['symbol'])
         counts[status]+=1; row['preopen_decision']=status
+        # Preserve a point-in-time comparison for the selected strategy without changing
+        # its decision. Only after freshness/score/date validation; shared blockers remain.
+        from reward_diagnostics import diagnostic
+        row['reward_diagnostics'] = dict(diagnostic(row, entry_limit or price,
+            structural=values.get('entry_structure')), baseline_decision=status,
+            baseline_strategy=(row.get('preopen_signal') or {}).get('strategy'),
+            shared_block=shared_block, reference_date=reference_date)
         if not shared_block:
             checks = parallel_plan_checks(
                 row,forecast,at,reference_date,report.get('preopen_session'),
