@@ -1875,12 +1875,16 @@ def market_regime_note(report, market=None):
     """Say when the market itself held candidates back, so a quiet day is not a silent zero.
 
     ``market`` limits the note to the market the message is for: a Korean preopen alert
-    carrying 'S&P500(SPY) 추세 통과 8종목은 시장 역풍으로 보류' describes a session the
-    reader cannot act on in this message.
+    carrying the S&P500(SPY) regime line describes a session the reader cannot act on in
+    this message.
     """
     names = {"KR": "KOSPI", "US": "S&P500(SPY)"}
-    inverse_only = (report.get("buy_evaluation", {}).get("policy", {}).get("market_direction_gate")
-                    == "inverse_only")
+    # 시장 방향 게이트는 `adaptive_context`다(strategy_router.route_strategies: 지수 20일선
+    # 아래면 촉매·반등만 허용하고 강한 개별주 예외로 trend·단기 초입을 연다). 여기서 세는
+    # `headwind_skipped`는 인버스 상품이 기초지수 방향 조건을 못 채워 보류된 건이라(비인버스는
+    # `candidate_rejection_reason`이 market_headwind를 내지 않는다) "추세 통과 N종목 역풍 보류"로
+    # 읽히지 않게 그대로 적는다. 예전 `inverse_only` 조건은 항상 거짓인 죽은 분기였다
+    # (2026-12-31, PR #199 검토 P2-3).
     lines = []
     for name, data in sorted((report.get("market_regime") or {}).items()):
         if market and name != market:
@@ -1899,8 +1903,8 @@ def market_regime_note(report, market=None):
             label = INDEX_LABELS.get(symbol, symbol)
             note += (f" · {label} "
                      + ("상승 국면" if item["above_ma20"] else "하락 국면"))
-        if not inverse_only and data.get("above_ma20") is False and data.get("headwind_skipped"):
-            note += f" · 추세 통과 {data['headwind_skipped']}종목은 시장 역풍으로 보류"
+        if data.get("headwind_skipped"):
+            note += f" · 인버스 기초지수 방향 조건 미충족 {data['headwind_skipped']}종목 보류"
         # 지수 봉이 종목 봉보다 한 세션 늦으면 그 사실을 말한다. 전일 국면이 오늘 국면으로 읽히지 않게.
         lag = data.get("lag_sessions")
         if isinstance(lag, int) and lag > 0 and data.get("index_date"):
@@ -2092,8 +2096,12 @@ def domestic_observation_lines(report):
 def brief_preopen_message(report, market=None, venue=None):
     """Telegram summary; the full market, research and watch data stays in the report."""
     from market_labels import badge
+    from preopen_signals import preopen_session_for
     plans = brief_preopen_plans(report, market)
     evaluation = evaluation_view(report, market)
+    # 두 시장의 다음 거래일은 휴장일이 다르면 갈린다. 이 메시지가 다루는 시장의 계획 세션을
+    # 읽는다(전역 `preopen_session`을 그대로 쓰면 KR 메시지가 US 다음 거래일을 보게 된다).
+    session = preopen_session_for(report, market)
     done = evaluation.get("decision_completed", 0)
     venue = venue or os.getenv('DELIVERY_MARKET')
     # 시장 배지(🇰🇷 국장 / 🇺🇸 미국장)는 맨 첫 줄이고, 이 줄은 판정 상태만 말한다.
@@ -2120,7 +2128,8 @@ def brief_preopen_message(report, market=None, venue=None):
     low_volume = counts.get("below_daily_volume_floor", 0)
     if low_volume:
         lines.append(f"거래량 기준 미충족 {low_volume}종목")
-    entries = today_buy.entries({"results": plans, "preopen_session": report.get("preopen_session")}, market)
+    entries = today_buy.entries({"results": plans, "market_sessions": report.get("market_sessions"),
+                                  "preopen_session": session}, market)
     for row in plans[:5]:
         plan = row["preopen_signal"]
         ticker = today_buy.code_for(row["symbol"], row.get("market"))
@@ -2146,9 +2155,9 @@ def brief_preopen_message(report, market=None, venue=None):
         if not exit_lines and report.get("exit_watch_reference_loaded"):
             exit_lines = ["불러온 기록에 보유·매도 신호 없음 · 실제 체결 아님"]
     observations = domestic_observation_lines(report) if market != "US" else []
-    if market == "US" and report.get("preopen_session"):
+    if market == "US" and session:
         from premarket_signals import dated_observation_lines
-        observations.extend(dated_observation_lines(report.get("premarket_watch"), report["preopen_session"]))
+        observations.extend(dated_observation_lines(report.get("premarket_watch"), session))
     for row in (row for row in brief_preopen_plans(report, market, include_simulation=True)
                 if row["preopen_signal"].get("track") == "rebound"):
         observations.append(f"• {row.get('name') or row['symbol']} ({row['symbol']}) · 반등 모의평가, 주문 대상 아님")
@@ -2167,7 +2176,7 @@ def brief_preopen_message(report, market=None, venue=None):
             line.startswith("• ") and any(f"({code})" in line for code in plan_codes if code))]
     return ordered_report(report.get("asset_regime"),report.get("theme_sectors"),market,
                   decision=today_buy.mark_lines(lines,entries), observation=observations,
-                  positions=exit_lines,session=report.get("preopen_session"),
+                  positions=exit_lines,session=session,
                   previous_session=evaluation.get("previous_session"), concise_gaps=True,
                   theme_window="premarket", venue=venue)
 
@@ -2255,6 +2264,50 @@ def send_telegram_summary(report, *, brief=False):
                                         brief_preopen_plans(report, delivery_regime_market())[:5]]
     print(f"Telegram confirmed: {len(messages)} daily report parts")
     return result
+
+
+def freshness_counts(rows, day):
+    """한 시장의 일봉 신선도 집계.
+
+    `fresh`에는 같은 세션의 직전 스캔 보관본 재사용(`same_session_screen_reuse`)과 KIS·yfinance
+    복구 봉도 들어간다. 1차로 받은 신선 봉(`primary_fresh`)과 나눠 센다(2026-12-31 P2-5).
+    """
+    rows = list(rows or ())
+    aligned = [r for r in rows if (r.get("indicators") or {}).get("data_date") == day]
+    reused = sum(r.get("price_source") == "same_session_screen_reuse" for r in aligned)
+    recovered = sum(r.get("price_source") in {"yahoo_chart_retry", "kis_daily_recovery"} for r in aligned)
+    return dict(fresh=len(aligned), stale=len(rows)-len(aligned),
+                reused_from_same_session=reused, recovered=recovered,
+                primary_fresh=max(0, len(aligned)-reused-recovered),
+                restored=sum(r.get("price_source") in {"yahoo_chart_retry", "kis_daily_recovery", "same_session_screen_reuse"} for r in rows))
+
+
+def freshness_line(data):
+    """일봉 신선도 한 줄 — 1차 신선 봉과 같은 세션 재사용 봉을 구분해 보여 준다.
+
+    같은 세션의 직전 스캔 보관본(`same_session_screen_reuse`)이나 KIS 복구로 채운 봉도
+    `fresh`에는 들어간다. 그 수를 밝히지 않으면 1차 시세가 70%대 결측인 날도 "확인 3,899종목"
+    으로만 보였다(2026-12-31, PR #199 검토 P2-5). 예전 산출물에 구분 필드가 없으면 원래 문구.
+    """
+    if not isinstance(data, dict):
+        return None
+    reused = data.get("reused_from_same_session") or 0
+    if not data.get("stale") and not reused and not data.get("recovered"):
+        return None
+    day = str(data.get("expected_session") or "")
+    line = f"일봉 기준일 {day[5:]} · 확인 {data.get('fresh', 0):,}종목"
+    primary, recovered = data.get("primary_fresh"), data.get("recovered") or 0
+    if isinstance(primary, int) and not isinstance(primary, bool) and (reused or recovered):
+        detail = [f"1차 신선 {primary:,}"]
+        if reused:
+            detail.append(f"이전 스캔 재사용 {reused:,}")
+        if recovered:
+            detail.append(f"복구 {recovered:,}")
+        line += " (" + " · ".join(detail) + ")"
+    elif reused:
+        line += f" (이전 스캔 재사용 {reused:,})"
+    line += f" · 이전 일봉만 {data.get('stale', 0):,}종목"
+    return line
 
 
 def detailed_telegram_message(report):
@@ -2370,11 +2423,11 @@ def detailed_telegram_message(report):
             if evaluation.get('data_excluded'):
                 lines.append(f"자료 부족 {evaluation['data_excluded']}종목 제외")
             blocked = (evaluation.get('counts') or {}).get('market_headwind')
-            if blocked and not (report.get('market_regime') or {}) and (
-                    evaluation.get('policy', {}).get('market_direction_gate') != 'inverse_only'):
+            if blocked and not (report.get('market_regime') or {}):
                 # Stored preopen reports do not carry the regime block; the count still
-                # says why nothing qualified instead of leaving a silent zero.
-                lines.append(f"시장 역풍 보류 {blocked}종목 (지수 < 20일선)")
+                # says why nothing qualified instead of leaving a silent zero. 이 카운트는
+                # adaptive_context 라우팅에서 인버스 상품의 기초지수 방향 조건 미충족 건이다.
+                lines.append(f"인버스 상품 방향 조건 미충족 {blocked}종목 보류 (기초지수 20일선 위)")
         elif evaluation.get('completed') is True:
             lines.append("매수 조건 충족 종목 없음")
         else:
@@ -2399,9 +2452,9 @@ def detailed_telegram_message(report):
         if len(rebound) > 5:
             lines.append(f"   {rest_note(len(rebound), 5)} (분석자료 참고)")
     data = (report.get("price_freshness") or {}).get(market) if market else None
-    if data and data.get("stale"):
-        lines.append(f"일봉 기준일 {data['expected_session'][5:]} · 확인 {data['fresh']:,}종목"
-                     f" · 이전 일봉만 {data['stale']:,}종목")
+    fresh_line = freshness_line(data)
+    if fresh_line:
+        lines.append(fresh_line)
     if context_lines:
         lines.extend(['', '시장·테마 참고', *context_lines])
     # 보유·매도 감시: 직전 세션 계획의 진입가를 기준으로 +6% · 트레일링 · 손절 · 5거래일
@@ -2638,9 +2691,7 @@ def main():
     for market, tickers in watchlist.items():
         day = last_completed_session(market, roll_at if market == "KR" and reran_close else selection_now).isoformat()
         rows = [r for r in all_results if r["market"] == market]
-        aligned = sum(r["indicators"].get("data_date") == day for r in rows)
-        freshness[market] = dict(expected_session=day, fresh=aligned, stale=len(rows)-aligned,
-                                 restored=sum(r.get("price_source") in {"yahoo_chart_retry", "kis_daily_recovery", "same_session_screen_reuse"} for r in rows),
+        freshness[market] = dict(expected_session=day, **freshness_counts(rows, day),
                                  no_usable_history=len(set(tickers))-len(rows))
     report = {
         "price_freshness": freshness,
