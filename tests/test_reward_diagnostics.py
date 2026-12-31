@@ -73,3 +73,4 @@ def test_comparison_is_not_an_execution_gate():
     assert "preopen_signal" not in r
     assert r["reward_diagnostics"]["baseline_decision"] == "insufficient_expected_reward"
     assert r["reward_diagnostics"]["mode"] == "comparison_only"
+    assert r["reward_diagnostics"]["baseline_strategy"] is None

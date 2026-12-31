@@ -49,10 +49,19 @@ def today_slots(now):
         cal = exchange.get_calendar("XKRX" if market in KR else "XNYS")
         if not cal.is_session(wall.date().isoformat()):
             continue
+        target = wall.replace(hour=hour,minute=minute,second=0,microsecond=0)
         if cal.session_open(wall.date().isoformat()).tz_convert(zone).time().isoformat() != (
                 "09:00:00" if market in KR else "09:30:00"):
-            continue
-        target = wall.replace(hour=hour,minute=minute,second=0,microsecond=0)
+            # A late KRX open (10:00 on the year's first session) moves the KRX windows with
+            # it, as the collector does; other changed-open days stay skipped.
+            from scanner_launch import LATE_OPEN_WINDOWS, late_open_delay
+            delay = late_open_delay(wall.date()) if market in KR else timedelta(0)
+            if market == "KRX-afternoon" and delay > timedelta(0):
+                pass
+            elif market in LATE_OPEN_WINDOWS and delay > timedelta(0):
+                target += delay
+            else:
+                continue
         if target+timedelta(minutes=45) >= cal.session_close(wall.date().isoformat()).to_pydatetime():
             continue
         if market in KR:

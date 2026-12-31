@@ -368,8 +368,8 @@ def evaluate_preopen(report, previous_session, at=None, market=None):
         from reward_diagnostics import diagnostic
         row['reward_diagnostics'] = dict(diagnostic(row, entry_limit or price,
             structural=values.get('entry_structure')), baseline_decision=status,
-            baseline_strategy=(row.get('preopen_signal') or {}).get('strategy') or strategy,
-            shared_block=shared_block)
+            baseline_strategy=(row.get('preopen_signal') or {}).get('strategy'),
+            shared_block=shared_block, reference_date=reference_date)
         if not shared_block:
             checks = parallel_plan_checks(
                 row,forecast,at,reference_date,report.get('preopen_session'),
