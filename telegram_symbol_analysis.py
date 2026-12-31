@@ -261,7 +261,8 @@ def render(row, at, entry=None, reason=None):
         title = "🟡 매수 대기"
 
     code = symbol.split(".")[0] if market == "KR" else symbol
-    lines = [f"{title} | {name} ({code})"]
+    from market_labels import badge
+    lines = [f"{badge(market)} · {title} | {name} ({code})"]
     if ready:
         levels = [f"진입 확인가 {indicative}"]
         for key, label in (("take_profit_price", "목표가"), ("stop_price", "손절가")):

@@ -328,7 +328,7 @@ def brief_rows(rows):
             and not row.get("provisional")]
 
 
-def exit_notice_lines(row):
+def exit_notice_lines(row, prefix=""):
     market = row.get("market")
     code = today_buy.code_for(row.get("symbol"), market)
     reason = EXIT_REASON_LABELS.get(row.get("exit_reason"), "매도 조건 충족")
@@ -337,7 +337,7 @@ def exit_notice_lines(row):
     gain = row.get("exit_return_pct")
     gain_text = f" · 가정 수익률 {gain:+.1f}%" if isinstance(gain, (int, float)) else ""
     state = " · 장중 잠정" if row.get("provisional") else ""
-    return (f"• {row.get('name') or code} ({code}) · {reason}{state}",
+    return (f"• {prefix}{row.get('name') or code} ({code}) · {reason}{state}",
             f"  청산 기준 {price or '미확인'} ({when or '시각 미확인'}){gain_text}")
 
 
@@ -357,11 +357,35 @@ def accepted_brief_exit_keys(rows, accepted_parts):
 
 
 def format_block(rows, at=None, limit=5):
-    """Never use the optional holding-list limit to hide a sell signal."""
+    """Never use the optional holding-list limit to hide a sell signal.
+
+    첫 줄은 시장 배지다. 한 시장만이면 `🇰🇷 국장`·`🇺🇸 미국장`을 붙이고, 두 시장이
+    섞이면 맨 위는 `🇰🇷 국장 · 🇺🇸 미국장`에 더해 종목 줄마다 국기 태그와 시장별
+    구분 머리를 붙인다(2026-12-31).
+    """
+    from market_labels import MIXED_BADGE, badge, section, tag
     rows = [row for row in (rows or []) if row]
     if not rows:
         return []
     at = at or datetime.now(KST)
+    markets = [name for name in ("KR", "US")
+               if any(isinstance(row, dict) and row.get("market") == name for row in rows)]
+    mixed = len(markets) > 1
+    head = badge(markets[0]) if len(markets) == 1 else MIXED_BADGE if mixed else ""
+    prefix_of = (lambda row: (tag(row.get("market")) + " ") if mixed and tag(row.get("market")) else "")
+
+    def grouped(sequence):
+        """시장이 섞였으면 시장별 섹션 머리와 국기 태그를 붙여 한 목록씩 보여 준다."""
+        if not mixed:
+            return list(sequence)
+        out = []
+        for name in markets:
+            part = [row for row in sequence if row.get("market") == name]
+            if part:
+                out.append(section(name))
+                out.extend(part)
+        return out
+
     exits = sorted((row for row in rows if row.get("status") == "exited"),
                    key=lambda row: (bool(row.get("provisional")), str(row.get("exit_at") or ""),
                                     str(row.get("symbol") or "")))
@@ -369,17 +393,24 @@ def format_block(rows, at=None, limit=5):
     shown = sorted(positions, key=lambda row: (not today_buy.is_today_position(row, at),
                    row.get("status") != "open", -(row.get("current_return_pct") or 0)))[:limit]
     today_entries = today_buy.position_entries([*exits, *shown], at)
-    lines = [f"{HEADING} · {at.astimezone(KST):%m/%d %H:%M} 한국시간"]
+    lines = [(f"{head} · {HEADING}" if head else HEADING) + f" · {at.astimezone(KST):%m/%d %H:%M} 한국시간"]
     if exits:
         lines.append(f"🔴 매도 신호 {len(exits)}건 · 체결 미확인")
-        for row in exits:
-            lines.extend(exit_notice_lines(row))
+        for row in grouped(exits):
+            if isinstance(row, str):
+                lines.append(row)
+            else:
+                lines.extend(exit_notice_lines(row, prefix_of(row)))
     if shown:
         summary = today_buy.summary_line(today_entries)
         if summary:
             lines.append(summary)
-        for row in shown:
+        for row in grouped(shown):
+            if isinstance(row, str):
+                lines.append(row)
+                continue
             market = row.get("market")
+            prefix = prefix_of(row)
             code = today_buy.code_for(row.get("symbol"), market)
             name = row.get("name") or code
             if row.get("status") == "open":
@@ -389,9 +420,9 @@ def format_block(rows, at=None, limit=5):
                 else:
                     detail = (f"목표 {_price_text(row.get('target_price'), market)} · "
                               f"손절 {_price_text(row.get('stop_price'), market)}")
-                lines.extend([f"• {name} ({code}) · 보유 감시 {current}", f"  {detail}"])
+                lines.extend([f"• {prefix}{name} ({code}) · 보유 감시 {current}", f"  {detail}"])
             else:
-                lines.append(f"• {name} ({code}) · 시세 미확인 · 매도 판정 보류")
+                lines.append(f"• {prefix}{name} ({code}) · 시세 미확인 · 매도 판정 보류")
     if len(positions) > limit:
         lines.append(f"   외 {len(positions) - limit}건")
     lines.append(FOOTNOTE)

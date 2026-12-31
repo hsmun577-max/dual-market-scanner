@@ -373,8 +373,26 @@ def plan_line(plan, rule=None):
     return "\n".join(lines)
 
 
+def infer_market(rows):
+    """Rows without an explicit market field: 6-digit code is Korean, letters are US."""
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get('symbol') or row.get('ticker') or '').strip()
+        if not symbol:
+            continue
+        code = symbol.split('.')[0]
+        if code.isdigit():
+            return 'KR'
+        if code[0].isalpha():
+            return 'US'
+    return 'KR'
+
+
 def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans=None,
-                            market_note=None,plan_total=None):
+                            market_note=None,plan_total=None,market=None):
+    from market_labels import badge
+    market = market or infer_market([*signals, *(plans or [])])
     ready=[row for row in signals if row.get('trade_ready') is True
            and row.get('track') != 'rebound' and row.get('strategy') not in REBOUND_STRATEGIES]
     # 당일 매수 종목: 지금 체결 조건을 통과한 신호가 먼저고, 없으면 오늘 계획을 쓴다.
@@ -388,7 +406,7 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
     lines=[]
     context_lines=[*regime_lines, *sector_lines, *(market_note or [])]
     if ready:
-        lines.append(f'🟢 매수 신호 · {at:%m/%d %H:%M:%S} KST')
+        lines.append(f'{badge(market)} · 🟢 매수 신호 · {at:%m/%d %H:%M:%S} KST')
         if today_summary:
             lines.append(today_summary)
         # 계획마다 같던 목표·손절은 블록 머리줄에서 한 번만 말한다(2026-11-30 지시:
@@ -441,18 +459,18 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
         lines.append('※ 급등 시 트레일링 보유 · 실제 체결가 기준' if plan_rule
                      else '※ 익절 +6%, 급등 시 트레일링 보유 · 실제 체결가 기준')
     elif any(row.get('reason')=='waiting_for_entry_price' for row in signals):
-        lines.extend([f'🟡 매수 대기 · {at:%m/%d %H:%M} KST','분석 조건 충족 · 현재 호가가 매수 상한 초과'])
+        lines.extend([f'{badge(market)} · 🟡 매수 대기 · {at:%m/%d %H:%M} KST','분석 조건 충족 · 현재 호가가 매수 상한 초과'])
     elif evaluation.get('decision_completed',0)>0 and not signals:
-        lines.extend([f'🟡 분석 결과 · {at:%m/%d %H:%M} KST',
+        lines.extend([f'{badge(market)} · 🟡 분석 결과 · {at:%m/%d %H:%M} KST',
             f"판정 완료 {evaluation['decision_completed']}종목 · 매수 조건 충족 없음"])
         if evaluation.get('data_excluded'):
             lines.append(f"자료 부족 {evaluation['data_excluded']}종목 제외")
     elif evaluation.get('completed') is False:
-        lines.extend([f'🟡 분석 상태 · {at:%m/%d %H:%M} KST','매수 판정 보류 · 분석자료 미확인'])
+        lines.extend([f'{badge(market)} · 🟡 분석 상태 · {at:%m/%d %H:%M} KST','매수 판정 보류 · 분석자료 미확인'])
     elif signals:
         # No entry is confirmed right now (a closed session, a quote above the limit), but
         # the analysis did produce plans. They are printed as plans, never as a signal.
-        lines.extend([f'🟡 조건부 계획 · {at:%m/%d %H:%M} KST',
+        lines.extend([f'{badge(market)} · 🟡 조건부 계획 · {at:%m/%d %H:%M} KST',
                       '지금 체결 기준 미확인 · 매수 신호 아님'])
         if today_summary:
             lines.append(today_summary)
@@ -471,7 +489,7 @@ def format_requested_report(sector_lines,signals,evaluation,at,regime=None,plans
             from telegram_text import rest_note
             lines.append(f"   {rest_note(plan_total, len(shown))} (분석자료 참고)")
     else:
-        lines.extend([f'🟡 분석 결과 · {at:%m/%d %H:%M} KST','매수 조건 충족 종목 없음'])
+        lines.extend([f'{badge(market)} · 🟡 분석 결과 · {at:%m/%d %H:%M} KST','매수 조건 충족 종목 없음'])
     if evaluation.get("risk_disclosure_exclusions"):
         from nonchart_evidence import risk_exclusion_line
         lines.extend(["", risk_exclusion_line(evaluation["risk_disclosure_exclusions"])])

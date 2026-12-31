@@ -123,7 +123,10 @@ class EvaluationTests(unittest.TestCase):
         self.assertIn("손절가 81,818원 도달", line)
         self.assertIn("20일선 83,000원 아래", line)
         text = ordered_report(None, [], "KR", decision=["확정 신호 없음"], positions=[line], concise_gaps=True)
-        self.assertTrue(text.startswith("🚨 보유 종목 매도 검토"))
+        # 첫 줄은 시장 배지, 그 아래 첫 섹션이 매도 검토 경고다.
+        self.assertTrue(text.startswith("🇰🇷 국장"))
+        self.assertIn("🚨 보유 종목 매도 검토", text)
+        self.assertLess(text.index("🚨 보유 종목 매도 검토"), text.index("④ 매수 신호"))
         self.assertIn("🚨 손절가", "\n".join(mh.detail_lines(rows)).replace("🚨 에스티팜", ""))
 
     def test_reply_shows_own_holdings_even_without_scanner_records(self):

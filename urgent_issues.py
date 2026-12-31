@@ -432,7 +432,8 @@ def format_urgent_block(issues, limit=None):
             # 머리줄 하나로 끝낸다. 바로 아래 부제는 머리줄과 같은 말을 반복했다.
             lines.append(HEADING)
         if len(grouped) > 1:
-            lines.append(f'[{MARKET_LABELS.get(market, market)}]')
+            from market_labels import badge
+            lines.append(badge(market))
         for item in items:
             symbol = str(item.get('symbol') or '')
             code = symbol.split('.')[0] if item.get('market') == 'KR' else symbol

@@ -320,7 +320,8 @@ def format_block(items):
     items = list(items or [])
     if not items:
         return []
-    lines = [f'{HEADING} · {SUBTITLE}']
+    from market_labels import title as market_title
+    lines = [market_title('US', f'{HEADING} · {SUBTITLE}', venue='US_PRE')]
     for item in items:
         symbol = item.get('symbol') or ''
         parts = [f"• {item.get('name')} ({symbol})"]

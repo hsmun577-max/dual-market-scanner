@@ -364,7 +364,8 @@ def summary_lines(state, today, days=7):
     done = [t for t in trades if t.get("exit_date") and t["exit_date"] >= start]
     held = [t for t in trades if t.get("status") == "보유"]
     total = [t for t in trades if t.get("ret") is not None]
-    lines = [f"🧪 [모의] 국내 기관 펀드 신호 주간 기록 · {today.isoformat()}",
+    from market_labels import badge
+    lines = [f"{badge('KR')} · 🧪 [모의] 국내 기관 펀드 신호 주간 기록 · {today.isoformat()}",
              "실제 매수 신호가 아니에요. 신호대로 지정가로 샀다면 어땠는지만 기록해요.",
              f"이번 주 신호 {len(new)}건, 체결 {sum(1 for t in new if t.get('entry'))}건",
              f"미판정 {len(pending)}거래일 · 경로 미확인 {sum(t.get('status') == '경로 미확인' for t in trades)}건 · 사후 재현 {sum(bool(t.get('retrospective')) for t in new)}건(실시간 성과 아님)",

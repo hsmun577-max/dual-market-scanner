@@ -601,10 +601,12 @@ def format_block(watch, market=None):
     lines = [HEADING]
     markets = {item.get("market") for item in items}
     if len(markets) > 1 and market is None:
+        from market_labels import section, tag
         for name in sorted(markets):
             rows = [item for item in items if item.get("market") == name]
-            lines.append(f"[{MARKET_LABELS.get(name, name)}]")
-            lines.extend(format_line(item) for item in rows[:MAX_PER_MARKET])
+            lines.append(section(name))
+            prefix = (tag(name) + " ") if tag(name) else ""
+            lines.extend(format_line(item).replace("• ", f"• {prefix}", 1) for item in rows[:MAX_PER_MARKET])
             if len(rows) > MAX_PER_MARKET:
                 lines.append(f"   외 {len(rows) - MAX_PER_MARKET}건 (분석자료 참고)")
     else:

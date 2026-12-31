@@ -569,7 +569,8 @@ def summary_lines(state, today, days=7):
     open_ = sum((t["last"] / t["entry"] - 1) * 100 for t in held) / MAX_OPEN
     cost = sum(v for d, v in state.get("ai_cost", {}).items() if d >= start)
     total = [t for t in trades if t.get("exit_date")]
-    lines = [f"🧪 [모의] AI 장 전 후보 주간 요약 · {today.isoformat()}",
+    from market_labels import badge
+    lines = [f"{badge('KR')} · 🧪 [모의] AI 장 전 후보 주간 요약 · {today.isoformat()}",
              f"끝난 기록 {len(done)}건, 승 {sum(t['ret'] > 0 for t in done)}건, "
              f"순수익 {paper:+.2f}% (투자금의 1/9씩 산 기준)",
              f"보유 중 {len(held)}건, 평가 {open_:+.2f}%",
@@ -582,7 +583,8 @@ def summary_lines(state, today, days=7):
 
 
 def morning_lines(today, picks, ai_status, cost):
-    lines = [f"🧪 [모의] AI 장 전 후보 · {today.isoformat()}",
+    from market_labels import badge
+    lines = [f"{badge('KR')} · 🧪 [모의] AI 장 전 후보 · {today.isoformat()}",
              "실제 매수 신호가 아니에요. 신호대로 샀다면 어땠는지만 기록해요.", ""]
     if not picks:
         lines.append("오늘은 조건에 맞는 종목이 없어요.")

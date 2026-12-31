@@ -156,7 +156,7 @@ class BlockFormatTests(unittest.TestCase):
     def test_theme_line_carries_name_move_turnover_and_breadth(self):
         lines = format_theme_block(self.snapshot(), 'KR')
         # 2026-11-26 지시: 거래대금(규모·유입 배수)이 등락률보다 먼저 온다.
-        self.assertEqual(lines[0], '세부 테마 · 전일(11/23) 마감 기준 · 거래대금 유입 순 · KOSPI -3.31% 대비 상대강도')
+        self.assertEqual(lines[0], '🇰🇷 세부 테마 · 전일(11/23) 마감 기준 · 거래대금 유입 순 · KOSPI -3.31% 대비 상대강도')
         self.assertEqual(lines[1], '1. 휴머노이드·로봇·액추에이터 거래대금 2.9배 · +4.4% · 상승 5/8')
         self.assertEqual(lines[2], '   주도 휴림로봇 +30.0% · 로보티즈 +5.4%')
         self.assertEqual(lines[3], '   이슈: 로봇 공급 계약 체결')
@@ -199,7 +199,7 @@ class SectorSectionTests(unittest.TestCase):
                         rows=[dict(name='휴머노이드·로봇', return_pct=4.4, up=5, total=8, turnover_ratio=2.9,
                                    state='주도', issue='이슈: 로봇 공급 계약')])
         lines = sector_section([], snapshot, 'KR')
-        self.assertTrue(lines[0].startswith('세부 테마'))
+        self.assertTrue(lines[0].startswith('🇰🇷 세부 테마'))
         self.assertNotIn('오늘의 주요 섹터', lines)
         self.assertIn('휴머노이드·로봇', '\n'.join(lines[1:]))
         self.assertNotIn('확인 불가', lines)
@@ -314,7 +314,7 @@ class MessageIntegrationTests(unittest.TestCase):
         snapshot = self.snapshot()
         text = format_notification('KRX', [], datetime(2026, 11, 23, 9, 15, tzinfo=ZoneInfo('Asia/Seoul')),
                                    None, sectors=[], themes=snapshot)
-        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertTrue(text.startswith('🇰🇷 국장 · KRX 정규장 · 🟡 분석 결과'))
         self.assertNotIn('오늘의 주요 섹터', text)
         self.assertIn('휴머노이드·로봇·액추에이터', text)
         self.assertIn('휴림로봇 +30.0%', text)

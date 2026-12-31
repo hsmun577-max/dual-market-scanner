@@ -2089,13 +2089,15 @@ def domestic_observation_lines(report):
     )
 
 
-def brief_preopen_message(report, market=None):
+def brief_preopen_message(report, market=None, venue=None):
     """Telegram summary; the full market, research and watch data stays in the report."""
+    from market_labels import badge
     plans = brief_preopen_plans(report, market)
     evaluation = evaluation_view(report, market)
     done = evaluation.get("decision_completed", 0)
-    market_label = {"KR": "국내", "US": "미국"}.get(market, "국내·미국")
-    lines = [f"🟡 {market_label} 장전 · 조건부 계획" if plans else f"🟡 {market_label} 장전 · 매수 대기"]
+    venue = venue or os.getenv('DELIVERY_MARKET')
+    # 시장 배지(🇰🇷 국장 / 🇺🇸 미국장)는 맨 첫 줄이고, 이 줄은 판정 상태만 말한다.
+    lines = ["🟡 장전 · 조건부 계획" if plans else "🟡 장전 · 매수 대기"]
     if plans:
         lines.append("장중 확인 전에는 매수 신호가 아닙니다. 지금은 주문하지 말고 장중 신호를 기다리세요.")
     elif done:
@@ -2166,7 +2168,8 @@ def brief_preopen_message(report, market=None):
     return ordered_report(report.get("asset_regime"),report.get("theme_sectors"),market,
                   decision=today_buy.mark_lines(lines,entries), observation=observations,
                   positions=exit_lines,session=report.get("preopen_session"),
-                  previous_session=evaluation.get("previous_session"), concise_gaps=True, theme_window="premarket")
+                  previous_session=evaluation.get("previous_session"), concise_gaps=True,
+                  theme_window="premarket", venue=venue)
 
 
 
@@ -2202,11 +2205,18 @@ def send_telegram_summary(report, *, brief=False):
     message = brief_preopen_message(report, delivery_regime_market()) if brief else detailed_telegram_message(report)
     # Do not send an empty decision recap when all required inputs failed.
     # Keep verified market context and concrete observations/exits when present.
-    if brief and "④ 매수 신호" in message and message.startswith("④ 매수 신호"):
+    # The market badge block (first line + divider) is not content; look past it.
+    body = message
+    if brief:
+        from market_labels import DIVIDER
+        head, _, rest = message.partition("\n\n")
+        if head.split("\n")[-1:] == [DIVIDER]:
+            body = rest
+    if brief and "④ 매수 신호" in body and body.startswith("④ 매수 신호"):
         evaluation = evaluation_view(report, delivery_regime_market())
         if (not evaluation.get("decision_completed") and evaluation.get("completed") is not True
                 and not brief_preopen_plans(report, delivery_regime_market())
-                and "⑤ 관찰 대상" not in message and "⑥ 보유/매도 종목" not in message):
+                and "⑤ 관찰 대상" not in body and "⑥ 보유/매도 종목" not in body):
             result.update(suppressed_by_gate=True, reason="no_verified_content")
             return result
     messages = split_telegram_text(message)
@@ -2249,6 +2259,7 @@ def send_telegram_summary(report, *, brief=False):
 
 def detailed_telegram_message(report):
     # 시장 흐름은 매수 판정 아래 참고 블록에 모은다.
+    from market_labels import badge
     regime_lines = asset_regime.header_lines(report.get('asset_regime'))
     # 세부 테마가 있으면 그것만 보낸다. 대분류 ETF 순위('1위 기계·장비')는 같은 내용을 두 번
     # 말하는 것이고, 세부 테마는 그보다 구체적인 같은 정보다. 테마가 비었을 때만 예전 섹터 폴백.
@@ -2333,7 +2344,8 @@ def detailed_telegram_message(report):
     heading = '🟡 조건부 매수 계획' if conditional_rows else '🟡 사전 관찰' if confirmed else '🟡 분석 결과' if (
         report.get('buy_evaluation', {}).get('completed') is True
         or report.get('buy_evaluation', {}).get('decision_completed', 0) > 0) else '🟡 분석 상태'
-    lines = [heading]
+    # 첫 줄에 시장 배지 — 전체 스캔 요약은 두 시장을 함께 싣는다(🇰🇷 국장 · 🇺🇸 미국장).
+    lines = [f"{badge(market)} · {heading}"]
     # 당일 매수 종목(오늘 세션에 매수하라고 나간 계획)은 계획 줄 위에서 한 줄로 먼저 말한다
     # (2026-12-01 지시: "당일매수한종목은 메세지에 눈에잘띄게"). 계획 줄·다른 블록의 같은
     # 종목에는 아래 `today_buy.mark_lines`가 배지를 붙인다.

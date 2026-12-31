@@ -294,7 +294,11 @@ def scanner_reply(at, load=load_states, lookup=quotes_for):
         return "스캐너 보유 기록을 확인할 수 없어요. 실제 보유 여부를 뜻하지 않아요."
     rows = merged_positions(states, at)
     stamp = newest.astimezone(KR_ZONE).strftime("%m/%d %H:%M")
-    lines = [f"스캐너 보유 감시 {len(rows)}건 · 저장 기록 {stamp} (한국시간)",
+    from market_labels import MIXED_BADGE, badge, tag
+    markets = [name for name in ("KR", "US") if any(row.get("market") == name for row in rows)]
+    mixed = len(markets) > 1
+    head = badge(markets[0]) if len(markets) == 1 else MIXED_BADGE if mixed else ""
+    lines = [((head + " · ") if head else "") + f"스캐너 보유 감시 {len(rows)}건 · 저장 기록 {stamp} (한국시간)",
              "매수 신호 기준 가정 · 실제 체결 미확인 · 진행 중 알림 미반영"]
     if not complete:
         lines.append("일부 감시 기록을 확인하지 못했어요.")
@@ -304,6 +308,7 @@ def scanner_reply(at, load=load_states, lookup=quotes_for):
     shown_return = False
     for row, tick in zip(rows, prices, strict=True):
         us = row["market"] == "US"
+        prefix = (tag(row["market"]) + " ") if mixed and tag(row["market"]) else ""
         def fmt(value):
             if value is None:
                 return "미확인"
@@ -316,7 +321,7 @@ def scanner_reply(at, load=load_states, lookup=quotes_for):
         expiry = contract.get("hold_sessions", row.get("hold_sessions"))
         code = row["symbol"] if us else row["symbol"].split(".")[0]
         entered = timestamp(row.get("entry_at"))
-        lines += ["", f"• {row.get('name') or code} ({code}) · {entered.astimezone(KR_ZONE):%m/%d}",
+        lines += ["", f"• {prefix}{row.get('name') or code} ({code}) · {entered.astimezone(KR_ZONE):%m/%d}",
                   f"  매수가(신호) {fmt(entry)}"]
         if contract.get("mode") == "time_only":
             lines.append(f"  목표·고정 손절 없음 · {expiry or '미확인'}거래일 기준")

@@ -202,11 +202,11 @@ class RenderTests(unittest.TestCase):
                    indicators={"price": 179100, "data_date": "2026-11-27"},
                    preopen_signal={"strategy": "trend", "expires_session": "2026-11-30"})
         text = render(row, closed)
-        self.assertTrue(text.startswith("🟡"))
+        self.assertTrue(text.startswith("🇰🇷 국장 · 🟡"))
         self.assertIn("정규장 종료·휴장", text)
         self.assertIn("2026-11-27", text)
         row["nonchart_risk"] = {"title": "유상증자 결정"}
-        self.assertTrue(render(row, closed).startswith("🔴"))
+        self.assertTrue(render(row, closed).startswith("🇰🇷 국장 · 🔴"))
 
 
 if __name__ == "__main__":
