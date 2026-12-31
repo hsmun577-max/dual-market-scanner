@@ -231,7 +231,7 @@ class QualityWatchResearchTests(unittest.TestCase):
 
 
 class ReuseSameSessionQualityWatchTests(unittest.TestCase):
-    """A same-session scan already read the 10억~40억 tier; a later report reuses it."""
+    """A same-session scan already read the 10억~37억 tier; a later report reuses it."""
 
     def test_a_same_session_record_is_not_read_again(self):
         report = dict(results=[], sectors=[], industry_snapshot=dict(rows=[]),

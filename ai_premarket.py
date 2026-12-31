@@ -43,12 +43,14 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from candidate_selection import MIN_AVERAGE_TURNOVER
+
 KST = ZoneInfo("Asia/Seoul")
 KRX = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
 KRX_REFERER = "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd?menuId=MDC0201020101"
 DART_LIST = "https://opendart.fss.or.kr/api/list.json"
 HISTORY_SESSIONS = 330          # 250 for the 52-week high plus room to replay past mornings
-MIN_AVG_TURNOVER = 4e9          # the scanner's domestic 20-day average turnover floor, 40억
+MIN_AVG_TURNOVER = MIN_AVERAGE_TURNOVER["KR"]   # the scanner's domestic 20-day average turnover floor, 37억 (2026-12-31)
 STOCK_STOP_PCT = .03            # stock stop rule; this module only lists stocks, not funds
 ROUND_TRIP_COST = .003
 MAX_PICKS = 3

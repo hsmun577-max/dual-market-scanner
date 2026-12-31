@@ -68,7 +68,7 @@ def test_formal_catalyst_and_rotation_are_independent_of_breakout_or_news():
 
 
 def test_liquidity_spread_and_maximum_chase_stay_guarded():
-    co=dict(COMPANY,price_indicators=dict(VALUES,average_turnover_20d=3999999999))
+    co=dict(COMPANY,price_indicators=dict(VALUES,average_turnover_20d=3699999999))
     assert not run(company=co)["gates"]["liquidity"]
     book=dict(venue="NXT",event_time=AT.isoformat(),normal=True,bid=10030,ask=10110,bid_size=2,ask_size=5)
     assert not run(book=book)["gates"]["book"]

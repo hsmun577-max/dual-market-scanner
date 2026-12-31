@@ -7,7 +7,7 @@ per signal; after the week's last session one weekly summary marked [모의] goe
 
 Signal, known after the close of session t (research on all KOSPI/KOSDAQ stocks, rule chosen on
 2025 and checked unchanged on 2026; see research-nonchart/fund_flow in the task notes):
-* 20-day average turnover >= 40억 and close >= 1,000원 (the scanner's domestic floor)
+* 20-day average turnover >= 37억 (2026-12-31) and close >= 1,000원 (the scanner's domestic floor)
 * pension + investment trust + private fund net buying over 10 sessions, as a share of market
   cap, in the top 5% of those stocks that session
 * close above its 20-day average, at most 15% above it, no single day up 20% or more in 10 sessions

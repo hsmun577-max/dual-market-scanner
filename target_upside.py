@@ -12,7 +12,7 @@ each KRX session a stock is a candidate when all of these hold:
   when the forecast gives one;
 * its 14-day ATR is at most 3% of the price, so the owner's -3% stock stop (-2% fund) is
   not inside its normal daily swing. Volatility is only a tolerance check, never the signal;
-* the owner's 40억 20-day average trading value floor, and a fresh daily bar.
+* the owner's 37억 (2026-12-31) 20-day average trading value floor, and a fresh daily bar.
 
 Backtest of the price part only (2026-01 to 2026-11, 358 KRX stocks, next-open entry,
 -3% stop, 20 sessions): 173 entries, 46% reached the target, +2.5% average. The first half
@@ -36,9 +36,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from candidate_selection import MIN_AVERAGE_TURNOVER
+
 SEOUL = ZoneInfo("Asia/Seoul")
 LABEL = "목표가 상승 후보"
-MIN_AVG_TRADE_VALUE = 4_000_000_000
+MIN_AVG_TRADE_VALUE = MIN_AVERAGE_TURNOVER["KR"]   # 37억 (2026-12-31)
 US_MIN_AVG_TRADE_VALUE = 50_000_000
 QUIET_LABEL = "조용한 상승 (미국)"
 # Moods in which each strategy is sent; the research is in market_mood's docstring.
@@ -71,7 +73,7 @@ def assess(bars, forecast, *, floor, fund=False, min_value=MIN_AVG_TRADE_VALUE):
         return None, "history_short"
     close = bars[t][4]
     if st.mean(b[4] * b[5] for b in bars[t - 20:t]) < min_value:
-        return None, "below_40eok"
+        return None, "below_turnover_floor"
     score = (forecast or {}).get("composite_score")
     if score is None or score < floor:
         return None, "score_below_floor"

@@ -26,14 +26,14 @@ def test_uptrend_with_room_to_a_prior_high_is_a_candidate():
     assert pick["stop_price"] == round(pick["close"] * 0.97)
 
 
-def test_score_trend_volatility_and_40eok_refusals():
+def test_score_trend_volatility_and_turnover_floor_refusals():
     good = with_old_high(bars_up(), 14_000)
     assert tu.assess(good, {"composite_score": 50}, floor=53)[1] == "score_below_floor"
     assert tu.assess(good, None, floor=53)[1] == "score_below_floor"
     wild = with_old_high(bars_up(low_spread=0.08), 14_000)
     assert tu.assess(wild, {"composite_score": 60}, floor=53)[1] == "too_volatile_for_stop"
     thin = with_old_high(bars_up(volume=100), 14_000)
-    assert tu.assess(thin, {"composite_score": 60}, floor=53)[1] == "below_40eok"
+    assert tu.assess(thin, {"composite_score": 60}, floor=53)[1] == "below_turnover_floor"
     down = list(reversed(bars_up()))
     down = [(bars_up()[i][0],) + down[i][1:] for i in range(len(down))]
     assert tu.assess(down, {"composite_score": 60}, floor=53)[1] == "not_uptrend"

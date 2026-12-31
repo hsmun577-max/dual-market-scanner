@@ -57,9 +57,9 @@ def test_late_or_previous_day_minutes_never_enter_signal():
 
 def test_trade_value_requires_all_twenty_completed_krx_sessions():
     expected=[(T.date()-timedelta(days=i)).strftime("%Y%m%d") for i in range(20,0,-1)]
-    rows=[dict(stck_bsop_date=day,stck_clpr="1000",acml_tr_pbmn="4000000000") for day in expected]
+    rows=[dict(stck_bsop_date=day,stck_clpr="1000",acml_tr_pbmn="3700000000") for day in expected]
     client=SimpleNamespace(get_body=Mock(return_value={"output2":rows}))
-    assert daily_reference(client,"123456",expected)==(1000,4_000_000_000)
+    assert daily_reference(client,"123456",expected)==(1000,3_700_000_000)
     client.get_body.return_value={"output2":rows[:-1]}
     assert daily_reference(client,"123456",expected) is None
 
@@ -88,7 +88,7 @@ def test_entrypoint_with_kis_responses_and_dated_reference(monkeypatch,tmp_path)
     pool={"123456":{"symbol":"123456.KS","price":123456}}
     monkeypatch.setattr(swing_entry,"universe",lambda path,day,at:pool if day=="2026-12-11" else {})
     monkeypatch.setattr(closing_watch,"daily_reference",
-                        lambda c,code,days:(1000,4_000_000_000) if len(days)==20 else None)
+                        lambda c,code,days:(1000,3_700_000_000) if len(days)==20 else None)
     monkeypatch.setattr(execution_quotes,"historical_kr_slot_volume",lambda *a,**kw:3000)
     result=closing_watch.run(tmp_path/"latest.json",clock=lambda:wall[0],wait=wait)
     assert result["status"]=="evaluated" and result["counts"]=={"observe":1}

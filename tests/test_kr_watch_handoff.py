@@ -192,7 +192,7 @@ def test_supply_lead_rejects_stale_missing_risky_or_already_overheated_observati
     watch[0]["last_session"] = "2026-12-15"
     watch[1]["disclosure_status"] = "unavailable"
     report["results"][2]["indicators"]["overheated"] = True
-    report["results"][3]["indicators"]["average_turnover_20d"] = 3_999_999_999
+    report["results"][3]["indicators"]["average_turnover_20d"] = 3_699_999_999
     report["results"][4]["asset_type"] = "etf"
     assert [r["symbol"] for r in compact(report, SESSION, PREVIOUS, AT)["rows"]] == ["000105.KS"]
     report["supply_lead_watch_at"] = AT.replace(minute=51).isoformat()

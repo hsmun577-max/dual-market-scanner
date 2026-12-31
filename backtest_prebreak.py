@@ -62,6 +62,8 @@ def replay(dataset, cost):
             if setup is None:
                 continue
             prior = rows[i-21:i-1]
+            # 40억: the study-period KR floor (2026-11); kept so the replayed population
+            # stays reproducible after the live floor moved to 37억/37eok (2026-12-31).
             if mean(r[4]*r[5] for r in prior) < 4_000_000_000:
                 continue
             if rows[i-1][4] <= 1_000 or not idx.get(setup_day) or not idx.get(prior[0][0]):

@@ -443,7 +443,7 @@ def supply_lead_pool(report, market="KR"):
             continue
         (quiet if reason else rows).append(row)
     # Preserve existing research priority; only spend remaining budget on quiet
-    # prior sessions whose measured 20-day average still meets the 40억 floor.
+    # prior sessions whose measured 20-day average still meets the 37억 floor.
     return rows + sorted(quiet, key=lambda row: (
         -row["indicators"]["average_turnover_20d"], row["symbol"]))
 
