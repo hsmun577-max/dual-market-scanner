@@ -177,6 +177,8 @@ jobs:
 
       - name: Mark a missed trading window as unsuccessful
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}   # reads this workflow's other runs (actions: read)
         run: |
           # A market holiday is not a missed window. The calendar is read only when one was
           # missed; without it the miss stays an error.
