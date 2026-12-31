@@ -31,16 +31,37 @@ FRESH_WINDOWS = {
 }
 KR_LEADERS_FRESH_AFTER, KR_LEADERS_FRESH_UNTIL = FRESH_WINDOWS["KRX-leaders"]
 
+# Windows timed from the regular open. On a late-open session (the first session of the year
+# opens at 10:00) they move with it; the 13:15 afternoon window and NXT do not.
+LATE_OPEN_WINDOWS = ("KRX", "KRX-leaders")
+
+
+def late_open_delay(day) -> timedelta:
+    """How much later than 09:00 KRX opens on ``day`` (offline calendar); 0 when on time or unknown."""
+    try:
+        import exchange_calendars
+        cal = exchange_calendars.get_calendar("XKRX")
+        if not cal.is_session(day.isoformat()):
+            return timedelta(0)
+        opens = cal.session_open(day.isoformat()).tz_convert("Asia/Seoul")
+    except Exception:
+        return timedelta(0)
+    delay = timedelta(hours=opens.hour - 9, minutes=opens.minute)
+    return delay if delay > timedelta(0) else timedelta(0)
+
 
 def plan(window: str, now: datetime) -> dict:
     zone = ZoneInfo("America/New_York" if window.startswith("US-") else "Asia/Seoul")
     local = now.astimezone(zone)
     hour, minute, lead = WINDOWS[window]
-    opens = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    usual = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    late = late_open_delay(local.date()) if window in LATE_OPEN_WINDOWS else timedelta(0)
+    opens = usual + late
     start = opens - timedelta(minutes=lead)
     reason = (
         "weekend" if local.weekday() >= 5 else
-        "outside_prep_window" if local < start - timedelta(minutes=75) else
+        # The usual crons still start the preparation on a late-open day.
+        "outside_prep_window" if local < usual - timedelta(minutes=lead + 75) else
         "collection_window_already_started" if local >= opens else
         "ready"
     )
