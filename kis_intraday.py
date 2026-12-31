@@ -1283,6 +1283,7 @@ def company_quality_metrics(ticker, snapshot, now):
     result = {}
     try:
         info = observed_info(ticker)
+        result["profile_fetch_status"] = "observed" if info else "empty"
         for source, target in (("trailingPE","trailing_pe"),("forwardPE","forward_pe"),
                                ("forwardEps","forward_eps"),("trailingEps","trailing_eps"),
                                ("priceToBook","price_to_book")):
@@ -1314,10 +1315,12 @@ def company_quality_metrics(ticker, snapshot, now):
                 result[target] = info[source]
         if info.get("country"):
             result["country"] = info["country"]
-        result["profile_available_at"] = datetime.now(now.tzinfo).isoformat()
-        result["profile_source"] = "Yahoo Finance issuer profile"
+        if info:
+            result["profile_available_at"] = datetime.now(now.tzinfo).isoformat()
+            result["profile_source"] = "Yahoo Finance issuer profile"
     except Exception as exc:
         result["profile_error"] = type(exc).__name__
+        result["profile_fetch_status"] = "error"
     if result.get("quote_type") == "ETF":
         return result
 

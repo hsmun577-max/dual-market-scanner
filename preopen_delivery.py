@@ -182,11 +182,13 @@ def main():
         print('Theme sectors unavailable: '+type(exc).__name__,flush=True)
     # The full report also contains old selected names. They are not today's
     # evaluated names unless the current selection actually researches them.
+    from issuer_consensus import archived_us_consensus
+    prior_us_consensus = archived_us_consensus([report], datetime.now(timezone.utc))
     for row in report["results"]:
         for field in ("company_analysis", "company_analysis_at", "company_forecast",
                       "preopen_signal", "advance_signal", "preopen_decision"):
             row.pop(field, None)
-    scanner.prepare_selected_analysis(report)
+    scanner.prepare_selected_analysis(report, prior_us_consensus=prior_us_consensus)
     # 지수만 다시 읽는다. 스캔이 15:40에 돌아 지수 봉이 아직 없었으면(2026-11-30: 지수 11-26,
     # 종목 11-27) 장전 판정이 하루 전 국면으로 나간다. 분석 대상의 지표는 회사 분석 단계가 다시
     # 계산하므로, 그 뒤에 손다. 실패해도 스캔 값을 그대로 쓴다.
