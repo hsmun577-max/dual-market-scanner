@@ -21,13 +21,14 @@ What the research found (weak evidence, said in every alert):
   average was negative
 DART history for Aug-Dec 2026 was incomplete in the research, so the last months are thin.
 
-Market mood (2027-01-01 "다 시작해"): a candidate is sent only when its own index (KOSPI for KOSPI
-stocks, KOSDAQ for KOSDAQ stocks) closed above its 20-day average that session. In the replay,
+Market mood (2027-01-01 "다 시작해"): each candidate is checked against its own index (KOSPI for
+KOSPI stocks, KOSDAQ for KOSDAQ stocks) closing above its 20-day average that session. In the replay,
 candidates on such days touched +10% within 5 sessions 39% of the time (27.8% on the other days),
 closed higher 5 sessions later 52% (42%) and the plan averaged +1.75% (+0.26%); the split held in
-both halves with enough samples (11~3월 and 4~7월). Candidates on weak days are still recorded,
-not sent, so the weekly summary keeps checking the filter. If the index cannot be read, the
-candidate is sent with a note that the market check was not possible.
+both halves with enough samples (11~3월 and 4~7월). On 2027-01-01 the user asked for weak-day
+candidates to be sent too ("20일선아래여도 신호보내"), so they go out marked as a weak-market day
+with that lower past hit rate, and the weekly summary keeps the two groups apart. If the index
+cannot be read, the candidate is sent with a note that the market check was not possible.
 
 Each candidate is recorded and followed: the highest rise within 5 sessions, the close 5 sessions
 later, whether the limit filled, and how the plan ended. After the week's last session one summary
@@ -59,7 +60,9 @@ EXCLUDED_NAMES = re.compile(r"스팩|리츠")
 TRACK_RECORD = ("지난 14개월 기록(약한 근거): 지수가 20일선 위인 날의 후보는 공시일 종가 기준 5일 안에 +10%까지 간 게 "
                 "10개 중 4개(전체 평균 3~4개), 5일 뒤 오른 채 끝난 게 52%(평균 42%)였어요. 지정가 계획은 1회 평균 +1.8%였지만 "
                 "4건 중 3건은 손절이었고, 큰 수익 몇 건에 기대는 구조예요.")
-RULE_TEXT = ("규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 그 종목 지수가 20일선 위 · "
+WEAK_NOTE = ("  ⚠️ 시장 약세일: 그 종목 지수가 20일선 아래예요. 지난 기록에서 이런 날 후보는 +10% 닿은 게 28%로, "
+             "지수가 20일선 위인 날(39%)보다 낮았어요")
+RULE_TEXT = ("규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 지수 20일선 아래면 약세일 표시 · "
              "종가 -3% 지정가 5거래일 · 체결가 -3% 손절")
 
 
@@ -187,6 +190,8 @@ def alert_lines(day, rows, now):
                   "  파는 법: 종가가 산 값 +5%를 넘은 뒤, 가장 높은 종가에서 -5% 내려오면 매도"]
         if r.get("index_ok") is None:
             lines.append("  시장 확인: 지수 자료를 못 읽어서 20일선 확인 없이 보냈어요")
+        elif r.get("index_ok") is False:
+            lines.append(WEAK_NOTE)
     lines += ["", TRACK_RECORD, RULE_TEXT]
     return lines
 
@@ -203,7 +208,7 @@ def summary_lines(state, today, days=7):
     lines = [f"{badge('KR')} · 🧪 [시험 규칙] 공급계약 눌림 후보 주간 정리 · {today.isoformat()}",
              f"이번 주 후보 {len(new)}건, 지정가 체결 {sum(1 for t in new if t.get('entry'))}건",
              f"5일이 지난 후보 {len(judged)}건: 5일 안 +10% 닿음 {pct([t['hit10'] for t in judged])}, "
-             f"5일 뒤 오른 채 끝남 {pct([t['close5'] > 0 for t in judged])} (연구 39% · 48%)",
+             f"5일 뒤 오른 채 끝남 {pct([t['close5'] > 0 for t in judged])} (연구 전체 35% · 48%)",
              f"이번 주 끝난 계획 {len(done)}건"
              + (f", 평균 {np.mean([t['ret'] for t in done]):+.2f}%" if done else ""),
              f"시작 뒤 끝난 계획 {len(total)}건"
@@ -232,12 +237,12 @@ def comparison_lines(judged):
         b = [t[key] for t in misses if t.get(key) is not None]
         if a and b:
             lines.append(f"  {label}: 맞음 {np.median(a):.2f} · 틀림 {np.median(b):.2f}")
-    sent = [t for t in judged if t.get("index_ok") is not False]
-    held = [t for t in judged if t.get("index_ok") is False]
-    if held:
-        lines.append(f"  지수 20일선 아래라 안 보낸 후보 {len(held)}건: +10% 닿음 "
-                     f"{np.mean([t['hit10'] for t in held]) * 100:.0f}% (보낸 후보 "
-                     f"{np.mean([t['hit10'] for t in sent]) * 100 if sent else 0:.0f}%)")
+    strong = [t for t in judged if t.get("index_ok") is not False]
+    weak = [t for t in judged if t.get("index_ok") is False]
+    if weak:
+        lines.append(f"  시장 약세일(지수 20일선 아래) 후보 {len(weak)}건: +10% 닿음 "
+                     f"{np.mean([t['hit10'] for t in weak]) * 100:.0f}% (그 밖의 날 후보 {len(strong)}건 "
+                     f"{np.mean([t['hit10'] for t in strong]) * 100 if strong else 0:.0f}%)")
     if min(len(hits), len(misses)) < 20:
         lines.append("  아직 표본이 적어요(각 20건 미만). 기준은 표본이 쌓인 뒤에 좁혀요.")
     return lines
@@ -290,12 +295,11 @@ def run(now, panel, state, api_key, *, get=None, send=None, alerts=True, index_l
         mood = market_mood(day, index_loader) if fresh else {}
         for r in fresh:
             r["index_ok"] = mood.get(r.get("mkt"))
-        to_send = [r for r in fresh if r["index_ok"] is not False]
-        if to_send and alerts:
-            if sender(alert_lines(day, to_send, now)) <= 0:
+        if fresh and alerts:
+            if sender(alert_lines(day, fresh, now)) <= 0:
                 print(f"{day}: Telegram not sent; will retry"); continue
         for r in fresh:
-            r["alerted"] = bool(alerts and r["index_ok"] is not False)
+            r["alerted"] = bool(alerts)
         state["trades"].extend(fresh)
         sent_rows += fresh
         final = now.date() > day or now.hour >= 20
