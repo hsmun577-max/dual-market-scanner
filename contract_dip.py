@@ -21,6 +21,14 @@ What the research found (weak evidence, said in every alert):
   average was negative
 DART history for Aug-Dec 2026 was incomplete in the research, so the last months are thin.
 
+Market mood (2027-01-01 "다 시작해"): a candidate is sent only when its own index (KOSPI for KOSPI
+stocks, KOSDAQ for KOSDAQ stocks) closed above its 20-day average that session. In the replay,
+candidates on such days touched +10% within 5 sessions 39% of the time (27.8% on the other days),
+closed higher 5 sessions later 52% (42%) and the plan averaged +1.75% (+0.26%); the split held in
+both halves with enough samples (11~3월 and 4~7월). Candidates on weak days are still recorded,
+not sent, so the weekly summary keeps checking the filter. If the index cannot be read, the
+candidate is sent with a note that the market check was not possible.
+
 Each candidate is recorded and followed: the highest rise within 5 sessions, the close 5 sessions
 later, whether the limit filled, and how the plan ended. After the week's last session one summary
 goes out. Set the repository variable CONTRACT_DIP_ALERTS=false to keep recording without sending.
@@ -48,10 +56,11 @@ TRAIL_GIVEBACK = .05
 CATCH_UP = 3               # recent sessions re-read for filings that came in after an earlier run
 CONTRACT = re.compile(r"단일판매[ㆍ·]?\s*공급계약\s*체결")
 EXCLUDED_NAMES = re.compile(r"스팩|리츠")
-TRACK_RECORD = ("지난 14개월 기록(약한 근거): 공시일 종가 기준 5일 안에 +10%까지 간 건 10개 중 3~4개로 전체 평균과 비슷했고, "
-                "5일 뒤 오른 채 끝난 건 48%로 평균(42%)보다 조금 높았어요. 지정가 계획은 1회 평균 +1.1%였지만 "
-                "4건 중 3건은 손절이었고, 큰 수익 10건을 빼면 마이너스였어요.")
-RULE_TEXT = "규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 종가 -3% 지정가 5거래일 · 체결가 -3% 손절"
+TRACK_RECORD = ("지난 14개월 기록(약한 근거): 지수가 20일선 위인 날의 후보는 공시일 종가 기준 5일 안에 +10%까지 간 게 "
+                "10개 중 4개(전체 평균 3~4개), 5일 뒤 오른 채 끝난 게 52%(평균 42%)였어요. 지정가 계획은 1회 평균 +1.8%였지만 "
+                "4건 중 3건은 손절이었고, 큰 수익 몇 건에 기대는 구조예요.")
+RULE_TEXT = ("규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 그 종목 지수가 20일선 위 · "
+             "종가 -3% 지정가 5거래일 · 체결가 -3% 손절")
 
 
 def contract_filings(api_key, day, names, get=None):
@@ -82,7 +91,7 @@ def session_frame(panel, day):
     """Per stock on `day`: close, change, and the 20-session average turnover before it."""
     P = panel.sort_values(["code", "date"])
     g = P.groupby("code", sort=False)
-    P = P.assign(prev=g.close.shift(1),
+    P = P.assign(prev=g.close.shift(1), close20=g.close.shift(20),
                  avg20=g.value.transform(lambda s: s.rolling(20, min_periods=15).mean().shift(1)))
     return P[P.date == pd.Timestamp(day)].set_index("code")
 
@@ -97,8 +106,12 @@ def candidates(day_frame, filings):
             continue
         chg = r.close / r.prev - 1
         if r.avg20 >= ap.MIN_AVG_TURNOVER and r.close >= MIN_PRICE and 0 <= chg <= MAX_DAY_GAIN:
-            rows.append(dict(f, name=str(r["name"]), close=float(r.close), chg=round(chg * 100, 2),
-                             avg20_eok=round(float(r.avg20) / 1e8, 1)))
+            flow = (r.get("inst", 0.0) or 0.0) + (r.get("frgn", 0.0) or 0.0)
+            rows.append(dict(f, name=str(r["name"]), mkt=str(r.get("mkt", "")), close=float(r.close),
+                             chg=round(chg * 100, 2), avg20_eok=round(float(r.avg20) / 1e8, 1),
+                             volume_x=round(float(r.value / r.avg20), 2) if r.avg20 > 0 else None,
+                             ret20=None if pd.isna(r.close20) or r.close20 <= 0 else round((r.close / r.close20 - 1) * 100, 2),
+                             flow_share=round(float(flow / r.value) * 100, 2) if r.value > 0 else None))
     return rows
 
 
@@ -172,6 +185,8 @@ def alert_lines(day, rows, now):
                   f"  공시: {r['title']}",
                   f"  지정가 {r['limit']:,.0f}원(종가 -3%) · {span} 유효 · 산 값 -3% 손절",
                   "  파는 법: 종가가 산 값 +5%를 넘은 뒤, 가장 높은 종가에서 -5% 내려오면 매도"]
+        if r.get("index_ok") is None:
+            lines.append("  시장 확인: 지수 자료를 못 읽어서 20일선 확인 없이 보냈어요")
     lines += ["", TRACK_RECORD, RULE_TEXT]
     return lines
 
@@ -193,6 +208,7 @@ def summary_lines(state, today, days=7):
              + (f", 평균 {np.mean([t['ret'] for t in done]):+.2f}%" if done else ""),
              f"시작 뒤 끝난 계획 {len(total)}건"
              + (f", 평균 {np.mean([t['ret'] for t in total]):+.2f}%, 손절 {sum(t['why'] == '손절' for t in total)}건" if total else "")]
+    lines += comparison_lines(judged)
     for t in done[:10]:
         lines.append(f"• {t['name']} ({t['code']}) · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
     for t in [t for t in new if not t.get("exit_date")][:10]:
@@ -202,12 +218,55 @@ def summary_lines(state, today, days=7):
     return lines
 
 
+FEATURES = (("chg", "공시일 상승률(%)"), ("volume_x", "거래대금 20일 평균 대비(배)"),
+            ("ret20", "20일 상승률(%)"), ("flow_share", "기관+외국인 순매수 / 거래대금(%)"))
+
+
+def comparison_lines(judged):
+    """Hits (+10% within 5 sessions) against misses, so the rule can be tightened with evidence."""
+    hits = [t for t in judged if t.get("hit10")]
+    misses = [t for t in judged if t.get("hit10") is False]
+    lines = [f"맞은 후보(+10% 닿음) {len(hits)}건 vs 틀린 후보 {len(misses)}건, 중간값 비교:"]
+    for key, label in FEATURES:
+        a = [t[key] for t in hits if t.get(key) is not None]
+        b = [t[key] for t in misses if t.get(key) is not None]
+        if a and b:
+            lines.append(f"  {label}: 맞음 {np.median(a):.2f} · 틀림 {np.median(b):.2f}")
+    sent = [t for t in judged if t.get("index_ok") is not False]
+    held = [t for t in judged if t.get("index_ok") is False]
+    if held:
+        lines.append(f"  지수 20일선 아래라 안 보낸 후보 {len(held)}건: +10% 닿음 "
+                     f"{np.mean([t['hit10'] for t in held]) * 100:.0f}% (보낸 후보 "
+                     f"{np.mean([t['hit10'] for t in sent]) * 100 if sent else 0:.0f}%)")
+    if min(len(hits), len(misses)) < 20:
+        lines.append("  아직 표본이 적어요(각 20건 미만). 기준은 표본이 쌓인 뒤에 좁혀요.")
+    return lines
+
+
+def market_mood(day, loader=None):
+    """{'STK': bool, 'KSQ': bool}: each index above its 20-day average on the session. A market whose
+    index cannot be read (error or fewer than 20 closes) is left out, so its candidates go out with a
+    note instead of being held back by missing data."""
+    loader = loader or ap._index_closes
+    out = {}
+    for mkt, symbol in (("STK", "^KS11"), ("KSQ", "^KQ11")):
+        try:
+            closes = loader(symbol)
+            closes = closes[closes.index <= pd.Timestamp(day)]
+        except Exception as exc:  # a data outage must not stop the list
+            print(f"index check failed for {symbol}: {exc}")
+            continue
+        if len(closes) >= 20 and pd.Timestamp(closes.index[-1]).date() == day:
+            out[mkt] = bool(closes.iloc[-1] > closes.tail(20).mean())
+    return out
+
+
 def load_state(path):
     p = Path(path)
     return json.loads(p.read_text()) if p.exists() else {"trades": [], "days": {}, "summaries": {}}
 
 
-def run(now, panel, state, api_key, *, get=None, send=None, alerts=True):
+def run(now, panel, state, api_key, *, get=None, send=None, alerts=True, index_loader=None):
     """Read recent sessions' filings, record new candidates, send them once, settle the rest."""
     today = ap.last_closed_session(now)
     have = set(pd.to_datetime(panel.date).dt.date) if len(panel) else set()
@@ -228,11 +287,15 @@ def run(now, panel, state, api_key, *, get=None, send=None, alerts=True):
         known = {t["code"] for t in state["trades"] if t["signal_date"] == day.isoformat()}
         fresh = [dict(r, limit=limit_price(r["close"]), signal_date=day.isoformat(),
                       recorded_at=now.isoformat()) for r in candidates(frame, filings) if r["code"] not in known]
-        if fresh and alerts:
-            if sender(alert_lines(day, fresh, now)) <= 0:
+        mood = market_mood(day, index_loader) if fresh else {}
+        for r in fresh:
+            r["index_ok"] = mood.get(r.get("mkt"))
+        to_send = [r for r in fresh if r["index_ok"] is not False]
+        if to_send and alerts:
+            if sender(alert_lines(day, to_send, now)) <= 0:
                 print(f"{day}: Telegram not sent; will retry"); continue
         for r in fresh:
-            r["alerted"] = bool(alerts)
+            r["alerted"] = bool(alerts and r["index_ok"] is not False)
         state["trades"].extend(fresh)
         sent_rows += fresh
         final = now.date() > day or now.hour >= 20
