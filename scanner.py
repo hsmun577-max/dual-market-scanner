@@ -950,7 +950,7 @@ def rank_korean_candidates(candidates, limit=5):
     """Keep the public domestic selector on the shared market eligibility rules."""
     return rank_market_candidates(candidates, "KR", limit)
 
-def prepare_selected_analysis(report, *, persist_business_themes=False):
+def prepare_selected_analysis(report, *, persist_business_themes=False, prior_us_consensus=None):
     """Fetch evidence for the actual daily alert candidates before saving and sending."""
     from kis_intraday import company_context, KR_SYMBOL_NAMES as context_kr_names, US_SYMBOL_NAMES as context_us_names
     from economic_graph import load_profiles, discover, select_analysis_candidates
@@ -992,6 +992,15 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             report['industry_snapshot_error']=type(exc).__name__
 
     checked = datetime.now(timezone.utc)
+    from issuer_consensus import archived_us_consensus
+    from same_session_screen import load as saved_screens
+    if any(row.get("market") == "US" for row in report["results"]):
+        observed_prior = archived_us_consensus(saved_screens(), checked)
+        for key, record in (prior_us_consensus or {}).items():
+            if key not in observed_prior or record["rank_at"] > observed_prior[key]["rank_at"]:
+                observed_prior[key] = record
+    else:
+        observed_prior = {}
     shared_events, event_coverage = world_events(checked)
     registry = load_profiles()
     event_at = datetime.now(timezone.utc)
@@ -1198,7 +1207,10 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
             supply = evidence_for(item, company, checked)
             item["institutional_flows"] = supply
             item["supply_line"] = share_line(supply)
-            consensus = consensus_for(item, company, at=checked, price=item["indicators"]["price"])
+            consensus = (consensus_for(item, company, at=datetime.now(timezone.utc),
+                                       price=item["indicators"]["price"], prior_us=observed_prior)
+                         if market == "US" else
+                         consensus_for(item, company, at=checked, price=item["indicators"]["price"]))
             if (market=="US" and revision_budget>0 and company and not is_fund(item)
                     and reading(rotation,item["symbol"]).get("side")=="incoming"):
                 from market_timing import eps_revision
@@ -1240,6 +1252,14 @@ def prepare_selected_analysis(report, *, persist_business_themes=False):
                     'risk_evidence','fund_rank'):
             row.pop(key,None)
     report["company_analysis_at"] = checked.isoformat()
+    report["analyst_consensus_coverage"] = {}
+    for market in ("KR", "US"):
+        statuses = Counter((row["company_forecast"].get("analyst_consensus") or {}).get("status", "unavailable")
+                           for row in report["results"] if row.get("market") == market and row.get("company_forecast"))
+        if statuses:
+            report["analyst_consensus_coverage"][market] = dict(
+                evaluated=sum(statuses.values()), current=statuses["measured"],
+                retained=statuses["retained"], unavailable=statuses["unavailable"])
     demoted=[row for row in report['results'] if row.get('analysis_kind')=='fund_screen_only']
     promoted_rows=[row for row in report['results'] if row.get('analysis_kind')=='fund_candidate']
     report['research_scope']=dict(funds_screened=len(demoted),funds_promoted=len(promoted_rows),
@@ -1470,6 +1490,20 @@ def quality_watch_line(entry):
     return "\n".join(lines)
 
 
+def retained_consensus_note(item):
+    consensus = (item.get("company_forecast") or {}).get("analyst_consensus") or {}
+    if consensus.get("status") != "retained":
+        return ""
+    try:
+        stamp = datetime.fromisoformat(consensus["observed_at"])
+        if stamp.utcoffset() is None:
+            return ""
+        when = stamp.astimezone(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+    except (KeyError, ValueError, TypeError):
+        return ""
+    return f"\n  증권사: {when} 확인자료 재사용 · 최신 재조회 대기"
+
+
 def telegram_rebound_line(item):
     """A rebound entry in the short form: why this name, then the entry rule.
 
@@ -1505,7 +1539,7 @@ def telegram_rebound_line(item):
         numbers.append(f"거래량 {volume:.1f}배")
     return (f"• {name} ({code}) · {plan.get('label')}\n"
             + ("  " + " · ".join(numbers) + "\n" if numbers else "")
-            + f"  {entry} · 5일 모의평가 · 갭하락 −1%면 취소" + quote_note(item))
+            + f"  {entry} · 5일 모의평가 · 갭하락 −1%면 취소" + quote_note(item) + retained_consensus_note(item))
 
 
 def telegram_early_entry_line(item, rule=None):
@@ -1557,7 +1591,7 @@ def telegram_early_entry_line(item, rule=None):
             + ("  " + " · ".join(numbers) + "\n" if numbers else "")
             + f"  {limit_line}" + "".join(f" · {word}" for word in rule_words)
             + " · 미체결 시 추격 없음"
-            + quote_note(item))
+            + quote_note(item) + retained_consensus_note(item))
 
 
 def _nonchart_catalyst_line(item):
@@ -1680,17 +1714,19 @@ def telegram_candidate_line(item, rule=None):
                 f"{basis_line}"
                 f"  매수 {entry_zone}{ceiling_note}"
                 + _exit_rule_text(rule, exit_policy)
-                + scenario_note(upside, overseas) + reference_note(preopen) + quote_note(item))
+                + scenario_note(upside, overseas) + reference_note(preopen) + quote_note(item) + retained_consensus_note(item))
     return (f"• {name} ({code}) · {label}{kind} · 종합 {score:.1f}\n"
             f"{_nonchart_catalyst_line(item)}"
             f"  매수 상한 {entry_label}"
             + _exit_rule_text(rule, exit_policy)
             + (scenario_note(upside, overseas) if conditional else '')
-            + reference_note(preopen) + quote_note(item))
+            + reference_note(preopen) + quote_note(item) + retained_consensus_note(item))
 
 
 CAVEAT_LABELS = {
     "valuation_outlook": "밸류에이션", "sector_pressure": "업종 수급", "events": "이벤트",
+    "analyst_consensus_retained": "증권사 이전 확인자료(재조회 대기)",
+    "analyst_consensus_unavailable": "증권사 자료 재조회 대기",
     "unread_event_bodies": "기사 본문", "cash_flow_quality": "현금흐름",
     "world_event_coverage": "세계 이벤트", "causal_event_analysis": "이벤트 분석",
     "growth_scale_unverified": "매출 성장 검증", "leverage_unverified": "부채 검증",

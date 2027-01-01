@@ -112,7 +112,9 @@ def analyst_target_component(consensus):
     recommendation is only a small correction: on Naver's scale a higher number is a
     better rating, on Yahoo's a lower one, so each is mapped to -1..1 before it is used.
     """
-    if not consensus or consensus.get("status") != "measured":
+    if not consensus or not (consensus.get("status") == "measured"
+                             or (consensus.get("status") == "retained"
+                                 and consensus.get("freshness") == "retained_same_session")):
         return None, None
     upside = _number(consensus, "upside_pct")
     if upside is None:
@@ -127,7 +129,8 @@ def analyst_target_component(consensus):
     return score, {"target_price": consensus.get("target_price"),
                    "price": consensus.get("price"), "upside_pct": upside,
                    "recommendation_mean": rating, "analyst_count": consensus.get("analyst_count"),
-                   "as_of": consensus.get("as_of"), "source": consensus.get("source")}
+                   "as_of": consensus.get("as_of"), "source": consensus.get("source"),
+                   **{k: consensus[k] for k in ("observed_at", "freshness", "rechecked_at") if k in consensus}}
 
 
 def institutional_demand_component(supply):
@@ -530,6 +533,10 @@ def build_company_forecast(company, indicators, price, at, events=(), sectors=()
         # demand evidence instead of being dropped as unanalysable.
         if not statement_scope_gap:
             blocking.append("financial_statements")
+    if (consensus or {}).get("status") == "retained":
+        missing.append("analyst_consensus_retained")
+    elif (consensus or {}).get("freshness") == "retained_same_session":
+        missing.append("analyst_consensus_unavailable")
     status = "incomplete" if blocking else "partial" if missing else "complete"
     # The two broker-screen axes: what the company is worth against what the brokers
     # think it is worth, and who is buying it right now.
