@@ -7,13 +7,15 @@
 상위 10개를 `composite_score` 내림차순으로 보여 준다.
 
 이 레이어는 주문·매수 계획을 만들지 않는다. ④ 매수 신호와 섞지 않고, ⑦ 섹션으로만
-표시하며, 각 항목에 기존 매매 심사에서 왜 걸러졌는지(`exclusion_reason`)를 함께 남긴다.
+표시하며, 기존 매매 심사에서 걸러졌는지는 `buy_blocked` 불리언으로만 남긴다(제외 사유
+문구는 기록하지 않는다). 텔레그램 줄에는 걸러진 종목에 `⚠️ 사지 마!`만 짧게 붙인다.
 랭킹 v0는 새 가중치를 만들지 않는다: `composite_score` 내림차순 → 동점 시
 `relative_strength`, `volume_ratio`, `average_turnover`, `symbol`.
 """
 from __future__ import annotations
 
 import math
+import re
 
 from candidate_selection import index_symbol_for, is_inverse, average_turnover
 from exit_policy import classify_asset
@@ -43,35 +45,8 @@ QUALITY_LABELS = {
     "supply_waiting_quality": "수급 대기 우량주",
 }
 
-# preopen_decision 코드 → 사람이 읽는 제외 사유. 근거 숫자가 있는 경우만 덧붙인다.
-DECISION_LABELS = {
-    "special_security": "특수 증권(스팩·우선주 등)",
-    "cash_or_bond_product": "채권·현금성 상품",
-    "complex_product": "구조화 상품",
-    "low_price": "주가 하한 미달",
-    "insufficient_liquidity": "거래대금 하한 미달",
-    "risk_disclosure_excluded": "리스크 공시(유상증자·소송 등)",
-    "inverse_underlying_unverified": "인버스 기초지수 검증 보류",
-    "market_headwind": "시장 역풍(기초지수 20일선 아래)",
-    "breakdown": "20일 저점 이탈",
-    "breakdown_or_rebound": "하락 이탈·급락 반등 구간",
-    "extended_price": "과열·20일선 이격 과대",
-    "below_daily_volume_floor": "거래량 하한 미달",
-    "unconfirmed_uptrend": "20일선 정배열 미확인",
-    "weak_relative_trend": "상대 추세 약함(5·20일·RS)",
-    "unconfirmed_demand": "거래량·OBV 미확인",
-    "insufficient_demand_expansion": "거래량 확장 부족",
-    "composite_score_below_policy": "점수 문턱 미달",
-    "catalyst_score_below_policy": "촉매 점수 문턱 미달",
-    "insufficient_expected_reward": "손익비 1.42 미달",
-    "catalyst_outlook_not_positive": "촉매 전망 양전 미달",
-    "insufficient_catalyst_upside_room": "촉매 상승여력 부족",
-    "early_entry_qualifier_missing": "단기 초입 조건 미충족",
-    "strategy_market_mismatch": "전략-시장 상황 불일치",
-    "reference_price_missing": "기준가 없음",
-    "gap_down_cancelled": "갭하락 취소",
-    "setup_not_present": "조건 미해당",
-}
+# ⑦ 텔레그램 줄에서 매수 신호에서 걸러진 종목에만 붙이는 짧은 경고.
+BUY_BLOCKED_WARNING = "⚠️ 사지 마!"
 
 # CAVEAT_LABELS(scanner.py)에 없는 결측 키만 보완한다. 나머지는 CAVEAT_LABELS를 그대로 쓴다.
 EXTRA_CAVEAT_LABELS = {
@@ -187,55 +162,10 @@ def factor_tags(row, *, theme=None):
     return tags
 
 
-def _turnover_text(value, market):
-    if value is None:
-        return None
-    if market == "KR":
-        return f"{value / 1e8:,.1f}억"
-    return f"${value / 1e6:,.1f}M"
-
-
-def exclusion_reason(row, market=None):
-    """기존 매매 심사에서 걸러진 사유 한 줄. 매수 계획이 있으면 None."""
-    decision = row.get("preopen_decision")
-    if not decision or decision == "conditional_buy":
-        return None
-    label = DECISION_LABELS.get(decision, str(decision))
-    values = row.get("indicators") or {}
-    forecast = row.get("company_forecast") or {}
-    if decision == "insufficient_expected_reward":
-        net = _number((row.get("reward_diagnostics") or {}).get("net_reward_risk"))
-        if net is None:
-            net = _number((row.get("preopen_signal") or {}).get("entry_requirements", {}).get("net_reward_risk"))
-        if net is not None:
-            from entry_policy import MIN_NET_REWARD_RISK
-            label = f"손익비 {net:.2f} < {MIN_NET_REWARD_RISK:g}"
-    elif decision in ("composite_score_below_policy", "catalyst_score_below_policy"):
-        score = _number(forecast.get("composite_score"))
-        try:
-            from entry_policy import score_floor
-            floor = score_floor(row, "earnings_catalyst" if decision == "catalyst_score_below_policy" else "trend")
-        except Exception:
-            floor = None
-        if score is not None and floor is not None:
-            label = f"점수 {score:.1f} < {floor:g}"
-    elif decision == "below_daily_volume_floor":
-        ratio = _number(values.get("volume_ratio"))
-        if ratio is not None:
-            from candidate_selection import MIN_DEMAND_VOLUME_RATIO
-            label = f"거래량 {ratio:.2f}배 < {MIN_DEMAND_VOLUME_RATIO:g}배"
-    elif decision == "insufficient_liquidity":
-        market = market or row.get("market") or "KR"
-        average = _number(values.get("average_turnover_20d"))
-        try:
-            from candidate_selection import MIN_AVERAGE_TURNOVER
-            floor = MIN_AVERAGE_TURNOVER.get(market)
-        except Exception:
-            floor = None
-        if average is not None and floor:
-            label = (f"거래대금 {_turnover_text(average, market)} < "
-                     f"{_turnover_text(floor, market)}")
-    return label
+def buy_blocked(row):
+    """기존 매매 심사에서 매수 신호로 채택되지 않아 걸러졌는지(불리언만)."""
+    decision = (row or {}).get("preopen_decision")
+    return bool(decision) and decision != "conditional_buy"
 
 
 def _display_kind(item):
@@ -273,7 +203,7 @@ def _item(row, rank, report, market, themes):
         "missing_dimensions": [labels.get(key, key) for key in missing_keys],
         "missing_keys": missing_keys,
         "preopen_decision": row.get("preopen_decision"),
-        "exclusion_reason": exclusion_reason(row, market if market is not None else row.get("market")),
+        "buy_blocked": buy_blocked(row),
         "strategy": plan.get("strategy") if plan.get("status") == "conditional_buy" else None,
         "sector": _sector(row),
         "theme": theme,
@@ -416,8 +346,56 @@ def _display_tags(item):
     return out
 
 
+_PAREN_TOKEN = re.compile(r"\(([A-Za-z0-9][A-Za-z0-9.\-]{0,14})\)")
+
+
+def _symbol_code(symbol):
+    """'005930.KS' → '005930', 'NVDA' → 'NVDA' — 메시지 괄호 안 코드와 맞춘다."""
+    text = str(symbol or "").strip().upper()
+    for suffix in (".KS", ".KQ"):
+        if text.endswith(suffix):
+            return text[:-len(suffix)]
+    return text
+
+
+def shown_codes(lines):
+    """이미 위 섹션에 표시된 종목 코드 집합 — 괄호 표기만 본다: (005930), (005930.KS), (NVDA)."""
+    codes = set()
+    for line in lines or ():
+        if not isinstance(line, str):
+            continue
+        for match in _PAREN_TOKEN.finditer(line):
+            code = _symbol_code(match.group(1))
+            if code:
+                codes.add(code)
+    return codes
+
+
+def _ranking_items(ranking, limit=None):
+    if isinstance(ranking, dict):
+        items = [item for item in (ranking.get("items") or []) if isinstance(item, dict)]
+        as_of = ranking.get("as_of_session")
+    elif isinstance(ranking, (list, tuple)):
+        items = [item for item in ranking if isinstance(item, dict)]
+        as_of = None
+    else:
+        return [], None
+    if limit is not None:
+        items = items[:limit]
+    return items, as_of
+
+
+def _header_line(as_of):
+    date_text = f"{str(as_of)[5:7]}/{str(as_of)[8:10]}" if as_of else "기준일 미확인"
+    return (f"기준: 종합점수순 · {date_text} 종가 · 주문·매수 계획 아님"
+            f" · ④ 매수 신호와 별개")
+
+
 def format_item(item):
-    """항목 한 줄. 필수 정보만 남기고 없는 값은 적지 않는다."""
+    """항목 한 줄. 필수 정보만 남기고 없는 값은 적지 않는다.
+
+    매수 신호에서 걸러진 종목(buy_blocked)에는 긴 사유 없이 `⚠️ 사지 마!`만 붙인다.
+    """
     rank = item.get("rank")
     name = item.get("name") or item.get("symbol")
     symbol = item.get("symbol")
@@ -425,6 +403,8 @@ def format_item(item):
     code = f"{symbol} · {kind}" if kind else str(symbol)
     score = _number(item.get("composite_score"))
     parts = [f"{rank}. {name} ({code})" + (f" {score:.1f}" if score is not None else "")]
+    if item.get("buy_blocked"):
+        parts.append(BUY_BLOCKED_WARNING)
     tags = _display_tags(item)
     if tags:
         parts.append("·".join(tags[:6]))
@@ -434,28 +414,39 @@ def format_item(item):
     missing = [m for m in (item.get("missing_dimensions") or []) if m]
     if missing:
         parts.append("결측 " + "·".join(missing[:3]))
-    reason = item.get("exclusion_reason")
-    if reason:
-        parts.append(f"제외: {reason}")
-    line = " · ".join(parts)
-    return line
+    return " · ".join(parts)
+
+
+def _duplicate_summary(duplicates):
+    names = [str(item.get("name") or item.get("symbol") or "") for item in duplicates]
+    names = [name for name in names if name]
+    listed = "·".join(names[:3]) + (" 등" if len(names) > 3 else "")
+    return f"위 매수·관찰에 이미 포함된 상위 {len(duplicates)}건({listed})은 생략"
+
+
+def format_section(ranking, *, limit=None, shown=()):
+    """⑦ 섹션 전체 줄(제목 포함). 위 섹션에 이미 나온 종목은 줄에서 빼고 한 줄로 요약한다.
+
+    남는 새 발굴 종목이 없으면 제목까지 합쳐 한 줄로 끝낸다.
+    """
+    items, as_of = _ranking_items(ranking, limit)
+    if not items:
+        return []
+    codes = {_symbol_code(code) for code in (shown or ()) if str(code or "").strip()}
+    duplicates = [item for item in items if _symbol_code(item.get("symbol")) in codes]
+    fresh = [item for item in items if _symbol_code(item.get("symbol")) not in codes]
+    if not fresh:
+        return [f"⑦ 상승 후보 TOP 10 · 발굴: 신규 추가 없음 "
+                f"(상위 {len(items)}건 모두 위 매수·관찰에 포함)"]
+    lines = [SECTION_HEADING, _header_line(as_of), *(format_item(item) for item in fresh)]
+    if duplicates:
+        lines.append(_duplicate_summary(duplicates))
+    return lines
 
 
 def format_lines(ranking, *, limit=None):
-    """텔레그램 ⑦ 섹션 본문. 비어 있으면 [] — 섹션 자체가 붙지 않는다."""
-    if isinstance(ranking, dict):
-        items = [item for item in (ranking.get("items") or []) if isinstance(item, dict)]
-        as_of = ranking.get("as_of_session")
-    elif isinstance(ranking, (list, tuple)):
-        items = [item for item in ranking if isinstance(item, dict)]
-        as_of = None
-    else:
-        return []
-    if limit is not None:
-        items = items[:limit]
+    """텔레그램 ⑦ 섹션 본문(제목 제외). 비어 있으면 [] — 섹션 자체가 붙지 않는다."""
+    items, as_of = _ranking_items(ranking, limit)
     if not items:
         return []
-    date_text = f"{str(as_of)[5:7]}/{str(as_of)[8:10]}" if as_of else "기준일 미확인"
-    header = (f"기준: 종합점수순 · {date_text} 종가 · 주문·매수 계획 아님"
-              f" · ④ 매수 신호와 별개")
-    return [header, *(format_item(item) for item in items)]
+    return [_header_line(as_of), *(format_item(item) for item in items)]
