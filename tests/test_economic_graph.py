@@ -86,6 +86,39 @@ class EconomicGraphTests(unittest.TestCase):
             saved=load_profiles(path)
             self.assertEqual(set(saved),{'A','B'})
             self.assertNotIn('token',saved['A'])
+    def test_frames_and_connect_carry_body_proof_fields_without_the_article_text(self):
+        pre=event('한국과 중국 정상회담이 다음 주 예정되어 인적교류와 문화 협력 협상을 추진한다.')
+        culture=event('한국과 중국이 문화교류 확대를 추진한다.')
+        access=event()
+        for row in (pre,culture,access):
+            row['publication_verified']=True; row['body_status']='public_body'
+        pre['headline']='Pre-event summit headline'; access['headline']='Market access headline'
+        # headline이 없으면 title을 쓴다.
+        culture.pop('headline'); culture['title']='문화교류 제목'
+        events=[pre,culture,access]
+        for index,row in enumerate(events):
+            row['event_id']=row['url']=f'https://www.korea.kr/example/{index}'
+        expected={'https://www.korea.kr/example/0':('pre_event_policy_watch',len(pre['body']),'Pre-event summit headline'),
+                  'https://www.korea.kr/example/1':('cultural_cooperation_expectation',len(culture['body']),'문화교류 제목'),
+                  'https://www.korea.kr/example/2':('market_access',len(access['body']),'Market access headline')}
+        built=frames(events,AT)
+        self.assertEqual({frame['event_id']:frame['kind'] for frame in built},
+                         {identity:value[0] for identity,value in expected.items()})
+        for frame in built:
+            _,length,headline=expected[frame['event_id']]
+            self.assertNotIn('body',frame)
+            self.assertEqual(frame['body_length'],length)
+            self.assertEqual(frame['body_status'],'public_body')
+            self.assertEqual(frame['headline'],headline)
+        graph=connect(company(),built,AT)
+        links=[*graph['links'],*graph['expectation_links']]
+        self.assertEqual(len(links),3)
+        for link in links:
+            _,length,headline=expected[link['event_id']]
+            self.assertNotIn('body',link)
+            self.assertEqual(link['body_length'],length)
+            self.assertEqual(link['body_status'],'public_body')
+            self.assertEqual(link['headline'],headline)
 
 
 if __name__=='__main__': unittest.main()

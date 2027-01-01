@@ -33,11 +33,11 @@ def completed_bar_available_at(day,market):
 def _link_headline(company,link):
     """The headline of the article this graph link came from, when it is known.
 
-    `economic_graph.frames` keeps the scoped sentence and its pointer, not the title, so
-    the title is read back from `event_analysis.assessed_events` (or the issuer news list)
-    by the same event id / URL. Never falls back to the generic link fields: `path` and
-    `uncertainty` mention 매출 for every link and would make every catalyst look like an
-    earnings story.
+    `economic_graph.frames`/`connect` carry the headline as a proof field without copying
+    the article body. Links built before that (or missing it) are read back from
+    `event_analysis.assessed_events` (or the issuer news list) by the same event id / URL.
+    Never falls back to the generic link fields: `path` and `uncertainty` mention 매출 for
+    every link and would make every catalyst look like an earnings story.
     """
     for key in ('headline','title'):
         text=str(link.get(key) or '').strip()
@@ -54,6 +54,22 @@ def _link_headline(company,link):
     return ''
 
 
+def _verified_body_length(link):
+    """How much of the article body was read, from the link or its proof fields.
+
+    `economic_graph.frames` never copies the copyrighted body into the graph; it keeps
+    `body_length` and `body_status` as proof that a public body was read. Older links
+    may still carry `body` directly, so that is used first when present. A `body_length`
+    is trusted only as a real integer: bool is an int subclass, and strings/floats are
+    not a measured length.
+    """
+    body=link.get('body')
+    if isinstance(body,str) and body:return len(body)
+    length=link.get('body_length')
+    if isinstance(length,int) and not isinstance(length,bool):return length
+    return 0
+
+
 def catalyst_context(company,indicators,price,at,sectors):
     result=dict(eligible=False,reason='no_verified_fresh_catalyst')
     graph=company.get('event_analysis',{}).get('economic_graph',{})
@@ -62,9 +78,8 @@ def catalyst_context(company,indicators,price,at,sectors):
     candidates=[]
     for link in links:
         published=stamp(link.get('available_at'))
-        body=link.get('body') or ''
         if (link.get('source_url') and link.get('publication_verified') is True
-                and len(body)>=MIN_VERIFIED_BODY_CHARS
+                and _verified_body_length(link)>=MIN_VERIFIED_BODY_CHARS
                 and link.get('body_status','public_body')=='public_body'
                 and published and at-timedelta(hours=48)<=published<=at):
             candidates.append((published,link))
