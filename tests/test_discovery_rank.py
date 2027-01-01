@@ -3,8 +3,9 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 import scanner
-from discovery_rank import (SECTION_HEADING, attach, build_discovery_ranking,
-                            exclusion_reason, factor_tags, format_lines, format_item)
+from discovery_rank import (BUY_BLOCKED_WARNING, SECTION_HEADING, attach, build_discovery_ranking,
+                            buy_blocked, factor_tags, format_item, format_lines,
+                            format_section, shown_codes)
 from preopen_signals import evaluate_preopen
 from telegram_text import ordered_report, split_telegram_text
 
@@ -85,31 +86,40 @@ class DiscoveryRankTests(unittest.TestCase):
         self.assertEqual(ranking['KR']['items'][0]['market'], 'KR')
         self.assertEqual(ranking['US']['items'][0]['market'], 'US')
 
-    def test_exclusion_reason_exposes_only_present_evidence(self):
-        reward = make_row('A.KS', '손익비탈락', 60.0, decision='insufficient_expected_reward')
-        reward['reward_diagnostics'] = dict(net_reward_risk=1.20)
-        self.assertEqual(exclusion_reason(reward), '손익비 1.20 < 1.42')
-
-        low = make_row('B.KS', '점수미달', 54.0, decision='composite_score_below_policy')
-        self.assertEqual(exclusion_reason(low), '점수 54.0 < 56')
+    def test_buy_blocked_is_boolean_without_reason_text(self):
+        blocked = make_row('A.KS', '손익비탈락', 60.0, decision='insufficient_expected_reward')
+        blocked['reward_diagnostics'] = dict(net_reward_risk=1.20)
+        self.assertTrue(buy_blocked(blocked))
 
         volume = make_row('C.KS', '거래량미달', 58.0, volume_ratio=.65,
                           decision='below_daily_volume_floor')
-        self.assertEqual(exclusion_reason(volume), '거래량 0.65배 < 1.2배')
-
+        self.assertTrue(buy_blocked(volume))
         thin = make_row('D.KS', '거래대금미달', 57.0, average_turnover=2_800_000_000,
                         decision='insufficient_liquidity')
-        self.assertEqual(exclusion_reason(thin), '거래대금 28.0억 < 37.0억')
+        self.assertTrue(buy_blocked(thin))
 
         plan = make_row('E.KS', '계획있음', 60.0, decision='conditional_buy')
-        self.assertIsNone(exclusion_reason(plan))
+        self.assertFalse(buy_blocked(plan))
+        unevaluated = make_row('F.KS', '미판정', 60.0, decision=None)
+        self.assertFalse(buy_blocked(unevaluated))
 
-        unknown = make_row('F.KS', '기타', 60.0, decision='extended_price')
-        self.assertEqual(exclusion_reason(unknown), '과열·20일선 이격 과대')
+        # JSON 항목은 불리언만: 상세 사유 문자열은 남기지 않는다.
+        ranking = build_discovery_ranking(make_report([volume, plan]), 'KR')
+        blocked_item = next(item for item in ranking['items'] if item['symbol'] == 'C.KS')
+        plan_item = next(item for item in ranking['items'] if item['symbol'] == 'E.KS')
+        self.assertTrue(blocked_item['buy_blocked'])
+        self.assertEqual(blocked_item['preopen_decision'], 'below_daily_volume_floor')
+        self.assertNotIn('exclusion_reason', blocked_item)
+        self.assertFalse(plan_item['buy_blocked'])
+        self.assertNotIn('exclusion_reason', plan_item)
 
-        # 사유가 없는(근거 숫자가 없는) 경우 코드 이름만 남기고 숫자를 지어내지 않는다.
-        bare = make_row('G.KS', '근거없음', 60.0, decision='insufficient_expected_reward')
-        self.assertEqual(exclusion_reason(bare), '손익비 1.42 미달')
+        # 텔레그램 줄에는 긴 사유 없이 짧은 경고만 붙는다.
+        line = format_item(blocked_item)
+        self.assertIn(BUY_BLOCKED_WARNING, line)
+        self.assertEqual(BUY_BLOCKED_WARNING, '⚠️ 사지 마!')
+        self.assertNotIn('제외:', line)
+        self.assertNotIn('거래량 0.65배', line)
+        self.assertNotIn(BUY_BLOCKED_WARNING, format_item(plan_item))
 
     def test_factor_tags_include_only_present_values(self):
         row = make_row('A.KS', '태그', 70.0, indicators=dict(
@@ -163,16 +173,20 @@ class DiscoveryRankTests(unittest.TestCase):
         self.assertEqual(us_item['market_regime'],
                          {'above_ma20': True, 'index_symbol': 'SPY'})
 
-    def test_theme_and_sector_and_exclusion_shown_in_item(self):
+    def test_theme_and_sector_and_warning_shown_in_item(self):
         row = make_row('A.KS', '테마주', 60.0, decision='composite_score_below_policy')
         report = make_report([row], theme_research_priority={
             'KR': [dict(symbol='A.KS', theme='2차전지')]})
         item = build_discovery_ranking(report, 'KR')['items'][0]
         self.assertEqual((item['theme'], item['sector']), ('2차전지', '미디어·엔터'))
         self.assertIn('theme:2차전지', item['factor_tags'])
+        self.assertTrue(item['buy_blocked'])
+        self.assertNotIn('exclusion_reason', item)
         line = format_item(item)
-        self.assertIn('제외: 점수 60.0', line)
+        self.assertIn('⚠️ 사지 마!', line)
         self.assertIn('테마 2차전지', line)
+        self.assertNotIn('제외', line)
+        self.assertNotIn('점수 60.0 <', line)
 
     def test_empty_input_is_safe(self):
         self.assertEqual(build_discovery_ranking({}, 'KR')['items'], [])
@@ -223,9 +237,11 @@ class DiscoveryWiringTests(unittest.TestCase):
         self.assertEqual([item['symbol'] for item in ranking['items']],
                          ['352820.KS', '000660.KS'])
         self.assertEqual(ranking['items'][0]['preopen_decision'], 'conditional_buy')
-        self.assertIsNone(ranking['items'][0]['exclusion_reason'])
+        self.assertFalse(ranking['items'][0]['buy_blocked'])
         self.assertEqual(ranking['items'][1]['preopen_decision'], 'below_daily_volume_floor')
-        self.assertIn('거래량 0.65배 < 1.2배', ranking['items'][1]['exclusion_reason'])
+        self.assertTrue(ranking['items'][1]['buy_blocked'])
+        self.assertNotIn('exclusion_reason', ranking['items'][0])
+        self.assertNotIn('exclusion_reason', ranking['items'][1])
         # 읽기 전용: 주문·계획 필드가 섞이지 않는다.
         for key in ('entry_limit', 'entry_floor', 'take_profit_pct', 'stop_pct', 'target_price'):
             self.assertNotIn(key, ranking['items'][0])
@@ -260,12 +276,74 @@ class DiscoveryWiringTests(unittest.TestCase):
         evaluate_preopen(report, '2026-11-18', AT)
         message = scanner.brief_preopen_message(report, 'KR')
         self.assertIn(SECTION_HEADING, message)
-        self.assertIn('하이브 (352820.KS)', message)
+        # ④ 매수 신호에 이미 나온 하이브는 ⑦에서 반복하지 않고 요약에만 남는다.
+        self.assertNotIn('1. 하이브 (352820.KS)', message)
+        self.assertIn('위 매수·관찰에 이미 포함된 상위 1건(하이브)은 생략', message)
+        self.assertIn('2. SK하이닉스 (000660.KS)', message)
         # ④ 매수 신호 블록에 발굴 항목이 끼지 않고, ⑦은 그 뒤에 따로 붙는다.
         buy_part = message.split('④ 매수 신호', 1)[1].split(SECTION_HEADING, 1)[0]
         self.assertIn('진입 상한', buy_part)
         self.assertNotIn('상승 후보 TOP 10', buy_part)
         self.assertGreater(message.index(SECTION_HEADING), message.index('진입 상한'))
+
+    def test_section_seven_skips_symbols_in_buy_and_observation_and_position(self):
+        rows = [
+            make_row('005930.KS', '삼성전자', 80.0, decision='conditional_buy'),
+            make_row('196170.KQ', '알테오젠', 79.0, decision='below_daily_volume_floor'),
+            make_row('035420.KS', 'NAVER', 78.0, decision='extended_price'),
+            make_row('352820.KS', '하이브', 70.0, decision='composite_score_below_policy'),
+            make_row('000660.KS', 'SK하이닉스', 60.0, decision='below_daily_volume_floor'),
+        ]
+        report = make_report(rows)
+        ranking = build_discovery_ranking(report, 'KR', previous_session='2026-11-18')
+        text = ordered_report(
+            None, [], 'KR',
+            decision=['🟡 장전 · 조건부 계획', '• 삼성전자 (005930)', '  진입 상한 70,000원'],
+            observation=['• 알테오젠 (196170.KQ) · 52주 신고가'],
+            positions=['• NAVER (035420) · 보유 감시'],
+            concise_gaps=True, discovery=ranking)
+        self.assertIn(SECTION_HEADING, text)
+        # ④·⑤·⑥에 이미 나온 종목은 ⑦ 줄에서 빠진다(랭킹 번호는 유지).
+        self.assertNotIn('1. 삼성전자 (005930.KS)', text)
+        self.assertNotIn('2. 알테오젠 (196170.KQ)', text)
+        self.assertNotIn('3. NAVER (035420.KS)', text)
+        self.assertIn('4. 하이브 (352820.KS)', text)
+        self.assertIn('5. SK하이닉스 (000660.KS)', text)
+        # 이미 포함된 건수와 이름을 짧게 밝힌다.
+        self.assertIn('위 매수·관찰에 이미 포함된 상위 3건(삼성전자·알테오젠·NAVER)은 생략', text)
+        # 걸러진 종목은 짧은 경고만, 긴 사유는 없다.
+        self.assertIn('⚠️ 사지 마!', text)
+        self.assertNotIn('제외:', text)
+        self.assertNotIn('거래량', text.split(SECTION_HEADING, 1)[1].split('4. 하이브')[0])
+        # JSON은 TOP 10 후보 전체를 그대로 보존한다.
+        self.assertEqual(len(ranking['items']), 5)
+        self.assertEqual([i['symbol'] for i in ranking['items']],
+                         ['005930.KS', '196170.KQ', '035420.KS', '352820.KS', '000660.KS'])
+
+    def test_section_seven_all_duplicates_is_single_summary_line(self):
+        rows = [make_row(f'{i:06d}.KS', f'종목{i}', 90.0 - i,
+                         decision='insufficient_expected_reward') for i in range(10)]
+        report = make_report(rows)
+        ranking = build_discovery_ranking(report, 'KR', previous_session='2026-11-18')
+        decision = [f'• 종목{i} ({i:06d})' for i in range(10)]
+        text = ordered_report(None, [], 'KR', decision=decision, concise_gaps=True,
+                              discovery=ranking)
+        expected = '⑦ 상승 후보 TOP 10 · 발굴: 신규 추가 없음 (상위 10건 모두 위 매수·관찰에 포함)'
+        self.assertIn(expected, text)
+        self.assertEqual(text.count('⑦'), 1)
+        self.assertNotIn(SECTION_HEADING, text)
+        for i in range(10):
+            self.assertNotIn(f'{i + 1}. 종목{i} ({i:06d}.KS)', text)
+        # JSON에는 여전히 10건 전체가 남고, 상세 제외 사유는 없다.
+        self.assertEqual(len(ranking['items']), 10)
+        self.assertTrue(all('buy_blocked' in item for item in ranking['items']))
+        self.assertTrue(all('exclusion_reason' not in item for item in ranking['items']))
+
+    def test_shown_codes_normalizes_parenthesized_symbols(self):
+        codes = shown_codes(['• 삼성전자 (005930)', '• 알테오젠 (196170.KQ)',
+                             '  진입 상한 70,000원', '• NVIDIA (NVDA) · 관찰', None])
+        self.assertEqual(codes, {'005930', '196170', 'NVDA'})
+        self.assertEqual(format_section({'items': []}), [])
 
     def test_long_discovery_message_stays_within_telegram_split_limit(self):
         rows = []
