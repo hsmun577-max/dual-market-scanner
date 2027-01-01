@@ -468,6 +468,14 @@ def evaluate_preopen(report, previous_session, at=None, market=None, target_sess
                                          for name,track in rebound_track.CONFIG.items()}),
                     exit_policy=policy_snapshot()),
         live_execution_confirmed=False)
+    # 발굴 TOP 10(읽기 전용 요약). 실패해도 매수 판정·장전 발송은 그대로 진행한다.
+    try:
+        import discovery_rank
+        discovery_rank.attach(report, market=market,
+            previous_session=(_expected_session(previous_session, market)
+                              if market else previous_session), at=at)
+    except Exception as exc:
+        print('Discovery ranking unavailable: '+type(exc).__name__, flush=True)
     return report['buy_evaluation']
 
 

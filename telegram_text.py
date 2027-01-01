@@ -182,12 +182,15 @@ def majority_rising(row):
 
 
 def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None,
-                   previous_session=None, concise_gaps=False, theme_window=None, venue=None):
+                   previous_session=None, concise_gaps=False, theme_window=None, venue=None, discovery=None):
     """One fixed summary order. Past-close data never appears as today's strength.
 
     메시지 맨 첫 줄은 시장 배지다(🇰🇷 국장 / 🇺🇸 미국장, 거래소를 알면 뒤에 붙인다).
     종목 코드만으로는 국장·미국장이 구분되지 않아, 어느 시장의 알림인지 첫 줄에서
     보이게 한다(2026-12-31).
+
+    `discovery`는 발굴 전용 TOP 10(읽기 전용, 매수 신호 아님)이다. 주어질 때만 맨 뒤에
+    `⑦ 상승 후보 TOP 10 · 발굴 (매수 신호 아님)` 섹션을 붙이고 ④ 매수 신호와 섞지 않는다.
     """
     from market_labels import header as market_header
     from theme_sectors import format_theme_block, format_early_theme_lines
@@ -282,6 +285,10 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
     def clean(lines, *, dedupe=True):
         valid = [x for x in lines if isinstance(x, str) and x.strip()]
         return list(dict.fromkeys(valid)) if dedupe else valid
+    discovery_body = []
+    if discovery:
+        from discovery_rank import SECTION_HEADING, format_lines as discovery_lines
+        discovery_body = clean(discovery_lines(discovery))
     if concise_gaps:
         sections = (
             ("① 자산 흐름·유리한 방향", [*(["투자에 유리한 자산", *asset] if asset else []),
@@ -292,6 +299,7 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
             ("④ 매수 신호", decision),
             ("⑤ 관찰 대상", observation),
             ("⑥ 보유/매도 종목 · 스캐너 추적", positions),
+            *([(SECTION_HEADING, discovery_body)] if discovery_body else []),
         )
         # Two symbols can legitimately share an identical price/date detail line.
         alerts = [line for line in positions if isinstance(line, str) and line.startswith("🚨")]
@@ -312,5 +320,6 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
         ("④ 매수 신호",decision,"확정 신호 없음"),
         ("⑤ 관찰 대상",observation,"표시할 관찰 대상 없음"),
         ("⑥ 보유/매도 종목 · 스캐너 추적",positions,"저장된 추적 상태 미확인 · 실제 체결 아님"),
+        *([(SECTION_HEADING, discovery_body, "")] if discovery_body else []),
     ))
     return f"{chr(10).join(market_header(market, venue))}\n\n{body}"
