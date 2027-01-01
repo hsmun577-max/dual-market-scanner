@@ -78,24 +78,43 @@ def parse_history(payload, session, date_field, fields):
         columns=["Open", "High", "Low", "Close", "Volume"]).sort_index(), "restored"
 
 
-def choose(stale, failed, expected, *, limit=LIMIT):
-    """Use prior liquidity only to order a bounded repair, not to prove eligibility."""
-    eligible = sorted(stale, key=lambda r: (-(r["indicators"].get("average_turnover_20d") or 0), r["symbol"]))
-    priority = [r["symbol"] for r in eligible[:limit * 3 // 4]]
+def choose(stale, failed, expected, *, limit=LIMIT, prior=None, deferred=()):
+    """Use prior liquidity to prioritize any gap, including a completely missing frame."""
     from daily_price_retry import choose as rotate
-    reserve = rotate([r["symbol"] for r in eligible if r["symbol"] not in priority],
-                     failed, expected, limit=limit-len(priority))
+    # A dated archive with verified index context can already fill these gaps.
+    # Recheck those names only if the independent-source request budget has spare space.
+    deferred = set(deferred)
+    if deferred:
+        front = choose([r for r in stale if r["symbol"] not in deferred],
+                       [s for s in failed if s not in deferred], expected, limit=limit, prior=prior)
+        if len(front) == limit:
+            return front
+        return front + choose([r for r in stale if r["symbol"] in deferred],
+                              [s for s in failed if s in deferred], expected,
+                              limit=limit-len(front), prior=prior)
+    scores = {r["symbol"]: r["indicators"].get("average_turnover_20d") or 0 for r in stale}
+    gaps = set(scores) | set(failed)
+    scores.update({s: v for s, v in (prior or {}).items() if s in gaps})
+    eligible = sorted(scores, key=lambda s: (-scores[s], s))
+    priority = eligible[:limit * 3 // 4]
+    reserve = rotate([r["symbol"] for r in stale if r["symbol"] not in priority],
+                     [s for s in failed if s not in priority], expected, limit=limit-len(priority))
     return list(dict.fromkeys([*priority, *reserve]))
 
 
 def recover(stale, failed, routes, session, *, load_client=_client, read=history,
-            clock=monotonic, budget=BUDGET):
+            clock=monotonic, budget=BUDGET, prior=None, deferred=()):
     gaps = {r["symbol"] for r in stale} | set(failed)
     targets = choose([r for r in stale if r["symbol"] in routes],
-                     [c for c in failed if c in routes], session)
+                     [c for c in failed if c in routes], session, prior=prior, deferred=deferred)
     report = dict(target_session=session.isoformat(), gaps=len(gaps),
                   no_verified_venue=len(gaps - routes.keys()), queued=len(targets),
-                  attempted=0, restored=0, outcomes={})
+                  attempted=0, restored=0, outcomes={},
+                  prior_liquid_gaps=len(gaps & (prior or {}).keys()),
+                  prior_liquid_queued=len(set(targets) & (prior or {}).keys()),
+                  not_queued=len(gaps)-len(targets),
+                  usable_archive_gaps=len(gaps & set(deferred)),
+                  usable_archive_queued=len(set(targets) & set(deferred)))
     if not targets:
         return {}, report
     deadline = clock() + budget
@@ -121,7 +140,8 @@ def recover(stale, failed, routes, session, *, load_client=_client, read=history
             if frame is not None:
                 frames[symbol] = frame
     report.update(status="sampled", attempted=sum(outcomes.values())-outcomes["budget_not_attempted"],
-                  restored=len(frames), outcomes=dict(outcomes))
+                  restored=len(frames), outcomes=dict(outcomes),
+                  prior_liquid_restored=len(frames.keys() & (prior or {}).keys()))
     return frames, report
 
 

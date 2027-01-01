@@ -384,6 +384,7 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
     failed_symbols = [row["symbol"] for row in errors]
     replacement = {}
     audit = {}
+    prior = {}
     if market in ("KR", "US") and (stale or failed_symbols):
         from kis_daily_recovery import recover
         routes = US_DAILY_ROUTES if market == "US" else {
@@ -391,7 +392,16 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
             if code.endswith((".KS", ".KQ")) and code.split(".")[0].isdigit()
             and len(code.split(".")[0]) == 6
         }
-        frames, audit = recover([ranked[c] for c in stale], failed_symbols, routes, expected)
+        from same_session_screen import load as saved_screens, recover as recover_screens, prior_liquidity
+        archives = list(saved_screens())
+        if market == "US":
+            prior = prior_liquidity(archives, market, expected.isoformat(), selection_now,
+                                    set(stale) | set(failed_symbols))
+        archived = recover_screens(archives, market, expected.isoformat(),
+                                   datetime.now(timezone.utc), set(stale) | set(failed_symbols))
+        deferred = {code for code, row in archived.items() if not row.get("screen_context_unverified")} if market == "US" else ()
+        frames, audit = recover([ranked[c] for c in stale], failed_symbols, routes, expected,
+                                prior=prior, deferred=deferred)
         if frames:
             found, _ = scan_market(market, list(frames), benchmark, names=names, prices=frames,
                                    inverse_prices=inverse_prices, selection_now=selection_now)
@@ -401,9 +411,7 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
                     replacement[row["symbol"]] = row
         audit["accepted_into_screen"] = len(replacement)
         print(f"{market} KIS completed daily recovery: {audit}", flush=True)
-        from same_session_screen import load as saved_screens, recover as recover_screens
-        archived = recover_screens(saved_screens(), market, expected.isoformat(),
-                                   datetime.now(timezone.utc), (set(stale)|set(failed_symbols))-replacement.keys())
+        archived = {code: row for code, row in archived.items() if code not in replacement}
         for code, row in archived.items():
             # Never carry over news, scores, trade plans, or a stale risk decision.
             row["name"] = names.get(code) or row.get("name")
@@ -414,7 +422,7 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
         audit["same_session_screen_context_unverified"] = sum(bool(row.get("screen_context_unverified"))
                                                                for row in archived.values())
     selected = daily_price_retry.choose([c for c in stale if c not in replacement],
-                                        [c for c in failed_symbols if c not in replacement], expected)
+                                        [c for c in failed_symbols if c not in replacement], expected, prior=prior)
     if selected:
         recovered_prices = daily_price_retry.batch(selected, market)
         found, _ = scan_market(market, list(recovered_prices), benchmark, names=names,
@@ -428,9 +436,14 @@ def scan_batches(market, names, benchmark, inverse_prices=None, *, recovery_audi
             row["price_source"] = "yahoo_chart_retry"
             replacement[symbol] = row
             restored += 1
-        audit["yahoo_retry"] = dict(attempted=len(selected), restored=restored)
+        audit["yahoo_retry"] = dict(attempted=len(selected), restored=restored,
+                                    prior_liquid_attempted=len(set(selected) & prior.keys()))
         print(f"{market} missing/stale day-bar retry: attempted={len(selected)} "
               f"restored_on_expected_session={restored} target={expected}", flush=True)
+    if audit:
+        remaining = (set(stale) | set(failed_symbols)) - replacement.keys()
+        audit["remaining_gaps"] = len(remaining)
+        audit["remaining_prior_liquid_gaps"] = len(remaining & prior.keys())
     if replacement:
         results = [replacement.get(row["symbol"], row) for row in results]
         results.extend(row for symbol, row in replacement.items() if symbol not in ranked)
