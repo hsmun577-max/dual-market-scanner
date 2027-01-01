@@ -119,24 +119,29 @@ def subscriptions(rows, events=(), limit=STREAM_SYMBOLS):
     return chosen
 
 
-def fetch(app_key, app_secret, at, *, request_session=requests):
+def fetch(app_key, app_secret, at, *, request_session=requests, access_headers=None):
     data, coverage = [], {}
     for exchange in EXCHANGES:
         coverage[exchange] = dict(pages=0, gaps=0)
-    try:
-        auth = request_session.post(BASE + '/oauth2/tokenP', timeout=(2, 4), json={
-            'grant_type': 'client_credentials', 'appkey': app_key, 'appsecret': app_secret})
-        auth.raise_for_status()
-        token = auth.json()['access_token']
-    except (requests.RequestException, KeyError, ValueError, TypeError):
-        return [], dict(target=LIMIT, scanned=0, venues=coverage, status='auth_unavailable',
-                        requested_at=at.isoformat(), rows=[])
+    if access_headers is None:
+        try:
+            auth = request_session.post(BASE + '/oauth2/tokenP', timeout=(2, 4), json={
+                'grant_type': 'client_credentials', 'appkey': app_key, 'appsecret': app_secret})
+            auth.raise_for_status()
+            token = auth.json()['access_token']
+        except (requests.RequestException, KeyError, ValueError, TypeError):
+            return [], dict(target=LIMIT, scanned=0, venues=coverage, status='auth_unavailable',
+                            requested_at=at.isoformat(), rows=[])
+        headers = {'authorization': 'Bearer ' + token, 'appkey': app_key,
+                   'appsecret': app_secret, 'custtype': 'P'}
+    else:
+        # A recurring ranking read reuses the existing KIS REST client/token.
+        headers = dict(access_headers)
     deadline = monotonic() + 36
-    headers = {'authorization': 'Bearer ' + token, 'appkey': app_key,
-               'appsecret': app_secret, 'custtype': 'P'}
     # All exchanges get their first screen before any continuation pages.
     pending = [(venue, kind, path, tr, config, '') for kind, path, tr, config in ENDPOINTS
                for venue in EXCHANGES]
+    limited = False
     for venue, kind, path, tr, config, continuation in pending:
         if monotonic() >= deadline:
             coverage[venue]['gaps'] += 1
@@ -146,8 +151,16 @@ def fetch(app_key, app_secret, at, *, request_session=requests):
             res = request_session.get(BASE + '/uapi/overseas-stock/v1/ranking/' + path,
                                       headers={**headers, 'tr_id': tr, 'tr_cont': continuation},
                                       params=query, timeout=(2, 3))
+            if access_headers is not None and getattr(res,"status_code",None)==429:
+                coverage[venue]['gaps'] += 1
+                limited = True
+                break
             res.raise_for_status()
             body = res.json()
+            if access_headers is not None and body.get("msg_cd")=="EGW00201":
+                coverage[venue]['gaps'] += 1
+                limited = True
+                break
             if body.get('rt_cd') != '0' or not isinstance(body.get('output2'), list):
                 raise ValueError('ranking not verified')
             coverage[venue]['pages'] += 1
@@ -162,6 +175,6 @@ def fetch(app_key, app_secret, at, *, request_session=requests):
     for venue, counts in coverage.items():
         counts['selected'] = covered[venue]
     return rows, dict(target=LIMIT, scanned=len(rows), venues=coverage,
-                      status='observed' if rows else 'no_usable_rank',
+                      status='rate_limited' if limited else ('observed' if rows else 'no_usable_rank'),
                       requested_at=at.isoformat(), completed_at=datetime.now(at.tzinfo).isoformat(),
                       rows=[asdict(row) for row in rows])

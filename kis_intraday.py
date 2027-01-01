@@ -2394,7 +2394,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                   reconnect_attempts=4, on_exit=None, decision_diagnostics=False, theme_observations=None,
                   trigger_reference=None, prebreak_hours=None, early_recoveries=None,
                   swing_pool=None, swing_alerts=False, swing_volume=None, retry_nxt=False, require_session_context=False,
-                  catalyst_volume=None, bearish_pool=None, volume_alert_pilot=False, phase_history=None):
+                  catalyst_volume=None, bearish_pool=None, volume_alert_pilot=False, phase_history=None,
+                  us_rotation=None):
     """Collect the opening bars, publish the decision once, then watch the sell rule.
 
     A dropped feed no longer ends the run. The session is re-opened with the bars already
@@ -2964,6 +2965,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                         await socket.pong(raw.encode("utf-8"))
                         return
                     pair = (header.get("tr_id"), header.get("tr_key"))
+                    if us_rotation is not None and us_rotation.ack(status, received):
+                        return
                     if pair in pending:
                         pending.remove(pair)
                         if late_subscription(status.get("body", {}).get("rt_cd"), received,
@@ -2971,6 +2974,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                             rejected.add(pair[1])
                     return
                 for item in parse_records(raw, feeds, received):
+                    if us_rotation is not None and us_rotation.observe(item, received):
+                        continue
                     symbol = item["symbol"]
                     if market == "US" and not symbol.startswith(("DNAS", "DNYS", "DAMS")):
                         matches = [key for key in bars if key[4:] == symbol]
@@ -3030,6 +3035,14 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                         and received >= flags["next_refresh"] and flags["refresh_task"] is None):
                     flags["refresh_task"] = asyncio.create_task(asyncio.to_thread(refresh_context))
                     flags["next_refresh"] = received + timedelta(minutes=5)
+                if us_rotation is not None:
+                    # Never compete with the quote/bar rescue around the primary decision.
+                    # All original subscriptions, entry and exit state stay independent.
+                    safe = (not pending and not rejected and received >= opens
+                            and received < flags["deadline"]-timedelta(seconds=90)
+                            and (received < closes-timedelta(minutes=2)
+                                 or (flags["evaluated"] and received >= closes+timedelta(minutes=2))))
+                    await us_rotation.tick(socket,approval,received,allow=safe)
                 seconds_left = (flags["deadline"] - received).total_seconds()
                 if seconds_left <= 0:
                     if flags["evaluated"]:
@@ -3059,7 +3072,7 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
                     flags["deadline"] = closes + timedelta(minutes=followup_minutes, seconds=30)
                     continue
                 try:
-                    raw = await asyncio.wait_for(socket.recv(decode=True), min(seconds_left, 60))
+                    raw = await asyncio.wait_for(socket.recv(decode=True), min(seconds_left, 2 if us_rotation else 60))
                 except TimeoutError:
                     continue
                 await consume(raw, datetime.now(KST))
@@ -3140,6 +3153,8 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             break
         except (WebSocketException, OSError, TimeoutError, asyncio.IncompleteReadError, json.JSONDecodeError) as exc:
             attempts += 1
+            if us_rotation is not None and not us_rotation.frozen:
+                us_rotation.freeze("primary_socket_reconnected")
             if not flags["evaluated"] and datetime.now(KST) >= opens:
                 incomplete_tape.update(symbols)
             if attempts > reconnect_attempts or datetime.now(KST) >= closes + timedelta(minutes=2):
@@ -3148,6 +3163,12 @@ async def collect(approval, market, symbols, opens, on_signal, samples_path, evi
             print(f"{market} 실시간 연결 끊김 ({type(exc).__name__}) · 재연결 {attempts}/{reconnect_attempts}", flush=True)
             await asyncio.sleep(RECONNECT_BACKOFF_SECONDS[min(attempts - 1, len(RECONNECT_BACKOFF_SECONDS) - 1)])
 
+    if us_rotation is not None:
+        report = us_rotation.finish()
+        samples_path.with_name(f"{samples_path.stem}-rotation-replay.json").write_text(
+            json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+        print("US_ROTATION="+json.dumps({k:v for k,v in report.items()
+                                        if k not in {"rounds","observations"}},ensure_ascii=False),flush=True)
     if bearish_task is not None and not bearish_task.done():
         bearish_task.cancel()
     if swing_task is not None and not swing_task.done():
@@ -4669,11 +4690,31 @@ def main():
                                                    companies.get(code) or {}, previous_session.isoformat())]
                 if phase_symbols:
                     start_phase_history(market, phase_symbols, opens, calendar, phase_history)
+            us_rotation = None
+            if overseas:
+                from us_live_rotation import Rotation, phase
+                from rest_fallback import _client, overseas_quote
+                rotation_client = {}
+                def rotation_rest_client():
+                    if "client" not in rotation_client:
+                        rotation_client["client"] = _client()
+                    return rotation_client["client"]
+                def refresh_us_rank(at):
+                    return us_market_watch.fetch(app_key,app_secret,at,
+                        access_headers=rotation_rest_client().headers)
+                def rotation_book(code):
+                    return overseas_quote(rotation_rest_client(),code[4:],code[1:4],timeout=2)
+                # The initial US-open ranking is usually still premarket. Do not compare it
+                # to regular-session turnover or imply an acceleration across those phases.
+                rank_time = datetime.fromisoformat(us_discovery["completed_at"]) if us_discovery.get("completed_at") else None
+                previous_ranks = us_ranked if rank_time and phase(rank_time)==phase(opens) else []
+                us_rotation = Rotation(symbols,previous_ranks,opens,fetch=refresh_us_rank,
+                    book=rotation_book,clock=lambda:datetime.now(local_zone),window=market)
             asyncio.run(collect(approval, "US" if overseas else market, symbols, opens, publish, Path(f"{market}.jsonl"), evidence, resistance=resistance, refresh_context=refresh_companies, companies=companies, sector_snapshot=sector_snapshot, volume_baseline=baseline, on_exit=publish_exit, decision_diagnostics=True, followup_minutes=0 if args.requested_now else 30, theme_observations=theme_observations,
                                 prebreak_hours=prebreak_hours, early_recoveries=early_recoveries,
                                 swing_pool=swing_pool, swing_alerts=args.swing_research=="alerts", swing_volume=swing_volume,
                                 catalyst_volume=catalyst_volume, bearish_pool=bearish_pool, require_session_context=True,
-                                volume_alert_pilot=pilot_enabled, phase_history=phase_history,
+                                volume_alert_pilot=pilot_enabled, phase_history=phase_history, us_rotation=us_rotation,
                                 retry_nxt=args.nxt_retry, trigger_reference=(trigger_watch.reference_rows(
                                     Path("opening-scan/latest.json"), previous_session.isoformat(), symbols)
                                     if market == "KRX" else None)))
