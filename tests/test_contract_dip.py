@@ -194,3 +194,39 @@ def test_summary_compares_hits_and_misses():
     text = "\n".join(cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date()))
     assert "20일 상승률(%): 맞음 9.00 · 틀림 1.50" in text
     assert "시장 약세일(지수 20일선 아래) 후보 1건" in text and "표본이 적어요" in text
+
+
+def _bigcap_panel(drop=0.08, frgn=1e9):
+    rows = []
+    dates = list(pd.bdate_range("2026-11-02", periods=30))
+    for k in range(5):
+        code, price = f"00000{k}", 10000.0
+        for i, d in enumerate(dates):
+            if k == 0 and i >= len(dates) - 5:
+                price *= (1 - drop) ** (1 / 5)
+            rows.append(dict(date=d, code=code, name=f"종목{k}", mkt="STK", open=price, high=price * 1.01,
+                             low=price * 0.99, close=price, value=6e9, cap=1e12 if k == 0 else 1e11 * (k + 1),
+                             inst=0.0, frgn=frgn if k == 0 else 0.0))
+    return pd.DataFrame(rows)
+
+
+def test_weak_market_large_cap_rule_is_recorded_only(monkeypatch):
+    P = _bigcap_panel()
+    day = P.date.max().date()
+    assert [w["code"] for w in cd.weak_bigcap(P, day, {"STK": False})] == ["000000"]
+    assert cd.weak_bigcap(P, day, {"STK": True}) == []                 # index above its 20-day average
+    assert cd.weak_bigcap(P, day, {}) == []                            # index unreadable
+    assert cd.weak_bigcap(_bigcap_panel(drop=0.03), day, {"STK": False}) == []   # fell too little
+    assert cd.weak_bigcap(_bigcap_panel(frgn=-1e9), day, {"STK": False}) == []   # foreigners sold
+    monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
+    monkeypatch.setattr(ap, "previous_sessions", lambda end, n: [day])
+    monkeypatch.setattr(ap, "ends_week", lambda d: False)
+    monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [])
+    sent = []
+    now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
+    state = {"trades": [], "days": {}}
+    cd.run(now, P, state, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=False))
+    cd.run(now, P, state, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=False))
+    assert sent == [] and len(state["watch"]) == 1 and state["watch"][0]["alerted"] is False
+    text = "\n".join(cd.summary_lines(state, day))
+    assert "약세일 대형주 규칙(기록만)" in text and "기록 1건" in text
