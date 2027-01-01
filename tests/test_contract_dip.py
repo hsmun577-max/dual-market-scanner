@@ -1,9 +1,18 @@
+import pytest
 from datetime import datetime
 
 import pandas as pd
 
 import ai_premarket as ap
 import contract_dip as cd
+
+
+REAL_FILING_TEXT = cd.filing_text
+
+
+@pytest.fixture(autouse=True)
+def _no_dart_viewer(monkeypatch):
+    monkeypatch.setattr(cd, "filing_text", lambda rcp, get=None: "")
 
 
 def _panel(last_chg=0.03, value=6e9, days=30, code="000001", name="종목A", tail=None):
@@ -230,3 +239,58 @@ def test_weak_market_large_cap_rule_is_recorded_only(monkeypatch):
     assert sent == [] and len(state["watch"]) == 1 and state["watch"][0]["alerted"] is False
     text = "\n".join(cd.summary_lines(state, day))
     assert "약세일 대형주 규칙(기록만)" in text and "기록 1건" in text
+
+
+SMALL_FORM = ("단일판매ㆍ공급계약체결 1. 판매ㆍ공급계약 내용 반도체 검사장비 2. 계약내역 조건부 계약여부 미해당 확정 계약금액 "
+              "162,150,000,000 조건부 계약금액 - 계약금액 총액(원) 162,150,000,000 최근 매출액(원) 272,629,978,227 "
+              "매출액 대비(%) 59.48 3. 계약상대방 삼성전자(주) - 최근 매출액(원) 333,605,938,000,000 - 주요사업 반도체")
+LARGE_FORM = ("단일판매ㆍ공급계약 체결 자회사인 에이치디현대삼호(주) 의 주요경영사항신고 1. 판매ㆍ공급계약 구분 공사수주 - "
+              "체결계약명 VLAC 3척 2. 계약내역 계약금액(원) 545,600,000,000 최근매출액(원) 8,071,400,000,000 "
+              "매출액대비(%) 6.76 대규모법인여부 해당 3. 계약상대 유럽 소재 선주 - 회사와의 관계 -")
+
+
+def test_filing_size_is_read_from_both_layouts():
+    a, b = cd.parse_filing(SMALL_FORM), cd.parse_filing(LARGE_FORM)
+    assert a["share"] == 59.48 and a["amount"] == 162150000000 and a["party"] == "삼성전자(주)" and a["what"] == "반도체 검사장비"
+    assert b["share"] == 6.76 and b["party"] == "유럽 소재 선주" and b["what"] == "VLAC 3척" and b["subsidiary"]
+    assert cd.parse_filing("")["share"] is None
+
+
+def test_viewer_text_is_read_in_two_steps():
+    class R:
+        def __init__(self, text):
+            self.text, self.content = text, text.encode("cp949")
+    calls = []
+
+    def get(url, params=None, **k):
+        calls.append(url)
+        if url.endswith("main.do"):
+            return R('viewDoc("20260826000123", "9999", "0", "0", "0", "HTML", "")')
+        return R("<style>.x{}</style><td>" + SMALL_FORM + "</td>")
+    assert "매출액 대비(%) 59.48" in REAL_FILING_TEXT("20260826000123", get=get) and len(calls) == 2
+
+
+def test_big_contracts_come_first_and_ai_score_is_recorded_not_shown(monkeypatch):
+    texts = {"a": SMALL_FORM, "b": LARGE_FORM, "c": ""}
+    monkeypatch.setattr(cd, "filing_text", lambda rcp, get=None: texts[rcp])
+    judge = lambda model, system, content, schema: {"scores": [{"code": "a", "score": 5, "reason": "매출 대비 큰 계약"},
+                                                             {"code": "b", "score": 9, "reason": "범위 밖"}]}
+    rows = [dict(code=c, rcp=c, chg=2.0) for c in ("c", "b", "a")]
+    cd.read_filings(rows, judge=judge)
+    assert [r["code"] for r in rows] == ["a", "b", "c"]
+    assert rows[0]["ai_score"] == 5 and "ai_score" not in rows[1]
+    for r in rows:
+        r.update(name=r["code"], close=10000.0, limit=9700.0, title="단일판매ㆍ공급계약체결", index_ok=True)
+    text = "\n".join(cd.alert_lines(datetime(2027, 1, 4).date(), rows, datetime(2027, 1, 4, 17)))
+    assert "매출의 59.5%" in text and text.count("✅ 계약 규모가 매출의 10% 이상") == 1
+    assert "공시 본문을 못 읽었어요" in text and "5점" not in text and "매출 대비 큰 계약" not in text
+
+
+def test_summary_splits_by_contract_size_and_ai_score():
+    def rec(code, hit, share, ai):
+        return dict(code=code, name=code, signal_date="2026-12-21", limit=1.0, status="미체결", hit10=hit,
+                    close5=1.0, max5=1.0, chg=3.0, share=share, ai_score=ai, index_ok=True)
+    trades = [rec("a", True, 20.0, 4), rec("b", False, 3.0, 2), rec("c", False, 12.0, 1)]
+    text = "\n".join(cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date()))
+    assert "계약 규모 매출 10% 이상 2건 +10% 닿음 50% · 나머지 1건 0%" in text
+    assert "AI 판단 3점 이상(기록만) 1건 +10% 닿음 100% · 나머지 2건 0%" in text
