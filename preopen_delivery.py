@@ -38,6 +38,24 @@ def attach_exit_watch(report, market, artifact_market=None):
         return []
 
 
+def record_scorecard(report, market, delivery, now=None):
+    """발송 성공 뒤 로컬 성적표 산출물(`scorecard-YYYY-MM-DD-<MARKET>.json`)만 남긴다.
+
+    실패는 print만 하고 None을 돌려준다 — 이미 확인된 발송 성공 상태를 망가뜨리지 않는다.
+    원격 브랜치 push는 여기서 하지 않는다(`pick_scorecard.SCORECARD_PUSH_DATA_BRANCH` opt-in).
+    """
+    if not isinstance(delivery,dict) or not delivery.get('sent'):
+        return None
+    try:
+        import pick_scorecard
+        captured=pick_scorecard.capture_local(report,market,now or datetime.now(timezone.utc))
+        print('SCORECARD='+json.dumps(captured,ensure_ascii=False),flush=True)
+        return captured
+    except Exception as exc:
+        print('Scorecard capture unavailable: '+type(exc).__name__,flush=True)
+        return None
+
+
 def skip_delivery(market, now, reason, window=None):
     snapshot = dict(window or {"market": market})
     snapshot.update(checked_at=now.isoformat(), sent=False, parts_sent=0,
@@ -285,6 +303,8 @@ def main():
         dump("kr-watch-handoff.json", report["kr_watch_handoff"])
     # Persist state after Telegram acknowledgement, not just before the send attempt.
     dump('preopen-analysis.json',report,indent=None)
+    # 사후 성적표용 픽 기록(로컬 산출물만). 실패해도 발송 성공 상태는 그대로 둔다.
+    record_scorecard(report,market,delivery)
     result=dict(**window,checked_at=datetime.now(timezone.utc).isoformat(),
                 sent=bool(delivery.get('sent')),parts_sent=delivery.get('parts_sent',0),
                 suppressed_by_gate=bool(delivery.get('suppressed_by_gate')),
