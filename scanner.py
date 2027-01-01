@@ -2214,7 +2214,8 @@ def brief_preopen_message(report, market=None, venue=None):
                   decision=today_buy.mark_lines(lines,entries), observation=observations,
                   positions=exit_lines,session=session,
                   previous_session=evaluation.get("previous_session"), concise_gaps=True,
-                  theme_window="premarket", venue=venue)
+                  theme_window="premarket", venue=venue,
+                  discovery=(report.get("discovery_ranking") or {}).get(market) if market else None)
 
 
 

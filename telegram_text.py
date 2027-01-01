@@ -182,12 +182,15 @@ def majority_rising(row):
 
 
 def ordered_report(regime, snapshots, market, *, decision, observation=(), positions=(), session=None, at=None,
-                   previous_session=None, concise_gaps=False, theme_window=None, venue=None):
+                   previous_session=None, concise_gaps=False, theme_window=None, venue=None, discovery=None):
     """One fixed summary order. Past-close data never appears as today's strength.
 
     메시지 맨 첫 줄은 시장 배지다(🇰🇷 국장 / 🇺🇸 미국장, 거래소를 알면 뒤에 붙인다).
     종목 코드만으로는 국장·미국장이 구분되지 않아, 어느 시장의 알림인지 첫 줄에서
     보이게 한다(2026-12-31).
+
+    `discovery`는 발굴 전용 TOP 10(읽기 전용, 매수 신호 아님)이다. 주어질 때만 맨 뒤에
+    `⑦ 상승 후보 TOP 10 · 발굴 (매수 신호 아님)` 섹션을 붙이고 ④ 매수 신호와 섞지 않는다.
     """
     from market_labels import header as market_header
     from theme_sectors import format_theme_block, format_early_theme_lines
@@ -282,27 +285,41 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
     def clean(lines, *, dedupe=True):
         valid = [x for x in lines if isinstance(x, str) and x.strip()]
         return list(dict.fromkeys(valid)) if dedupe else valid
+    discovery_block = []
+    if discovery:
+        from discovery_rank import format_section, shown_codes
+        # ④·⑤·⑥에 실제로 표시되는 줄의 종목 코드를 모아 ⑦에서 반복하지 않는다.
+        shown = shown_codes([*(decision or ()), *(observation or ()), *(positions or ())])
+        discovery_block = clean(format_section(discovery, shown=shown))
+
+    def block_text(head, lines, fallback):
+        cleaned = clean(lines, dedupe=lines is not positions) or ([fallback] if fallback else [])
+        if not cleaned:
+            return None
+        return "\n".join(cleaned) if head is None else "\n".join([head, *cleaned])
+
     if concise_gaps:
         sections = (
             ("① 자산 흐름·유리한 방향", [*(["투자에 유리한 자산", *asset] if asset else []),
-                                         *(["시황 분석", *market_notes] if market_notes else [])]),
-            (("② 오늘 강세 테마" if current else "② 직전 정규장 강세 테마"), current or previous),
-            ("② 프리장 강세테마", premarket),
-            ("③ 차기 강세 테마 예측", future),
-            ("④ 매수 신호", decision),
-            ("⑤ 관찰 대상", observation),
-            ("⑥ 보유/매도 종목 · 스캐너 추적", positions),
+                                         *(["시황 분석", *market_notes] if market_notes else [])], ""),
+            (("② 오늘 강세 테마" if current else "② 직전 정규장 강세 테마"), current or previous, ""),
+            ("② 프리장 강세테마", premarket, ""),
+            ("③ 차기 강세 테마 예측", future, ""),
+            ("④ 매수 신호", decision, ""),
+            ("⑤ 관찰 대상", observation, ""),
+            ("⑥ 보유/매도 종목 · 스캐너 추적", positions, ""),
+            *([(None, discovery_block, "")] if discovery_block else []),
         )
         # Two symbols can legitimately share an identical price/date detail line.
         alerts = [line for line in positions if isinstance(line, str) and line.startswith("🚨")]
         if alerts:
             # A registered holding at its stop must not wait at the bottom of a long message.
-            sections = (("🚨 보유 종목 매도 검토", alerts), *sections)
-        blocks = [(label, clean(body, dedupe=body is not positions)) for label, body in sections]
-        body = "\n\n".join("\n".join([label, *body]) for label, body in blocks if body)
+            sections = (("🚨 보유 종목 매도 검토", alerts, ""), *sections)
+        parts = [block_text(label, lines, fallback) for label, lines, fallback in sections]
+        body = "\n\n".join(part for part in parts if part)
         head = "\n".join(market_header(market, venue))
         return f"{head}\n\n{body}" if body else head
-    body = "\n\n".join("\n".join([head,*(clean(body) or [fallback])]) for head,body,fallback in (
+    parts = [block_text(head_text, lines, fallback) for head_text, lines, fallback in (
         ("① 자산 흐름·유리한 방향",["투자에 유리한 자산",*(asset or ["자산 시세 미확인"]),
           "시황 분석",*(market_notes or ["시황 자료 미확인"])],"자산 시세 미확인"),
         *([("② 오늘 강세 테마",current,"당일 기준 강세 자료 미확인")] if current or (
@@ -312,5 +329,7 @@ def ordered_report(regime, snapshots, market, *, decision, observation=(), posit
         ("④ 매수 신호",decision,"확정 신호 없음"),
         ("⑤ 관찰 대상",observation,"표시할 관찰 대상 없음"),
         ("⑥ 보유/매도 종목 · 스캐너 추적",positions,"저장된 추적 상태 미확인 · 실제 체결 아님"),
-    ))
+        *([(None, discovery_block, "")] if discovery_block else []),
+    )]
+    body = "\n\n".join(part for part in parts if part)
     return f"{chr(10).join(market_header(market, venue))}\n\n{body}"
