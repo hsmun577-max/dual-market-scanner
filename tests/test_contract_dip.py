@@ -103,15 +103,16 @@ def test_run_sends_each_candidate_once_and_records_without_alerts(monkeypatch):
     send = lambda lines: sent.append(lines) or 1
     now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
     state = {"trades": [], "days": {}}
-    cd.run(now, P, state, "k", send=send)
-    cd.run(now, P, state, "k", send=send)
+    up = lambda sym: _index(day)
+    cd.run(now, P, state, "k", send=send, index_loader=up)
+    cd.run(now, P, state, "k", send=send, index_loader=up)
     assert len(sent) == 1 and len(state["trades"]) == 1
     text = "\n".join(sent[0])
     assert "[시험 규칙]" in text and "자동 주문은 없어요" in text and "-3% 손절" in text and "약한 근거" in text
     assert state["days"][day.isoformat()]["final"] is False        # read again after 20:00
 
     quiet = {"trades": [], "days": {}}
-    cd.run(now, P, quiet, "k", send=send, alerts=False)
+    cd.run(now, P, quiet, "k", send=send, alerts=False, index_loader=up)
     assert len(sent) == 1 and quiet["trades"][0]["alerted"] is False
 
 
@@ -124,7 +125,8 @@ def test_failed_send_is_not_recorded(monkeypatch):
     monkeypatch.setattr(cd, "valid_sessions", lambda d: [])
     monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [_filing()])
     state = {"trades": [], "days": {}}
-    cd.run(datetime(day.year, day.month, day.day, 21, 0, tzinfo=ap.KST), P, state, "k", send=lambda lines: 0)
+    cd.run(datetime(day.year, day.month, day.day, 21, 0, tzinfo=ap.KST), P, state, "k", send=lambda lines: 0,
+           index_loader=lambda sym: _index(day))
     assert state["trades"] == [] and day.isoformat() not in state["days"]
 
 
@@ -136,3 +138,57 @@ def test_weekly_summary_reports_hit_rate():
     lines = cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date())
     text = "\n".join(lines)
     assert "+10% 닿음 50%" in text and "오른 채 끝남 50%" in text and "손절 1건" in text
+
+
+def _index(day, above=True):
+    dates = pd.bdate_range(end=pd.Timestamp(day), periods=25)
+    values = [100.0] * 24 + [110.0 if above else 90.0]
+    return pd.Series(values, index=pd.to_datetime(dates.date))
+
+
+def test_weak_market_candidate_is_recorded_but_not_sent(monkeypatch):
+    P = _panel(last_chg=0.03)
+    day = P.date.max().date()
+    monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
+    monkeypatch.setattr(ap, "previous_sessions", lambda end, n: [day])
+    monkeypatch.setattr(ap, "ends_week", lambda d: False)
+    monkeypatch.setattr(cd, "valid_sessions", lambda d: [])
+    monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [_filing()])
+    sent = []
+    now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
+    state = {"trades": [], "days": {}}
+    cd.run(now, P, state, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=False))
+    assert sent == [] and state["trades"][0]["index_ok"] is False and state["trades"][0]["alerted"] is False
+    state2 = {"trades": [], "days": {}}
+    cd.run(now, P, state2, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=True))
+    assert len(sent) == 1 and state2["trades"][0]["index_ok"] is True
+
+
+def test_unreadable_index_still_sends_with_a_note(monkeypatch):
+    P = _panel(last_chg=0.03)
+    day = P.date.max().date()
+    monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
+    monkeypatch.setattr(ap, "previous_sessions", lambda end, n: [day])
+    monkeypatch.setattr(ap, "ends_week", lambda d: False)
+    monkeypatch.setattr(cd, "valid_sessions", lambda d: [])
+    monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [_filing()])
+
+    def broken(symbol):
+        raise RuntimeError("down")
+    sent = []
+    now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
+    state = {"trades": [], "days": {}}
+    cd.run(now, P, state, "k", send=lambda l: sent.append(l) or 1, index_loader=broken)
+    assert len(sent) == 1 and "지수 자료를 못 읽어서" in "\n".join(sent[0])
+    assert state["trades"][0]["index_ok"] is None
+
+
+def test_summary_compares_hits_and_misses():
+    def rec(code, hit, ret20, index_ok=True):
+        return dict(code=code, name=code, signal_date="2026-12-21", limit=1.0, status="미체결", hit10=hit,
+                    close5=1.0 if hit else -1.0, max5=11.0 if hit else 2.0, chg=3.0, volume_x=1.5,
+                    ret20=ret20, flow_share=1.0, index_ok=index_ok)
+    trades = [rec("a", True, 9.0), rec("b", False, 2.0), rec("c", False, 1.0, index_ok=False)]
+    text = "\n".join(cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date()))
+    assert "20일 상승률(%): 맞음 9.00 · 틀림 1.50" in text
+    assert "안 보낸 후보 1건" in text and "표본이 적어요" in text
