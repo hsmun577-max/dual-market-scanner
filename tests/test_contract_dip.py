@@ -270,7 +270,7 @@ def test_viewer_text_is_read_in_two_steps():
     assert "매출액 대비(%) 59.48" in REAL_FILING_TEXT("20260826000123", get=get) and len(calls) == 2
 
 
-def test_big_contracts_come_first_and_ai_score_is_recorded_not_shown(monkeypatch):
+def test_contract_size_decides_sending_but_is_not_shown(monkeypatch):
     texts = {"a": SMALL_FORM, "b": LARGE_FORM, "c": ""}
     monkeypatch.setattr(cd, "filing_text", lambda rcp, get=None: texts[rcp])
     judge = lambda model, system, content, schema: {"scores": [{"code": "a", "score": 5, "reason": "매출 대비 큰 계약"},
@@ -281,9 +281,25 @@ def test_big_contracts_come_first_and_ai_score_is_recorded_not_shown(monkeypatch
     assert rows[0]["ai_score"] == 5 and "ai_score" not in rows[1]
     for r in rows:
         r.update(name=r["code"], close=10000.0, limit=9700.0, title="단일판매ㆍ공급계약체결", index_ok=True)
-    text = "\n".join(cd.alert_lines(datetime(2027, 1, 4).date(), rows, datetime(2027, 1, 4, 17)))
-    assert "매출의 59.5%" in text and text.count("✅ 계약 규모가 매출의 10% 이상") == 1
-    assert "공시 본문을 못 읽었어요" in text and "5점" not in text and "매출 대비 큰 계약" not in text
+    text = "\n".join(cd.alert_lines(datetime(2027, 1, 4).date(), [rows[0], rows[2]], datetime(2027, 1, 4, 17)))
+    assert "59.5" not in text and "삼성전자" not in text and "✅" not in text and "5점" not in text
+    assert text.count("계약 금액 기준 없이 보냈어요") == 1
+
+    P = _panel(last_chg=0.03)
+    day = P.date.max().date()
+    monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
+    monkeypatch.setattr(ap, "previous_sessions", lambda end, n: [day])
+    monkeypatch.setattr(ap, "ends_week", lambda d: False)
+    monkeypatch.setattr(cd, "valid_sessions", lambda d: [])
+    now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
+    for text_, sent_expected in ((LARGE_FORM, 0), (SMALL_FORM, 1)):
+        monkeypatch.setattr(cd, "filing_text", lambda rcp, get=None, t=text_: t)
+        monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [_filing()])
+        sent, state = [], {"trades": [], "days": {}}
+        cd.run(now, P, state, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=True),
+               judge=lambda *a: None)
+        assert len(sent) == sent_expected and len(state["trades"]) == 1
+        assert state["trades"][0]["alerted"] is bool(sent_expected)
 
 
 def test_summary_splits_by_contract_size_and_ai_score():
@@ -292,5 +308,5 @@ def test_summary_splits_by_contract_size_and_ai_score():
                     close5=1.0, max5=1.0, chg=3.0, share=share, ai_score=ai, index_ok=True)
     trades = [rec("a", True, 20.0, 4), rec("b", False, 3.0, 2), rec("c", False, 12.0, 1)]
     text = "\n".join(cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date()))
-    assert "계약 규모 매출 10% 이상 2건 +10% 닿음 50% · 나머지 1건 0%" in text
+    assert "계약 금액 매출 10% 이상(보낸 후보) 2건 +10% 닿음 50% · 나머지 1건 0%" in text
     assert "AI 판단 3점 이상(기록만) 1건 +10% 닿음 100% · 나머지 2건 0%" in text

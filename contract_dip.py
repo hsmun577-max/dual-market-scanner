@@ -30,14 +30,16 @@ candidates to be sent too ("20일선아래여도 신호보내"), so they go out 
 with that lower past hit rate, and the weekly summary keeps the two groups apart. If the index
 cannot be read, the candidate is sent with a note that the market check was not possible.
 
-Filing content (2027-01-01 "ai가 예측 정확도를 높이도록해봐"): each candidate's filing is read for the
-contract size as a share of the company's recent sales. In 325 past candidates, a contract worth 10%
-or more of sales touched +10% within 5 sessions 44% of the time (28% below 10%) and closed higher 5
-sessions later 58% (43%); the split held in 11~3월 and 4~7월 and in 8 of 11 months, but the limit plan's
-average barely changed (+1.40% vs +1.24%). Candidates are listed largest share first with that mark.
-A Gemini free-tier judgment of how strong the filing is (1-5) is recorded but not shown: in a blind
-test on 48 filings after 2026-07 it split hits about as well as the sales share alone (43% vs 24%
-for 3+ against 2 or less), so the weekly summary checks it on real alerts before it is used.
+Filing content (2027-01-01 "ai가 예측 정확도를 높이도록해봐", then "알림에 규모필요없어 판단기준에
+반영하기만하면돼"): each candidate's filing is read for the contract size as a share of the company's
+recent sales, and only contracts worth 10% or more of sales are sent. In 325 past candidates those
+touched +10% within 5 sessions 44% of the time (28% below 10%) and closed higher 5 sessions later 58%
+(43%); the split held in 11~3월 and 4~7월 and in 8 of 11 months, but the limit plan's average barely
+changed (+1.40% vs +1.24%). Smaller contracts are recorded, not sent, so the weekly summary keeps
+checking the cut. When the filing cannot be read the candidate is sent with a note. The size itself
+is not shown in the alert. A Gemini free-tier judgment of how strong the filing is (1-5) is recorded
+but not shown or used: in a blind test on 48 filings after 2026-07 it split hits about as well as the
+sales share alone (43% vs 24% for 3+ against 2 or less), so the weekly summary checks it first.
 
 Record-only rule (2027-01-01, the user said yes to recording it without alerts): on a session when a
 stock's own index is below its 20-day average, a liquid stock in the top 20% by market cap that fell
@@ -73,12 +75,12 @@ TRAIL_GIVEBACK = .05
 CATCH_UP = 3               # recent sessions re-read for filings that came in after an earlier run
 CONTRACT = re.compile(r"단일판매[ㆍ·]?\s*공급계약\s*체결")
 EXCLUDED_NAMES = re.compile(r"스팩|리츠")
-TRACK_RECORD = ("지난 14개월 기록(약한 근거): 지수가 20일선 위인 날의 후보는 공시일 종가 기준 5일 안에 +10%까지 간 게 "
-                "10개 중 4개(전체 평균 3~4개), 5일 뒤 오른 채 끝난 게 52%(평균 42%)였어요. 지정가 계획은 1회 평균 +1.8%였지만 "
-                "4건 중 3건은 손절이었고, 큰 수익 몇 건에 기대는 구조예요.")
-WEAK_NOTE = ("  ⚠️ 시장 약세일: 그 종목 지수가 20일선 아래예요. 지난 기록에서 이런 날 후보는 +10% 닿은 게 28%로, "
-             "지수가 20일선 위인 날(39%)보다 낮았어요")
-RULE_TEXT = ("규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 계약 규모 큰 순 · 지수 20일선 아래면 약세일 표시 · "
+TRACK_RECORD = ("지난 14개월 기록(약한 근거): 계약 금액이 매출의 10% 이상인 후보는 공시일 종가 기준 5일 안에 +10%까지 간 게 "
+                "44%(10% 미만 28%), 5일 뒤 오른 채 끝난 게 58%(43%)였어요. 지정가 계획은 1회 평균 +1.4%였지만 절반은 "
+                "손절이었고, 큰 수익 몇 건에 기대는 구조예요.")
+WEAK_NOTE = ("  ⚠️ 시장 약세일: 그 종목 지수가 20일선 아래예요. 지난 기록에서 이런 날 후보는 +10% 닿은 게 38%로, "
+             "지수가 20일선 위인 날(47%)보다 낮았어요")
+RULE_TEXT = ("규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 계약 금액 매출 10% 이상 · 지수 20일선 아래면 약세일 표시 · "
              "종가 -3% 지정가 5거래일 · 체결가 -3% 손절")
 
 
@@ -136,7 +138,6 @@ def candidates(day_frame, filings):
 
 BIG_SHARE = 10.0
 VIEWER = "https://dart.fss.or.kr"
-BIG_NOTE = "  ✅ 계약 규모가 매출의 10% 이상: 지난 기록에서 5일 안 +10% 닿은 비율 44% (10% 미만 28%)"
 AI_SYSTEM = ("당신은 한국 주식 공시를 읽는 분석가입니다. 각 단일판매·공급계약 공시의 본문만 보고, 공시 다음 5거래일 안에 "
              "주가가 크게 오를 만큼 좋은 소식인지 1~5점으로 매기세요. 계약 규모(매출 대비), 확정 여부, 상대방, "
              "선급금, 계약 기간, 반복 수주인지, 변경계약·자회사 공시인지를 보세요. 본문 밖의 지식이나 회사 이름으로 "
@@ -332,12 +333,8 @@ def alert_lines(day, rows, now):
                   f"  공시: {r['title']}" + (f" · {r['what']}" if r.get("what") else ""),
                   f"  지정가 {r['limit']:,.0f}원(종가 -3%) · {span} 유효 · 산 값 -3% 손절",
                   "  파는 법: 종가가 산 값 +5%를 넘은 뒤, 가장 높은 종가에서 -5% 내려오면 매도"]
-        if r.get("share") is not None:
-            lines.append(f"  계약 규모: 매출의 {r['share']:.1f}%" + (f" · 상대 {r['party']}" if r.get("party") else ""))
-            if r["share"] >= BIG_SHARE:
-                lines.append(BIG_NOTE)
-        else:
-            lines.append("  계약 규모: 공시 본문을 못 읽었어요")
+        if r.get("share") is None:
+            lines.append("  공시 확인: 공시 본문을 못 읽어서 계약 금액 기준 없이 보냈어요")
         if r.get("index_ok") is None:
             lines.append("  시장 확인: 지수 자료를 못 읽어서 20일선 확인 없이 보냈어요")
         elif r.get("index_ok") is False:
@@ -394,7 +391,7 @@ def comparison_lines(judged):
         lines.append(f"  시장 약세일(지수 20일선 아래) 후보 {len(weak)}건: +10% 닿음 "
                      f"{np.mean([t['hit10'] for t in weak]) * 100:.0f}% (그 밖의 날 후보 {len(strong)}건 "
                      f"{np.mean([t['hit10'] for t in strong]) * 100 if strong else 0:.0f}%)")
-    for name, keep in (("계약 규모 매출 10% 이상", lambda t: (t.get("share") or 0) >= BIG_SHARE),
+    for name, keep in (("계약 금액 매출 10% 이상(보낸 후보)", lambda t: t.get("share") is None or t["share"] >= BIG_SHARE),
                        ("AI 판단 3점 이상(기록만)", lambda t: (t.get("ai_score") or 0) >= 3)):
         a = [t for t in judged if keep(t)]
         b = [t for t in judged if not keep(t)]
@@ -459,11 +456,12 @@ def run(now, panel, state, api_key, *, get=None, send=None, alerts=True, index_l
         for r in fresh:
             r["index_ok"] = mood.get(r.get("mkt"))
         read_filings(fresh, get=viewer_get, judge=judge)
-        if fresh and alerts:
-            if sender(alert_lines(day, fresh, now)) <= 0:
+        to_send = [r for r in fresh if r.get("share") is None or r["share"] >= BIG_SHARE]
+        if to_send and alerts:
+            if sender(alert_lines(day, to_send, now)) <= 0:
                 print(f"{day}: Telegram not sent; will retry"); continue
         for r in fresh:
-            r["alerted"] = bool(alerts)
+            r["alerted"] = bool(alerts) and (r.get("share") is None or r["share"] >= BIG_SHARE)
         state["trades"].extend(fresh)
         sent_rows += fresh
         final = now.date() > day or now.hour >= 20
