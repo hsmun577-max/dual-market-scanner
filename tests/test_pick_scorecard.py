@@ -62,7 +62,7 @@ def pick(symbol='AAA', *, close=100.0, as_of='2026-01-02', market='KR',
         'composite_score': 60.0, 'direction_score': .2, 'data_coverage': coverage,
         'components': {}, 'missing_dimensions': [], 'tracks': list(tracks),
         'preopen_decision': 'conditional_buy' if signal else 'below_daily_volume_floor',
-        'exclusion_reason': None if signal else '거래량 하한 미달',
+        'buy_blocked': not signal,
         'tags': list(tags), 'sector': '기술', 'theme': None,
         'market_regime': {'above_ma20': above, 'index_symbol': '^KS11'},
     }
@@ -91,9 +91,13 @@ class BuildPicksTests(unittest.TestCase):
         self.assertEqual(first['data_coverage'], .9)
         self.assertEqual(first['components'], {'growth': .2, 'price_and_demand': .3})
         self.assertEqual(first['tracks'], ['discovery_top10', 'conditional_buy', 'trend'])
-        self.assertIsNone(first['exclusion_reason'])
+        self.assertFalse(first['buy_blocked'])
         self.assertEqual(second['preopen_decision'], 'below_daily_volume_floor')
-        self.assertIn('거래량 0.65배 < 1.2배', second['exclusion_reason'])
+        self.assertTrue(second['buy_blocked'])
+        # 상세 제외 사유 문자열은 성적표 레코드에 남기지 않는다.
+        self.assertNotIn('exclusion_reason', first)
+        self.assertNotIn('exclusion_reason', second)
+        self.assertNotIn('거래량', str(second.get('buy_blocked')))
         self.assertIn('theme:엔터', first['tags'])
         self.assertEqual(first['sector'], '미디어·엔터')
         self.assertEqual(first['theme'], '엔터')
@@ -102,7 +106,7 @@ class BuildPicksTests(unittest.TestCase):
         required = {'schema', 'pick_id', 'captured_at', 'as_of_session', 'market', 'symbol',
                     'name', 'close', 'asset_class', 'discovery_rank', 'composite_score',
                     'direction_score', 'data_coverage', 'components', 'missing_dimensions',
-                    'tracks', 'preopen_decision', 'exclusion_reason', 'tags', 'sector',
+                    'tracks', 'preopen_decision', 'buy_blocked', 'tags', 'sector',
                     'theme', 'market_regime'}
         self.assertTrue(required.issubset(first))
         self.assertNotIn('entry_limit', first)
@@ -114,7 +118,7 @@ class BuildPicksTests(unittest.TestCase):
                     composite_score=70.0, data_coverage=.9, factor_tags=['breakout'],
                     market_regime={'above_ma20': True, 'index_symbol': '^KS11'},
                     missing_dimensions=[], missing_keys=[], preopen_decision='conditional_buy',
-                    exclusion_reason=None, strategy='trend', sector='미디어·엔터', theme=None,
+                    buy_blocked=False, strategy='trend', sector='미디어·엔터', theme=None,
                     quality_grade=None, volume_ratio=2.0, return_5d_pct=3.0,
                     relative_strength_pct=5.0)
         report = dict(

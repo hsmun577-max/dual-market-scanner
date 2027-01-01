@@ -210,8 +210,9 @@ def _pick_from_row(row, item, *, market, captured, default_as_of, report, themes
         "missing_dimensions": list(missing_src or []),
         "tracks": _plan_tracks(row, item),
         "preopen_decision": row.get("preopen_decision") or (item or {}).get("preopen_decision"),
-        "exclusion_reason": ((item or {}).get("exclusion_reason") if item
-                             else discovery_rank.exclusion_reason(row, market)),
+        "buy_blocked": (bool((item or {}).get("buy_blocked"))
+                        if (item or {}).get("buy_blocked") is not None
+                        else discovery_rank.buy_blocked(row)),
         "tags": tags,
         "sector": sector,
         "theme": theme,
@@ -245,7 +246,7 @@ def _pick_from_item(item, *, market, captured, default_as_of):
         "missing_dimensions": list(item.get("missing_keys") or []),
         "tracks": ["discovery_top10"],
         "preopen_decision": item.get("preopen_decision"),
-        "exclusion_reason": item.get("exclusion_reason"),
+        "buy_blocked": bool(item.get("buy_blocked")),
         "tags": list(item.get("factor_tags") or []),
         "sector": item.get("sector"),
         "theme": item.get("theme"),
