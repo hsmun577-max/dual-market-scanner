@@ -1,6 +1,6 @@
 name: KIS pre-move data log
-# Storage only: records KIS opening/closing auction books, 체결강도, investor flows and the
-# day's DART list to the kis-log-data branch. No orders, no Telegram, no buy decision.
+# Storage only: records KIS opening/closing auction books, 체결강도, investor flows, brokers'
+# member trading, opinions/target prices, news headlines and the day's DART list to the kis-log-data branch. No orders, no Telegram, no buy decision.
 # GitHub can start schedules hours late, so each phase has several start times; a run that
 # is too early exits, and the concurrency group keeps one run per phase at a time.
 on:
@@ -14,6 +14,8 @@ on:
     - cron: '30 0 * * 1-5'   # 09:30 KST close
     - cron: '0 2 * * 1-5'    # 11:00 KST close and after
     - cron: '30 4 * * 1-5'   # 13:30 KST close and after
+    - cron: '0 8 * * 1-5'    # 17:00 KST after (backup: after-close data keeps until 23:30)
+    - cron: '30 10 * * 1-5'  # 19:30 KST after (backup)
   workflow_dispatch:
     inputs:
       phase:
@@ -29,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || (contains(github.event.schedule, ' 2 * * 1-5') || contains(github.event.schedule, ' 4 * * 1-5')) && '["close","after"]' || (contains(github.event.schedule, ' 23 * * 0-4') || contains(github.event.schedule, ' 0 * * 1-5')) && '["close"]' || '["premarket"]') }}
+        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || (contains(github.event.schedule, ' 8 * * 1-5') || contains(github.event.schedule, ' 10 * * 1-5')) && '["after"]' || (contains(github.event.schedule, ' 2 * * 1-5') || contains(github.event.schedule, ' 4 * * 1-5')) && '["close","after"]' || (contains(github.event.schedule, ' 23 * * 0-4') || contains(github.event.schedule, ' 0 * * 1-5')) && '["close"]' || '["premarket"]') }}
     concurrency:
       group: kis-data-log-${{ matrix.phase }}
       cancel-in-progress: false
@@ -45,7 +47,7 @@ jobs:
         run: |
           day=$(TZ=Asia/Seoul date +%F)
           if git fetch -q --depth=1 origin kis-log-data 2>/dev/null &&
-             git ls-tree -r --name-only FETCH_HEAD | grep -q "^kis-log/$day/${{ matrix.phase }}-"; then
+             git ls-tree -r --name-only FETCH_HEAD | grep -v -- '-missed.json$' | grep -q "^kis-log/$day/${{ matrix.phase }}-"; then
             echo 'skip=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Restore the latest full scan
