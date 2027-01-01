@@ -146,7 +146,7 @@ def _index(day, above=True):
     return pd.Series(values, index=pd.to_datetime(dates.date))
 
 
-def test_weak_market_candidate_is_recorded_but_not_sent(monkeypatch):
+def test_weak_market_candidate_is_sent_with_a_weak_day_mark(monkeypatch):
     P = _panel(last_chg=0.03)
     day = P.date.max().date()
     monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
@@ -158,10 +158,12 @@ def test_weak_market_candidate_is_recorded_but_not_sent(monkeypatch):
     now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
     state = {"trades": [], "days": {}}
     cd.run(now, P, state, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=False))
-    assert sent == [] and state["trades"][0]["index_ok"] is False and state["trades"][0]["alerted"] is False
+    assert len(sent) == 1 and "시장 약세일" in "\n".join(sent[0])
+    assert state["trades"][0]["index_ok"] is False and state["trades"][0]["alerted"] is True
     state2 = {"trades": [], "days": {}}
     cd.run(now, P, state2, "k", send=lambda l: sent.append(l) or 1, index_loader=lambda s: _index(day, above=True))
-    assert len(sent) == 1 and state2["trades"][0]["index_ok"] is True
+    assert len(sent) == 2 and state2["trades"][0]["index_ok"] is True
+    assert "시장 약세일" not in "\n".join(sent[1])
 
 
 def test_unreadable_index_still_sends_with_a_note(monkeypatch):
@@ -191,4 +193,4 @@ def test_summary_compares_hits_and_misses():
     trades = [rec("a", True, 9.0), rec("b", False, 2.0), rec("c", False, 1.0, index_ok=False)]
     text = "\n".join(cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date()))
     assert "20일 상승률(%): 맞음 9.00 · 틀림 1.50" in text
-    assert "안 보낸 후보 1건" in text and "표본이 적어요" in text
+    assert "시장 약세일(지수 20일선 아래) 후보 1건" in text and "표본이 적어요" in text
