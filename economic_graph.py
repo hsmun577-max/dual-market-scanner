@@ -79,6 +79,8 @@ def frames(events, at):
         seen.add(identity)
         body=event.get('body','')
         if len(body)<MIN_VERIFIED_BODY_CHARS: continue
+        # Frames carry proof that a verified public body was read (length, status,
+        # headline) without copying the article text into the report.
         # Public diplomatic preparations can identify exposed businesses before an outcome or price surge.
         if (event.get('publication_verified') is True
                 and contains(body,COUNTRIES['China']) and contains(body,COUNTRIES['South Korea'])
@@ -101,6 +103,8 @@ def frames(events, at):
                 regions=['China','South Korea'],beneficiary_regions=['South Korea'],direction=0,
                 status='preparation_not_outcome',available_at=published.isoformat(),source_url=event.get('url'),
                 publication_verified=True,availability_basis=event.get('availability_basis'),
+                body_length=len(body),body_status=event.get('body_status'),
+                headline=event.get('headline') or event.get('title'),
                 event_window_start=first.isoformat(),event_window_end=last.isoformat(),
                 realization='예정된 협의의 결과는 미확정; 해당 기업의 수혜 가능성 사전 검토'))
         for index,sentence in enumerate(re.split(r'(?<=[.!?。])\s+|\n+',body)):
@@ -115,6 +119,8 @@ def frames(events, at):
                     status='expectation_only',available_at=published.isoformat(),source_url=event.get('url'),
                     publication_verified=event.get('publication_verified',False),
                     availability_basis=event.get('availability_basis'),
+                    body_length=len(body),body_status=event.get('body_status'),
+                    headline=event.get('headline') or event.get('title'),
                     sentence_index=index,realization='시장 기대 관찰; 공연 허가·계약·매출 미확정'))
             up=contains(sentence,ACCESS_UP); down=contains(sentence,ACCESS_DOWN)
             if not up and not down: continue
@@ -136,6 +142,8 @@ def frames(events, at):
                 available_at=published.isoformat(),source_url=event.get('url'),sentence_index=index,
                 publication_verified=event.get('publication_verified',False),
                 availability_basis=event.get('availability_basis'),
+                body_length=len(body),body_status=event.get('body_status'),
+                headline=event.get('headline') or event.get('title'),
                 realization='시행·심사·계약 이행 이후; 매출 인식 시점 미확정'))
     return output
 
@@ -159,6 +167,8 @@ def connect(company, event_frames, at):
                 expectations.append(dict(event_id=event['event_id'],source_url=event['source_url'],
                     available_at=event.get('available_at'),publication_verified=event.get('publication_verified',False),
                     availability_basis=event.get('availability_basis'),
+                    body_length=event.get('body_length'),body_status=event.get('body_status'),
+                    headline=event.get('headline'),
                     channel='market_expectations',direction=0,
                     watch_bias='pre_event_business_exposure' if event['kind']=='pre_event_policy_watch' else 'positive_policy_sympathy',
                     stage='pre_event' if event['kind']=='pre_event_policy_watch' else 'announced_expectation',
@@ -172,6 +182,8 @@ def connect(company, event_frames, at):
             expectations.append(dict(event_id=event['event_id'],source_url=event['source_url'],
                 available_at=event.get('available_at'),publication_verified=event.get('publication_verified',False),
                 availability_basis=event.get('availability_basis'),
+                body_length=event.get('body_length'),body_status=event.get('body_status'),
+                headline=event.get('headline'),
                 channel='market_expectations',direction=0,watch_bias='positive_policy_sympathy',
                 matched_regions=sorted(regions),confidence=.1,quantified=False,
                 path='인접 콘텐츠 업종의 정책 변화 → 시장의 개방 기대 확산 → 밸류에이션 반응 관찰',
