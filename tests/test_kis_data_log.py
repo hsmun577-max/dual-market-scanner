@@ -83,3 +83,11 @@ def test_news_keeps_failures_as_status():
     out = log.news_headlines(["005930", "000660", "111111"], names, at, fetch=fetch)
     assert out["005930"] == {"status": "checked", "news": [{"headline": "h"}]}
     assert out["000660"]["status"] == "unavailable" and out["111111"] == {"status": "no_name"}
+
+
+def test_after_phase_still_runs_late_the_same_evening():
+    at = lambda h, m: datetime(2026, 12, 29, h, m, tzinfo=log.SEOUL)
+    status, targets = log.plan("after", at(19, 40))
+    assert status == "ready" and [t.strftime("%H%M") for t in targets] == ["1610"]
+    assert log.plan("after", at(23, 45)) == ("missed", [])
+    assert log.plan("close", at(15, 50)) == ("missed", [])

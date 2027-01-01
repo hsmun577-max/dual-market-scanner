@@ -33,6 +33,10 @@ SEOUL = ZoneInfo("Asia/Seoul")
 MAX_SYMBOLS = 60
 MAX_WAIT = timedelta(minutes=340)  # a GitHub job may run six hours; leave room to finish
 LATE = timedelta(minutes=20)
+# The after-close data (investor totals, brokers, opinions, news, DART) does not change by the
+# minute, and GitHub often starts these runs hours late: every after phase from 12/28 to 12/30
+# ended "missed" under the 20-minute window. Until 23:30 the same evening still counts.
+AFTER_LATE = timedelta(hours=7, minutes=20)
 PHASES = {"premarket": (time(8, 45), time(8, 58), time(9, 5)), "close": (time(15, 25),),
           "after": (time(16, 10),)}
 BOOK = ("/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn", "FHKST01010200")
@@ -54,7 +58,8 @@ def plan(phase, now):
     targets = [datetime.combine(now.date(), t, SEOUL) for t in PHASES[phase]]
     if targets[0] - now > MAX_WAIT:
         return "too_early", []
-    live = [t for t in targets if now <= t + LATE]
+    late = AFTER_LATE if phase == "after" else LATE
+    live = [t for t in targets if now <= t + late]
     return ("ready" if live else "missed"), live
 
 
