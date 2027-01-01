@@ -30,6 +30,13 @@ candidates to be sent too ("20일선아래여도 신호보내"), so they go out 
 with that lower past hit rate, and the weekly summary keeps the two groups apart. If the index
 cannot be read, the candidate is sent with a note that the market check was not possible.
 
+Record-only rule (2027-01-01, the user said yes to recording it without alerts): on a session when a
+stock's own index is below its 20-day average, a liquid stock in the top 20% by market cap that fell
+7% or more over 5 sessions while foreigners were net buyers over those 5 sessions. In the research it
+closed higher 5 sessions later 57% of the time (49% for all large caps on weak days) and touched +10%
+43% (27%), but the -3% limit plan averaged only +0.29% and the last 5 months looked like the base, so
+it is never sent. It is followed with the same plan and shown in the weekly summary.
+
 Each candidate is recorded and followed: the highest rise within 5 sessions, the close 5 sessions
 later, whether the limit filled, and how the plan ended. After the week's last session one summary
 goes out. Set the repository variable CONTRACT_DIP_ALERTS=false to keep recording without sending.
@@ -116,6 +123,43 @@ def candidates(day_frame, filings):
                              ret20=None if pd.isna(r.close20) or r.close20 <= 0 else round((r.close / r.close20 - 1) * 100, 2),
                              flow_share=round(float(flow / r.value) * 100, 2) if r.value > 0 else None))
     return rows
+
+
+WATCH_CAP_TOP = .20
+WATCH_DROP5 = -.07
+WATCH_TEXT = "약세일 대형주 규칙(기록만): 지수 20일선 아래 · 시가총액 상위 20% · 5일 -7% 이상 하락 · 외국인 5일 순매수"
+
+
+def weak_bigcap(panel, day, mood):
+    """Record-only: large caps that fell 7%+ in 5 sessions with 5-session foreign net buying, on a
+    session when their own index is below its 20-day average. Never alerted."""
+    P = panel.sort_values(["code", "date"])
+    P = P[P.date <= pd.Timestamp(day)]
+    g = P.groupby("code", sort=False)
+    P = P.assign(close5=g.close.shift(5), frgn5=g.frgn.transform(lambda s: s.rolling(5, min_periods=5).sum()),
+                 avg20=g.value.transform(lambda s: s.rolling(20, min_periods=15).mean().shift(1)))
+    D = P[P.date == pd.Timestamp(day)]
+    D = D[(D.avg20 >= ap.MIN_AVG_TURNOVER) & (D.close >= MIN_PRICE) & ~D["name"].astype(str).str.contains(EXCLUDED_NAMES)]
+    if D.empty:
+        return []
+    D = D.assign(cap_rank=D.cap.rank(pct=True, ascending=True))
+    pick = D[(D.cap_rank >= 1 - WATCH_CAP_TOP) & (D.close / D.close5 - 1 <= WATCH_DROP5) & (D.frgn5 > 0)
+             & D.mkt.map(lambda m: mood.get(m) is False)]
+    return [dict(code=str(r.code), name=str(r["name"]), mkt=str(r.mkt), close=float(r.close),
+                 ret5=round((r.close / r.close5 - 1) * 100, 2), limit=limit_price(r.close),
+                 signal_date=day.isoformat(), alerted=False) for _, r in pick.iterrows()]
+
+
+def watch_lines(state):
+    judged = [t for t in state.get("watch", []) if t.get("hit10") is not None]
+    done = [t for t in state.get("watch", []) if t.get("ret") is not None]
+    if not state.get("watch"):
+        return [WATCH_TEXT, "  아직 기록된 후보가 없어요."]
+    pct = lambda xs: f"{np.mean(xs) * 100:.0f}%" if xs else "-"
+    return [WATCH_TEXT,
+            f"  기록 {len(state['watch'])}건, 5일이 지난 {len(judged)}건: +10% 닿음 {pct([t['hit10'] for t in judged])} "
+            f"(연구 43%), 5일 뒤 오름 {pct([t['close5'] > 0 for t in judged])} (연구 57%)",
+            f"  끝난 계획 {len(done)}건" + (f", 평균 {np.mean([t['ret'] for t in done]):+.2f}% (연구 +0.29%)" if done else "")]
 
 
 def limit_price(close):
@@ -214,6 +258,7 @@ def summary_lines(state, today, days=7):
              f"시작 뒤 끝난 계획 {len(total)}건"
              + (f", 평균 {np.mean([t['ret'] for t in total]):+.2f}%, 손절 {sum(t['why'] == '손절' for t in total)}건" if total else "")]
     lines += comparison_lines(judged)
+    lines += watch_lines(state)
     for t in done[:10]:
         lines.append(f"• {t['name']} ({t['code']}) · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
     for t in [t for t in new if not t.get("exit_date")][:10]:
@@ -286,13 +331,18 @@ def run(now, panel, state, api_key, *, get=None, send=None, alerts=True, index_l
         if day not in have:
             print(f"{day}: price data not ready"); continue
         frame = session_frame(panel, day)
+        mood = market_mood(day, index_loader)
+        try:
+            seen = {(t["code"], t["signal_date"]) for t in state.setdefault("watch", [])}
+            state["watch"] += [w for w in weak_bigcap(panel, day, mood) if (w["code"], w["signal_date"]) not in seen]
+        except Exception as exc:  # the record-only rule must never stop the alerts
+            print(f"{day}: weak-market large-cap record failed: {exc}")
         filings = contract_filings(api_key, day, dict(zip(frame.index, frame["name"])), get=get)
         if filings is None:
             print(f"{day}: DART list unavailable"); continue
         known = {t["code"] for t in state["trades"] if t["signal_date"] == day.isoformat()}
         fresh = [dict(r, limit=limit_price(r["close"]), signal_date=day.isoformat(),
                       recorded_at=now.isoformat()) for r in candidates(frame, filings) if r["code"] not in known]
-        mood = market_mood(day, index_loader) if fresh else {}
         for r in fresh:
             r["index_ok"] = mood.get(r.get("mkt"))
         if fresh and alerts:
@@ -307,6 +357,7 @@ def run(now, panel, state, api_key, *, get=None, send=None, alerts=True, index_l
                                            candidates=sorted(known | {r["code"] for r in fresh}), read_at=now.isoformat())
     if len(panel):
         settle(state, panel)
+        settle({"trades": state.get("watch", [])}, panel)
     if ap.ends_week(today) and not state.setdefault("summaries", {}).get(today.isoformat()) and alerts:
         if sender(summary_lines(state, today)) > 0:
             state["summaries"][today.isoformat()] = True
