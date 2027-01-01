@@ -52,4 +52,34 @@ def test_one_timeout_does_not_end_the_phase():
     out = log.snapshot(Flaky(), "after", ["000001", "000002"], datetime(2026, 12, 28, 16, 10))
     assert out["symbols"]["000001"] == {"status": "unavailable"}
     assert out["symbols"]["000002"]["FHKST01010900"]["output"] == {"code": "000002"}
-    assert Flaky.calls == 3  # the failing symbol was tried twice
+    assert Flaky.calls == 9  # three calls per symbol; each failing call was tried twice
+
+
+def test_after_phase_reads_brokers_and_opinions_with_dates():
+    seen = []
+
+    class C:
+        def get_body(self, path, tr_id, params):
+            seen.append((tr_id, dict(params)))
+            return {"output": [{"x": 1}]}
+
+    out = log.snapshot(C(), "after", ["005930"], datetime(2027, 1, 4, 16, 10, tzinfo=log.SEOUL))
+    assert set(out["symbols"]["005930"]) == {"FHKST01010900", "FHKST01010600", "FHKST663300C0"}
+    opinion = [p for t, p in seen if t == "FHKST663300C0"][0]
+    assert opinion["FID_INPUT_DATE_1"] == "20261205" and opinion["FID_INPUT_DATE_2"] == "20270104"
+    assert opinion["FID_COND_SCR_DIV_CODE"] == "16633"
+
+
+def test_news_keeps_failures_as_status():
+    at = datetime(2027, 1, 4, 16, 10, tzinfo=log.SEOUL)
+    names = log.names_from([{"mksc_shrn_iscd": "005930", "hts_kor_isnm": "삼성전자"}],
+                           {"results": [{"market": "KR", "symbol": "000660.KS", "name": "SK하이닉스"}]})
+    assert names == {"005930": "삼성전자", "000660": "SK하이닉스"}
+
+    def fetch(code, name, now):
+        if code == "000660":
+            raise TimeoutError("slow")
+        return {"news": [{"headline": "h"}]}
+    out = log.news_headlines(["005930", "000660", "111111"], names, at, fetch=fetch)
+    assert out["005930"] == {"status": "checked", "news": [{"headline": "h"}]}
+    assert out["000660"]["status"] == "unavailable" and out["111111"] == {"status": "no_name"}

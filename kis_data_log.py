@@ -9,8 +9,12 @@ Phases (Seoul time):
 * ``premarket``: 08:45 and 08:58 — the opening-auction book (예상체결가·예상체결량, total
   bid/ask residuals), then 09:05 — the first minutes' price, volume and 체결강도.
 * ``close``: 15:25 — the closing-auction book and the day's 체결강도.
-* ``after``: 16:10 — the day's foreign/institution/individual net buying per symbol and the
-  day's DART disclosure list (DART gives the receipt date and number, not a minute).
+* ``after``: 16:10 — the day's foreign/institution/individual net buying per symbol, the top five
+  brokerage members buying and selling each symbol (증권사 창구별 매매), brokers' opinions and
+  target prices published in the last 30 days (증권사 리포트·목표가), the symbol's news headlines
+  from the last 72 hours, and the day's DART disclosure list (DART gives the receipt date and
+  number, not a minute). 2027-01-01 사용자 "다 시작해": these have no history anywhere we can
+  read, so they are saved from now on for a later test.
 
 The symbol list is the 관찰 후 매수 watch list, the latest full scan's KR symbols and the
 KIS turnover ranking, capped at ``MAX_SYMBOLS`` to stay inside the KIS call budget.
@@ -35,6 +39,9 @@ BOOK = ("/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn", "FHKS
 PRICE = ("/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100")
 TRADES = ("/uapi/domestic-stock/v1/quotations/inquire-ccnl", "FHKST01010300")  # 체결강도 tday_rltv
 INVESTOR = ("/uapi/domestic-stock/v1/quotations/inquire-investor", "FHKST01010900")
+MEMBER = ("/uapi/domestic-stock/v1/quotations/inquire-member", "FHKST01010600")        # 회원사(창구) 상위 5
+OPINION = ("/uapi/domestic-stock/v1/quotations/invest-opinion", "FHKST663300C0")       # 증권사 투자의견·목표가
+OPINION_DAYS = 30
 RANK = ("/uapi/domestic-stock/v1/quotations/volume-rank", "FHPST01710000")
 RANK_PARAMS = {"FID_COND_MRKT_DIV_CODE": "J", "FID_COND_SCR_DIV_CODE": "20171", "FID_INPUT_ISCD": "0000",
                "FID_DIV_CLS_CODE": "1", "FID_BLNG_CLS_CODE": "3", "FID_TRGT_CLS_CODE": "111111111",
@@ -74,17 +81,59 @@ def safe_body(client, path, tr_id, params, attempts=2):
     return None
 
 
+def call_params(tr_id, code, at):
+    params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code}
+    if tr_id == OPINION[1]:
+        params.update(FID_COND_SCR_DIV_CODE="16633",
+                      FID_INPUT_DATE_1=(at - timedelta(days=OPINION_DAYS)).strftime("%Y%m%d"),
+                      FID_INPUT_DATE_2=at.strftime("%Y%m%d"))
+    return params
+
+
 def snapshot(client, kind, codes, at):
     rows = {}
-    calls = {"premarket": (BOOK, PRICE, TRADES), "close": (BOOK, PRICE, TRADES), "after": (INVESTOR,)}[kind]
+    calls = {"premarket": (BOOK, PRICE, TRADES), "close": (BOOK, PRICE, TRADES),
+             "after": (INVESTOR, MEMBER, OPINION)}[kind]
     for code in codes:
         row = {}
         for path, tr_id in calls:
-            body = safe_body(client, path, tr_id, {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
+            body = safe_body(client, path, tr_id, call_params(tr_id, code, at))
             if body:
                 row[tr_id] = {key: body.get(key) for key in ("output", "output1", "output2") if key in body}
         rows[code] = row or {"status": "unavailable"}
     return dict(kind=kind, observed_at=at.isoformat(), symbols=rows)
+
+
+def names_from(rank_rows, scan):
+    names = {}
+    for row in rank_rows or ():
+        if row.get("mksc_shrn_iscd") and row.get("hts_kor_isnm"):
+            names[str(row["mksc_shrn_iscd"])] = str(row["hts_kor_isnm"])
+    for row in (scan or {}).get("results", []):
+        code = str(row.get("symbol", "")).split(".")[0]
+        if row.get("market") == "KR" and len(code) == 6 and row.get("name"):
+            names.setdefault(code, str(row["name"]))
+    return names
+
+
+def news_headlines(codes, names, at, fetch=None):
+    """Each symbol's recent headlines (title, time, publisher, article link). A failure is kept as a
+    status, never as "no news"."""
+    if fetch is None:
+        from issuer_news import issuer_news_result as fetch
+    out = {}
+    for code in codes:
+        name = names.get(code)
+        if not name:
+            out[code] = {"status": "no_name"}
+            continue
+        try:
+            result = fetch(code, name, at)
+            out[code] = {"status": "checked", "news": list(result.get("news") or [])[:20]} \
+                if isinstance(result, dict) else {"status": "unavailable"}
+        except Exception as error:
+            out[code] = {"status": "unavailable", "error": type(error).__name__}
+    return out
 
 
 def dart_list(day):
@@ -144,6 +193,7 @@ def main():
         record["ranking"] = rank.get("output") or []
         if args.phase == "after":
             record["dart"] = dart_list(at.date())
+            record["news"] = news_headlines(codes, names_from(rank.get("output"), load(args.scan)), at)
         name = folder / f"{args.phase}-{target.strftime('%H%M')}.json"
         name.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         print(f"KIS_LOG {args.phase} {target.strftime('%H:%M')}: {len(codes)} symbols at {at.strftime('%H:%M:%S')}")
