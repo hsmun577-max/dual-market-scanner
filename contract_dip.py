@@ -1,0 +1,268 @@
+"""[시험 규칙] 공급계약 공시 뒤 눌림 후보 — a Telegram list of stocks; the user trades them.
+
+2027-01-01 사용자: "니가 종목주고 매매는 내가하는걸로", "스캐너는 상승할종목 미리 예측해서 보내",
+"예측을 더 잘할생각을해". This is an addition beside the existing scanner, which it does not change.
+It places no order and reads no account.
+
+Rule, known after the close of session t (research on KOSPI/KOSDAQ stocks, 2025-11 to 2026-12):
+* a listed company filed 단일판매·공급계약체결 on DART dated t (corrections left out)
+* 20-day average turnover before t >= 37억 (the scanner's domestic floor) and close >= 1,000원
+* the stock closed 0% to +10% on t (the market liked it, but it has not run away yet)
+Plan sent with each candidate: a limit buy at t's close -3% (rounded down to a KRX tick), good for
+the next 5 sessions; after a fill the stock stop is -3% (STOCK_STOP_PCT, unchanged); once a close
+is 5% above the fill, sell when a close falls 5% below the highest close. No time-based sell rule:
+the record only stops following a fill after 20 sessions so the weekly summary can close it.
+
+What the research found (weak evidence, said in every alert):
+* prediction, from t's close: 35-39% touched +10% within 5 sessions (all liquid stocks about 34%),
+  48% closed higher 5 sessions later (all liquid stocks 42%)
+* the limit plan: this module replayed on the research data gave 343 candidates, 249 finished
+  fills, +1.14% average per trade, 73% ended at the -3% stop; without the 10 best trades the
+  average was negative
+DART history for Aug-Dec 2026 was incomplete in the research, so the last months are thin.
+
+Each candidate is recorded and followed: the highest rise within 5 sessions, the close 5 sessions
+later, whether the limit filled, and how the plan ended. After the week's last session one summary
+goes out. Set the repository variable CONTRACT_DIP_ALERTS=false to keep recording without sending.
+"""
+import argparse
+import json
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import ai_premarket as ap
+
+LIMIT_BELOW = .03
+LIMIT_DAYS = 5
+HIT_DAYS = 5
+HOLD_DAYS = 20
+MAX_DAY_GAIN = .10
+MIN_PRICE = 1000
+TRAIL_START = .05
+TRAIL_GIVEBACK = .05
+CATCH_UP = 3               # recent sessions re-read for filings that came in after an earlier run
+CONTRACT = re.compile(r"단일판매[ㆍ·]?\s*공급계약\s*체결")
+EXCLUDED_NAMES = re.compile(r"스팩|리츠")
+TRACK_RECORD = ("지난 14개월 기록(약한 근거): 공시일 종가 기준 5일 안에 +10%까지 간 건 10개 중 3~4개로 전체 평균과 비슷했고, "
+                "5일 뒤 오른 채 끝난 건 48%로 평균(42%)보다 조금 높았어요. 지정가 계획은 1회 평균 +1.1%였지만 "
+                "4건 중 3건은 손절이었고, 큰 수익 10건을 빼면 마이너스였어요.")
+RULE_TEXT = "규칙: 공급계약 공시 당일 0~10% 상승 · 거래대금 37억 이상 · 종가 -3% 지정가 5거래일 · 체결가 -3% 손절"
+
+
+def contract_filings(api_key, day, names, get=None):
+    """단일판매·공급계약체결 filings dated `day`, from the official DART list (거래소공시)."""
+    import requests
+    get = get or requests.get
+    out, seen = [], set()
+    for page in range(1, 21):
+        body = get(ap.DART_LIST, params=dict(crtfc_key=api_key, bgn_de=day.strftime("%Y%m%d"),
+                                             end_de=day.strftime("%Y%m%d"), pblntf_ty="I",
+                                             page_count=100, page_no=page), timeout=15).json()
+        if body.get("status") == "013":          # no filings that day
+            break
+        if body.get("status") != "000":
+            return None                          # unknown: do not treat as "no filings"
+        for item in body.get("list", ()):
+            code, title = item.get("stock_code") or "", re.sub(r"\s+", " ", item.get("report_nm") or "").strip()
+            if (code in names and CONTRACT.search(title) and "정정" not in title
+                    and item.get("rcept_dt") == day.strftime("%Y%m%d") and code not in seen):
+                seen.add(code)
+                out.append(dict(code=code, title=title, rcp=item.get("rcept_no")))
+        if page >= int(body.get("total_page") or 1):
+            break
+    return out
+
+
+def session_frame(panel, day):
+    """Per stock on `day`: close, change, and the 20-session average turnover before it."""
+    P = panel.sort_values(["code", "date"])
+    g = P.groupby("code", sort=False)
+    P = P.assign(prev=g.close.shift(1),
+                 avg20=g.value.transform(lambda s: s.rolling(20, min_periods=15).mean().shift(1)))
+    return P[P.date == pd.Timestamp(day)].set_index("code")
+
+
+def candidates(day_frame, filings):
+    rows = []
+    for f in filings:
+        if f["code"] not in day_frame.index:
+            continue
+        r = day_frame.loc[f["code"]]
+        if EXCLUDED_NAMES.search(str(r["name"])) or pd.isna(r.prev) or r.prev <= 0 or pd.isna(r.avg20):
+            continue
+        chg = r.close / r.prev - 1
+        if r.avg20 >= ap.MIN_AVG_TURNOVER and r.close >= MIN_PRICE and 0 <= chg <= MAX_DAY_GAIN:
+            rows.append(dict(f, name=str(r["name"]), close=float(r.close), chg=round(chg * 100, 2),
+                             avg20_eok=round(float(r.avg20) / 1e8, 1)))
+    return rows
+
+
+def limit_price(close):
+    from tradable_signal import floor_order_price
+    return floor_order_price(close * (1 - LIMIT_BELOW))
+
+
+def settle(state, panel):
+    """Work each record out from the prices again, so running twice changes nothing."""
+    P = panel.sort_values(["code", "date"])
+    by_code = {c: g.reset_index(drop=True) for c, g in P.groupby("code")}
+    for t in state.get("trades", []):
+        rows = by_code.get(t["code"])
+        for k in ("max5", "close5", "hit10", "fill_date", "entry", "exit_date", "exit", "why", "ret", "last", "days"):
+            t.pop(k, None)
+        t["status"] = "대기"
+        if rows is None:
+            continue
+        after = rows[rows.date > pd.Timestamp(t["signal_date"])].reset_index(drop=True)
+        first5 = after.head(HIT_DAYS)
+        if len(first5):
+            t["max5"] = round((first5.high.max() / t["close"] - 1) * 100, 2)
+        if len(first5) == HIT_DAYS:
+            t["close5"] = round((first5.close.iloc[-1] / t["close"] - 1) * 100, 2)
+            t["hit10"] = bool(t["max5"] >= 10)
+        fill_i = None
+        for i, r in after.head(LIMIT_DAYS).iterrows():
+            if r.low <= t["limit"]:
+                fill_i, price = i, float(min(r.open, t["limit"]))
+                break
+        if fill_i is None:
+            if len(after) >= LIMIT_DAYS:
+                t["status"] = "미체결"
+            continue
+        t.update(fill_date=after.date[fill_i].date().isoformat(), entry=price, status="보유")
+        stop, peak = price * (1 - ap.STOCK_STOP_PCT), None
+        for n, (_, r) in enumerate(after.iloc[fill_i:fill_i + HOLD_DAYS].iterrows(), start=1):
+            t["last"], t["days"] = float(r.close), n
+            if r.low <= stop:
+                out = min(float(r.open), stop) if n > 1 else stop
+                t.update(exit_date=r.date.date().isoformat(), exit=out, why="손절", status="끝")
+                break
+            if r.close >= price * (1 + TRAIL_START):
+                peak = max(peak or 0.0, float(r.close))
+            if peak and r.close < peak * (1 - TRAIL_GIVEBACK):
+                t.update(exit_date=r.date.date().isoformat(), exit=float(r.close), why="고점 대비 -5%", status="끝")
+                break
+            if n == HOLD_DAYS:
+                t.update(exit_date=r.date.date().isoformat(), exit=float(r.close), why="기록 20거래일 마감", status="끝")
+        if t.get("exit") is not None:
+            t["ret"] = round((t["exit"] / price - 1 - ap.ROUND_TRIP_COST) * 100, 2)
+    return state
+
+
+def valid_sessions(day):
+    return [d for d in ap.sessions_between(day + timedelta(days=1), day + timedelta(days=14))][:LIMIT_DAYS]
+
+
+def alert_lines(day, rows, now):
+    from market_labels import badge
+    sessions = valid_sessions(day)
+    lines = [f"{badge('KR')} · 🧪 [시험 규칙] 공급계약 공시 뒤 눌림 후보 · {day.isoformat()} 공시",
+             "오를 가능성이 조금 더 높은 종목 목록이에요. 매매는 직접 판단하세요. 자동 주문은 없어요."]
+    if sessions and now.date() >= sessions[0] and now.hour >= 9:
+        lines.append(f"늦게 보냈어요: {sessions[0].month}/{sessions[0].day} 장이 이미 열린 뒤예요.")
+    for r in rows:
+        span = f"{sessions[0].month}/{sessions[0].day}~{sessions[-1].month}/{sessions[-1].day}" if sessions else "다음 5거래일"
+        lines += ["",
+                  f"• {r['name']} ({r['code']}) · 공시일 {r['chg']:+.1f}% · 종가 {r['close']:,.0f}원",
+                  f"  공시: {r['title']}",
+                  f"  지정가 {r['limit']:,.0f}원(종가 -3%) · {span} 유효 · 산 값 -3% 손절",
+                  "  파는 법: 종가가 산 값 +5%를 넘은 뒤, 가장 높은 종가에서 -5% 내려오면 매도"]
+    lines += ["", TRACK_RECORD, RULE_TEXT]
+    return lines
+
+
+def summary_lines(state, today, days=7):
+    from market_labels import badge
+    start = (today - timedelta(days=days - 1)).isoformat()
+    trades = state.get("trades", [])
+    new = [t for t in trades if t["signal_date"] >= start]
+    judged = [t for t in trades if t.get("hit10") is not None]
+    done = [t for t in trades if t.get("exit_date") and t["exit_date"] >= start]
+    total = [t for t in trades if t.get("ret") is not None]
+    pct = lambda xs: f"{np.mean(xs) * 100:.0f}%" if xs else "-"
+    lines = [f"{badge('KR')} · 🧪 [시험 규칙] 공급계약 눌림 후보 주간 정리 · {today.isoformat()}",
+             f"이번 주 후보 {len(new)}건, 지정가 체결 {sum(1 for t in new if t.get('entry'))}건",
+             f"5일이 지난 후보 {len(judged)}건: 5일 안 +10% 닿음 {pct([t['hit10'] for t in judged])}, "
+             f"5일 뒤 오른 채 끝남 {pct([t['close5'] > 0 for t in judged])} (연구 39% · 48%)",
+             f"이번 주 끝난 계획 {len(done)}건"
+             + (f", 평균 {np.mean([t['ret'] for t in done]):+.2f}%" if done else ""),
+             f"시작 뒤 끝난 계획 {len(total)}건"
+             + (f", 평균 {np.mean([t['ret'] for t in total]):+.2f}%, 손절 {sum(t['why'] == '손절' for t in total)}건" if total else "")]
+    for t in done[:10]:
+        lines.append(f"• {t['name']} ({t['code']}) · {t['why']} · {t['ret']:+.2f}% ({t['days']}일)")
+    for t in [t for t in new if not t.get("exit_date")][:10]:
+        peak = f" · 5일 안 최고 {t['max5']:+.1f}%" if t.get("max5") is not None else ""
+        lines.append(f"• {t['signal_date']} {t['name']} ({t['code']}) · 지정가 {t['limit']:,.0f}원 · {t['status']}{peak}")
+    lines.append(RULE_TEXT)
+    return lines
+
+
+def load_state(path):
+    p = Path(path)
+    return json.loads(p.read_text()) if p.exists() else {"trades": [], "days": {}, "summaries": {}}
+
+
+def run(now, panel, state, api_key, *, get=None, send=None, alerts=True):
+    """Read recent sessions' filings, record new candidates, send them once, settle the rest."""
+    today = ap.last_closed_session(now)
+    have = set(pd.to_datetime(panel.date).dt.date) if len(panel) else set()
+    days_state = state.setdefault("days", {})
+    sender = ap.send if send is None else send
+    sent_rows = []
+    for day in ap.previous_sessions(today, CATCH_UP):
+        record = days_state.get(day.isoformat(), {})
+        # A session is final once read on a later date or after 20:00 on the day itself.
+        if record.get("final"):
+            continue
+        if day not in have:
+            print(f"{day}: price data not ready"); continue
+        frame = session_frame(panel, day)
+        filings = contract_filings(api_key, day, dict(zip(frame.index, frame["name"])), get=get)
+        if filings is None:
+            print(f"{day}: DART list unavailable"); continue
+        known = {t["code"] for t in state["trades"] if t["signal_date"] == day.isoformat()}
+        fresh = [dict(r, limit=limit_price(r["close"]), signal_date=day.isoformat(),
+                      recorded_at=now.isoformat()) for r in candidates(frame, filings) if r["code"] not in known]
+        if fresh and alerts:
+            if sender(alert_lines(day, fresh, now)) <= 0:
+                print(f"{day}: Telegram not sent; will retry"); continue
+        for r in fresh:
+            r["alerted"] = bool(alerts)
+        state["trades"].extend(fresh)
+        sent_rows += fresh
+        final = now.date() > day or now.hour >= 20
+        days_state[day.isoformat()] = dict(final=final, filings=len(filings),
+                                           candidates=sorted(known | {r["code"] for r in fresh}), read_at=now.isoformat())
+    if len(panel):
+        settle(state, panel)
+    if ap.ends_week(today) and not state.setdefault("summaries", {}).get(today.isoformat()) and alerts:
+        if sender(summary_lines(state, today)) > 0:
+            state["summaries"][today.isoformat()] = True
+    return sent_rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--panel", default="ai-premarket-panel.csv.gz")
+    parser.add_argument("--state", default="contract-dip-state.json")
+    args = parser.parse_args()
+    api_key = os.getenv("DART_API_KEY", "").strip()
+    if not api_key:
+        print("DART_API_KEY not set; contract filings cannot be read"); return 0
+    now = datetime.now(ap.KST)
+    state = load_state(args.state)
+    panel = ap.load_panel(args.panel)
+    alerts = os.getenv("CONTRACT_DIP_ALERTS", "true").strip().lower() != "false"
+    rows = run(now, panel, state, api_key, alerts=alerts)
+    Path(args.state).write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    print(f"[시험 규칙] contract dip candidates: {[(r['code'], r['name'], r['limit']) for r in rows]}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

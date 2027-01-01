@@ -6,6 +6,8 @@ name: AI pre-open paper picks (KR)
 # no buy alert; a Friday weekly summary only). No orders are placed. AI keys are optional:
 # GEMINI_API_KEY (free tier) is tried first, ANTHROPIC_API_KEY only when the free call fails,
 # capped by vars.AI_MONTHLY_BUDGET_USD (default 10).
+# [시험 규칙] contract_dip.py sends a short list of stocks that filed a supply contract and closed
+# 0~10% higher, with a limit plan; the user trades them. vars.CONTRACT_DIP_ALERTS=false records only.
 on:
   schedule:
     - cron: '5 23 * * 0-4'    # 08:05 KST morning list
@@ -57,6 +59,7 @@ jobs:
               [[ -f restore/fund-flow-state.json ]] && cp restore/fund-flow-state.json .
               [[ -f restore/fund-flow-panel.csv.gz ]] && cp restore/fund-flow-panel.csv.gz .
               [[ -f restore/fund-flow-final-price-panel.csv.gz ]] && cp restore/fund-flow-final-price-panel.csv.gz .
+              [[ -f restore/contract-dip-state.json ]] && cp restore/contract-dip-state.json .
               break
             fi
           done
@@ -103,6 +106,15 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python fund_flow_paper.py
+      - name: "[시험 규칙] Supply-contract dip candidates (Telegram list; the user trades)"
+        if: always() && (inputs.mode == '' || inputs.mode == 'evening')
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          CONTRACT_DIP_ALERTS: ${{ vars.CONTRACT_DIP_ALERTS || 'true' }}
+        run: python contract_dip.py
       - uses: actions/upload-artifact@v4
         if: always() && inputs.mode != 'replay' && inputs.mode != 'check'
         with:
@@ -113,6 +125,7 @@ jobs:
             fund-flow-state.json
             fund-flow-panel.csv.gz
             fund-flow-final-price-panel.csv.gz
+            contract-dip-state.json
           if-no-files-found: ignore
           retention-days: 30
       - uses: actions/upload-artifact@v4

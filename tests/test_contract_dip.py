@@ -1,0 +1,138 @@
+from datetime import datetime
+
+import pandas as pd
+
+import ai_premarket as ap
+import contract_dip as cd
+
+
+def _panel(last_chg=0.03, value=6e9, days=30, code="000001", name="종목A", tail=None):
+    dates = list(pd.bdate_range("2026-11-02", periods=days))
+    rows, price = [], 10000.0
+    for i, d in enumerate(dates):
+        if i == len(dates) - 1:
+            price *= 1 + last_chg
+        rows.append(dict(date=d, code=code, name=name, mkt="STK", open=price, high=price * 1.01,
+                         low=price * 0.99, close=price, value=value, cap=1e11, inst=0.0, frgn=0.0))
+    for d, o, h, l, c in tail or ():
+        rows.append(dict(date=pd.Timestamp(d), code=code, name=name, mkt="STK", open=o, high=h, low=l,
+                         close=c, value=value, cap=1e11, inst=0.0, frgn=0.0))
+    return pd.DataFrame(rows)
+
+
+def _filing(code="000001", title="단일판매ㆍ공급계약체결"):
+    return dict(code=code, title=title, rcp="1")
+
+
+def test_candidate_needs_contract_turnover_and_a_calm_rise():
+    P = _panel(last_chg=0.03)
+    day = P.date.max()
+    frame = cd.session_frame(P, day)
+    assert [r["code"] for r in cd.candidates(frame, [_filing()])] == ["000001"]
+    assert cd.candidates(cd.session_frame(_panel(last_chg=0.12), day), [_filing()]) == []   # ran away
+    assert cd.candidates(cd.session_frame(_panel(last_chg=-0.01), day), [_filing()]) == []  # fell
+    assert cd.candidates(cd.session_frame(_panel(value=1e9), day), [_filing()]) == []       # thin
+    assert cd.candidates(cd.session_frame(_panel(name="스팩1호"), day), [_filing()]) == []
+
+
+def test_dart_list_keeps_only_same_day_contracts_without_corrections():
+    day = datetime(2026, 12, 29).date()
+    body = dict(status="000", total_page=1, list=[
+        dict(stock_code="000001", report_nm="단일판매ㆍ공급계약체결", rcept_dt="20261229", rcept_no="a"),
+        dict(stock_code="000002", report_nm="[기재정정]단일판매ㆍ공급계약체결", rcept_dt="20261229", rcept_no="b"),
+        dict(stock_code="000003", report_nm="자기주식취득결정", rcept_dt="20261229", rcept_no="c"),
+        dict(stock_code="000004", report_nm="단일판매ㆍ공급계약체결(자율공시)", rcept_dt="20261229", rcept_no="d"),
+        dict(stock_code="999999", report_nm="단일판매ㆍ공급계약체결", rcept_dt="20261229", rcept_no="e"),
+    ])
+
+    class R:
+        def json(self):
+            return body
+    names = {c: c for c in ("000001", "000002", "000003", "000004")}
+    got = cd.contract_filings("k", day, names, get=lambda *a, **k: R())
+    assert [f["code"] for f in got] == ["000001", "000004"]
+    body2 = dict(status="020")
+
+    class E:
+        def json(self):
+            return body2
+    assert cd.contract_filings("k", day, names, get=lambda *a, **k: E()) is None
+
+
+def test_limit_is_three_percent_under_the_close_on_a_tick():
+    assert cd.limit_price(10300) == 9990.0          # 9,991 floored to the 10-won tick
+    assert cd.limit_price(52000) == 50400.0         # 50,440 floored to the 100-won tick
+
+
+def test_settle_fills_then_stops_or_trails():
+    P = _panel(tail=[("2026-12-14", 10000, 10100, 9950, 10050),   # limit 9,990 touched at 9,950
+                     ("2026-12-15", 10050, 10200, 9600, 9700)])   # stop 9,690 hit
+    t = dict(code="000001", name="A", signal_date=P.date.iloc[29].date().isoformat(), close=10300.0, limit=9990.0)
+    state = cd.settle({"trades": [t]}, P)
+    t = state["trades"][0]
+    assert t["entry"] == 9990.0 and t["why"] == "손절"
+    assert round(t["exit"], 1) == round(9990 * 0.97, 1)
+
+    rise = [("2026-12-14", 10000, 10100, 9950, 10050)]
+    closes = [10600, 11200, 11800, 11100]
+    for d, c in zip(pd.bdate_range("2026-12-15", periods=4), closes):
+        rise.append((d, c, c * 1.01, c * 0.995, c))
+    P2 = _panel(tail=rise)
+    t2 = dict(code="000001", name="A", signal_date=P2.date.iloc[29].date().isoformat(), close=10300.0, limit=9990.0)
+    t2 = cd.settle({"trades": [t2]}, P2)["trades"][0]
+    assert t2["why"] == "고점 대비 -5%" and t2["exit"] == 11100
+    assert t2["max5"] > 10 and t2["hit10"] is True
+
+
+def test_unfilled_after_five_sessions():
+    tail = [(d, 10400, 10500, 10300, 10400) for d in pd.bdate_range("2026-12-14", periods=5)]
+    P = _panel(tail=tail)
+    t = dict(code="000001", name="A", signal_date=P.date.iloc[29].date().isoformat(), close=10300.0, limit=9990.0)
+    assert cd.settle({"trades": [t]}, P)["trades"][0]["status"] == "미체결"
+
+
+def test_run_sends_each_candidate_once_and_records_without_alerts(monkeypatch):
+    P = _panel(last_chg=0.03)
+    day = P.date.max().date()
+    monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
+    monkeypatch.setattr(ap, "previous_sessions", lambda end, n: [day])
+    monkeypatch.setattr(ap, "ends_week", lambda d: False)
+    monkeypatch.setattr(cd, "valid_sessions", lambda d: list(pd.bdate_range(d, periods=6).date[1:]))
+    monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [_filing()])
+    sent = []
+    send = lambda lines: sent.append(lines) or 1
+    now = datetime(day.year, day.month, day.day, 17, 0, tzinfo=ap.KST)
+    state = {"trades": [], "days": {}}
+    cd.run(now, P, state, "k", send=send)
+    cd.run(now, P, state, "k", send=send)
+    assert len(sent) == 1 and len(state["trades"]) == 1
+    text = "\n".join(sent[0])
+    assert "[시험 규칙]" in text and "자동 주문은 없어요" in text and "-3% 손절" in text and "약한 근거" in text
+    assert state["days"][day.isoformat()]["final"] is False        # read again after 20:00
+
+    quiet = {"trades": [], "days": {}}
+    cd.run(now, P, quiet, "k", send=send, alerts=False)
+    assert len(sent) == 1 and quiet["trades"][0]["alerted"] is False
+
+
+def test_failed_send_is_not_recorded(monkeypatch):
+    P = _panel(last_chg=0.03)
+    day = P.date.max().date()
+    monkeypatch.setattr(ap, "last_closed_session", lambda now: day)
+    monkeypatch.setattr(ap, "previous_sessions", lambda end, n: [day])
+    monkeypatch.setattr(ap, "ends_week", lambda d: False)
+    monkeypatch.setattr(cd, "valid_sessions", lambda d: [])
+    monkeypatch.setattr(cd, "contract_filings", lambda *a, **k: [_filing()])
+    state = {"trades": [], "days": {}}
+    cd.run(datetime(day.year, day.month, day.day, 21, 0, tzinfo=ap.KST), P, state, "k", send=lambda lines: 0)
+    assert state["trades"] == [] and day.isoformat() not in state["days"]
+
+
+def test_weekly_summary_reports_hit_rate():
+    trades = [dict(code="1", name="A", signal_date="2026-12-28", limit=100.0, status="끝", hit10=True, close5=2.0,
+                   max5=12.0, exit_date="2026-12-30", ret=4.0, why="고점 대비 -5%", days=3, entry=100.0),
+              dict(code="2", name="B", signal_date="2026-12-28", limit=100.0, status="끝", hit10=False, close5=-1.0,
+                   max5=3.0, exit_date="2026-12-29", ret=-3.3, why="손절", days=1, entry=100.0)]
+    lines = cd.summary_lines({"trades": trades}, datetime(2026, 12, 30).date())
+    text = "\n".join(lines)
+    assert "+10% 닿음 50%" in text and "오른 채 끝남 50%" in text and "손절 1건" in text
