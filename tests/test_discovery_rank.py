@@ -1,11 +1,13 @@
+import copy
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
 import scanner
-from discovery_rank import (BUY_BLOCKED_WARNING, SECTION_HEADING, attach, build_discovery_ranking,
-                            buy_blocked, factor_tags, format_item, format_lines,
-                            format_section, shown_codes)
+from discovery_rank import (BUY_BLOCKED_WARNING, DISCOVERY_COVERAGE_FLOOR, SECTION_HEADING,
+                            attach, build_discovery_ranking, buy_blocked, discovery_score,
+                            factor_tags, format_item, format_lines, format_section,
+                            shown_codes)
 from preopen_signals import evaluate_preopen
 from telegram_text import ordered_report, split_telegram_text
 
@@ -361,6 +363,134 @@ class DiscoveryWiringTests(unittest.TestCase):
         for i in range(10):
             self.assertIn(f'{i + 1}. 아주긴종목이름테스트종목{i}', joined)
         self.assertIn(SECTION_HEADING, joined)
+
+
+
+class DiscoveryCoverageCorrectionTests(unittest.TestCase):
+    """PR5 — 발굴 랭킹 한정 결측치 감점 보정(매수 심사는 그대로)."""
+
+    def test_positive_missing_dimension_is_corrected_at_or_above_coverage_floor(self):
+        # direction .20, coverage .80, priced_in .20 → 50*.20*(1/.80−1)*(1−.20) = +2.0점
+        adjusted = make_row('A.KS', '결측보정', 60.0, company_forecast=dict(
+            direction_score=.20, data_coverage=.80, priced_in_fraction=.20,
+            missing_dimensions=['events']))
+        untouched = make_row('B.KS', '완전', 61.0, company_forecast=dict(
+            direction_score=.30, data_coverage=1.0, priced_in_fraction=.0,
+            missing_dimensions=[]))
+        # 하한 미만(0.50)은 보정했다면 74.0점이 되어 1위로 뛰었을 행 — 보정하지 않는다.
+        below_floor = make_row('C.KS', '하한미만', 59.0, company_forecast=dict(
+            direction_score=.30, data_coverage=.50, priced_in_fraction=.0,
+            missing_dimensions=['sector_pressure', 'events']))
+        ranking = build_discovery_ranking(make_report([adjusted, untouched, below_floor]), 'KR')
+        self.assertEqual([item['symbol'] for item in ranking['items']], ['A.KS', 'B.KS', 'C.KS'])
+        first = ranking['items'][0]
+        self.assertEqual(first['composite_score'], 60.0)        # 기존 필드: 원래 종합점수 보존
+        self.assertEqual(first['discovery_score'], 62.0)       # 보정 후 랭킹 점수
+        self.assertEqual(first['score_adjustment'], 2.0)
+        self.assertTrue(first['coverage_adjusted'])
+        self.assertEqual(first['data_coverage'], .80)
+        self.assertEqual(first['missing_dimensions'], ['이벤트'])
+        self.assertIn('62.0 (보정 전 60.0)', format_item(first))
+        self.assertIn('커버리지 80%', format_item(first))
+        self.assertEqual(ranking['coverage_floor'], DISCOVERY_COVERAGE_FLOOR)
+        self.assertEqual(ranking['ranking_basis'], 'discovery_score_desc')
+
+        second = ranking['items'][1]
+        self.assertEqual((second['composite_score'], second['discovery_score']), (61.0, 61.0))
+        self.assertEqual(second['score_adjustment'], 0.0)
+        self.assertFalse(second['coverage_adjusted'])
+        self.assertNotIn('보정 전', format_item(second))
+
+        third = ranking['items'][2]
+        self.assertEqual((third['composite_score'], third['discovery_score']), (59.0, 59.0))
+        self.assertFalse(third['coverage_adjusted'])
+        self.assertNotIn('보정 전', format_item(third))
+
+    def test_discovery_score_formula_and_boundary(self):
+        # priced_in .0 → 50*.20*(1/.80−1) = +2.5점
+        self.assertEqual(discovery_score(dict(
+            composite_score=60.0, direction_score=.20, data_coverage=.80,
+            priced_in_fraction=.0)), (62.5, True, 2.5))
+        # 정확해야 하는 경계 0.70: 50*.20*(1/.70−1) = +4.2857 → +4.3점
+        self.assertEqual(discovery_score(dict(
+            composite_score=60.0, direction_score=.20, data_coverage=.70,
+            priced_in_fraction=.0)), (64.3, True, 4.3))
+        # 100점 상한 유지
+        score, adjusted, adjustment = discovery_score(dict(
+            composite_score=99.0, direction_score=.90, data_coverage=.70,
+            priced_in_fraction=.0))
+        self.assertEqual((score, adjusted, adjustment), (100.0, True, 1.0))
+
+    def test_coverage_below_floor_or_missing_inputs_not_corrected(self):
+        for coverage in (.69, .62, .50):
+            self.assertEqual(discovery_score(dict(
+                composite_score=55.0, direction_score=.30, data_coverage=coverage,
+                priced_in_fraction=.0)), (55.0, False, 0.0))
+        # direction_score/priced_in_fraction 없는 옛·합성 입력은 보정하지 않는다.
+        self.assertEqual(discovery_score(dict(composite_score=55.0, data_coverage=.90)),
+                         (55.0, False, 0.0))
+        self.assertEqual(discovery_score(dict(composite_score=None, data_coverage=.90)),
+                         (None, False, 0.0))
+        self.assertEqual(discovery_score(None), (None, False, 0.0))
+
+    def test_negative_direction_or_weak_score_not_corrected(self):
+        # 음의 방향: 더 떨어뜨리지도, 완화하지도 않는다.
+        self.assertEqual(discovery_score(dict(
+            composite_score=40.0, direction_score=-.20, data_coverage=.80,
+            priced_in_fraction=.0)), (40.0, False, 0.0))
+        # 방향 0
+        self.assertEqual(discovery_score(dict(
+            composite_score=50.0, direction_score=.0, data_coverage=.80,
+            priced_in_fraction=.0)), (50.0, False, 0.0))
+        # 방향은 양수지만 원점수가 50 미만(약세) — 음수 완화 금지
+        self.assertEqual(discovery_score(dict(
+            composite_score=47.0, direction_score=.10, data_coverage=.80,
+            priced_in_fraction=.0)), (47.0, False, 0.0))
+
+        weak = make_row('W.KS', '약세', 44.0, company_forecast=dict(
+            direction_score=-.25, data_coverage=.80, priced_in_fraction=.0,
+            missing_dimensions=['events']))
+        strong = make_row('S.KS', '강세', 60.0, company_forecast=dict(
+            direction_score=.20, data_coverage=.80, priced_in_fraction=.0,
+            missing_dimensions=['events']))
+        ranking = build_discovery_ranking(make_report([weak, strong]), 'KR')
+        weak_item = next(item for item in ranking['items'] if item['symbol'] == 'W.KS')
+        self.assertEqual((weak_item['composite_score'], weak_item['discovery_score']), (44.0, 44.0))
+        self.assertFalse(weak_item['coverage_adjusted'])
+        self.assertNotIn('보정 전', format_item(weak_item))
+        self.assertEqual([item['symbol'] for item in ranking['items']], ['S.KS', 'W.KS'])
+
+    def test_correction_stays_out_of_buy_decision_thresholds_and_exit_policy(self):
+        from entry_policy import (EARLY_ENTRY_SCORE_FLOOR, FUND_SCORE_FLOOR,
+                                  MIN_CATALYST_COMPOSITE_SCORE, MIN_COMPOSITE_SCORE,
+                                  MIN_NET_REWARD_RISK)
+        from exit_policy import FUND_STOP_PCT, STOCK_STOP_PCT
+        self.assertEqual((MIN_COMPOSITE_SCORE, FUND_SCORE_FLOOR, EARLY_ENTRY_SCORE_FLOOR,
+                          MIN_CATALYST_COMPOSITE_SCORE, MIN_NET_REWARD_RISK),
+                         (56.0, 53.0, 53.0, 50.0, 1.42))
+        self.assertEqual((FUND_STOP_PCT, STOCK_STOP_PCT), (.02, .03))
+
+        # 원점수 55.6(<56, 문턱 미달)이지만 보정하면 57.9(≥56)가 되는 종목.
+        row = make_row('000001.KS', '경계', 55.6, company_forecast=dict(
+            direction_score=.20, data_coverage=.80, priced_in_fraction=.10))
+        forecast_before = copy.deepcopy(row['company_forecast'])
+        report = make_report([row])
+        evaluate_preopen(report, '2026-11-18', AT)
+        # 기존 매매 판정·원점수·예측 객체는 변하지 않는다.
+        self.assertEqual(row['preopen_decision'], 'composite_score_below_policy')
+        self.assertIsNone(row.get('preopen_signal'))
+        self.assertEqual(row['company_forecast'], forecast_before)
+        item = report['discovery_ranking']['KR']['items'][0]
+        self.assertEqual((item['composite_score'], item['discovery_score']), (55.6, 57.9))
+        self.assertTrue(item['coverage_adjusted'])
+        self.assertTrue(item['buy_blocked'])
+
+        # discovery가 없을 때와 판정·추천이 완전히 같다.
+        plain = make_report([make_row('000001.KS', '경계', 55.6, company_forecast=dict(
+            direction_score=.20, data_coverage=.80, priced_in_fraction=.10))])
+        baseline = evaluate_preopen(plain, '2026-11-18', AT)
+        self.assertEqual(report['buy_evaluation'], baseline)
+        self.assertEqual(plain['results'][0]['preopen_decision'], 'composite_score_below_policy')
 
 
 if __name__ == '__main__':

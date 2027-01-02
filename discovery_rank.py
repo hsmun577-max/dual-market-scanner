@@ -9,8 +9,14 @@
 이 레이어는 주문·매수 계획을 만들지 않는다. ④ 매수 신호와 섞지 않고, ⑦ 섹션으로만
 표시하며, 기존 매매 심사에서 걸러졌는지는 `buy_blocked` 불리언으로만 남긴다(제외 사유
 문구는 기록하지 않는다). 텔레그램 줄에는 걸러진 종목에 `⚠️ 사지 마!`만 짧게 붙인다.
-랭킹 v0는 새 가중치를 만들지 않는다: `composite_score` 내림차순 → 동점 시
+랭킹 v0는 새 가중치를 만들지 않는다: 점수 내림차순 → 동점 시
 `relative_strength`, `volume_ratio`, `average_turnover`, `symbol`.
+
+2027-01-02 PR5 — 발굴 랭킹 한정 결측치 감점 보정: `company_forecast.py:452~456`은 결측 축의
+가중치를 0으로 두고 `coverage`로 나누지 않아, 결측이 있는 종목은 그 축이 +1일 때 받을 수
+있던 만큼의 점수를 잃는다. 발굴 랭킹에서만 양(+)의 종목에 한해 가용 가중치 합이 `0.70` 이상이면
+방향을 `coverage`로 재정규화해 보정한 `discovery_score`로 줄을 세운다. 음의 방향·원점수 50
+미만은 보정하지 않고, 매수 심사(`composite_score`·문턱·R:R·지정가)는 한 글자도 바뀌지 않는다.
 """
 from __future__ import annotations
 
@@ -21,6 +27,10 @@ from candidate_selection import index_symbol_for, is_inverse, average_turnover
 from exit_policy import classify_asset
 
 DEFAULT_LIMIT = 10
+# 결측치 감점 보정(PR5)은 발굴 랭킹 전용이다. 가용 가중치 합이 이 값 이상일 때만
+# 재정규화하고, 그 미만은 남은 축이 너무 적어 한 축만으로 점수가 부풀려지므로 보정하지 않는다.
+DISCOVERY_COVERAGE_FLOOR = 0.70
+NEUTRAL_SCORE = 50.0
 NEAR_52W_HIGH_RATIO = 0.95
 VOLUME_TAG_RATIO = 2.0
 SECTION_HEADING = "⑦ 상승 후보 TOP 10 · 발굴 (매수 신호 아님)"
@@ -66,6 +76,43 @@ def _number(value):
     except (TypeError, ValueError):
         return None
     return result if math.isfinite(result) else None
+
+
+def discovery_score(forecast):
+    """발굴 랭킹 전용 점수 — 결측 축이 있는 양(+)의 종목만 가용 가중치로 재정규화한다.
+
+    `company_forecast.build_company_forecast`(452~456행)는 결측 축의 가중치를 0으로 두고
+    `coverage`로 나누지 않는다. 그래서 결측이 하나 있으면 그 축이 +1이었을 때 받을 수 있던
+    만큼(축마다 최대 3~10점)이 빠진다. 이 함수는 그 감점을 발굴 랭킹에서만 되돌린다.
+    반환: `(discovery_score, adjusted, adjustment)`.
+
+    - `coverage`(가용 가중치 합)가 `DISCOVERY_COVERAGE_FLOOR`(0.70) 이상일 때만 보정한다.
+      그 미만은 남은 축이 너무 적어(예: 차트 한 축 0.18) 재정규화가 점수를 부풀리므로 미보정.
+    - 방향(`direction_score`)이 0 이하이거나 원점수(`composite_score`)가 50 미만(약세)이면
+      보정하지 않는다. 결측으로 억울하게 깎인 양의 신호만 되돌리고 나쁜 신호는 그대로 둔다.
+    - `composite_score = 50 + 50*after_pricing`, `after_pricing = direction*(1-priced_in) + ...`
+      이므로 방향을 `direction/coverage`로 재정규화한 변화분은
+      `50*direction*(1/coverage - 1)*(1-priced_in)` 점이다.
+    """
+    forecast = forecast or {}
+    raw = _number(forecast.get("composite_score"))
+    if raw is None:
+        return None, False, 0.0
+    direction = _number(forecast.get("direction_score"))
+    coverage = _number(forecast.get("data_coverage"))
+    priced_in = _number(forecast.get("priced_in_fraction"))
+    if (direction is None or coverage is None or priced_in is None
+            or direction <= 0 or raw < NEUTRAL_SCORE
+            or coverage >= 1.0 or coverage < DISCOVERY_COVERAGE_FLOOR - 1e-9):
+        return raw, False, 0.0
+    adjustment = 50.0 * direction * (1.0 / coverage - 1.0) * (1.0 - priced_in)
+    if adjustment <= 0:
+        return raw, False, 0.0
+    score = round(min(100.0, raw + adjustment), 1)
+    adjustment = round(score - raw, 1)
+    if adjustment <= 0:
+        return raw, False, 0.0
+    return score, True, adjustment
 
 
 def _caveat_labels():
@@ -186,6 +233,7 @@ def _item(row, rank, report, market, themes):
     missing_keys = [str(key) for key in (forecast.get("missing_dimensions") or [])]
     labels = _caveat_labels()
     plan = row.get("preopen_signal") or {}
+    score, adjusted, adjustment = discovery_score(forecast)
     return {
         "rank": rank,
         "symbol": symbol,
@@ -197,6 +245,9 @@ def _item(row, rank, report, market, themes):
         "inverse": bool(is_inverse(symbol, name, row.get("asset_type") or "")),
         "close": _number(values.get("price")),
         "composite_score": _number(forecast.get("composite_score")),
+        "discovery_score": score,
+        "score_adjustment": adjustment,
+        "coverage_adjusted": adjusted,
         "data_coverage": _number(forecast.get("data_coverage")),
         "factor_tags": factor_tags(row, theme=theme),
         "market_regime": _market_regime(row, report, market if market is not None else row.get("market")),
@@ -224,7 +275,8 @@ def _sort_key(row):
         number = _number(value)
         return number if number is not None else float("-inf")
 
-    return (-rank(forecast.get("composite_score")), -rank(values.get("relative_strength")),
+    score = discovery_score(forecast)[0]
+    return (-rank(score), -rank(values.get("relative_strength")),
             -rank(values.get("volume_ratio")), -rank(average_turnover(values)),
             str(row.get("symbol") or ""))
 
@@ -275,7 +327,8 @@ def build_discovery_ranking(report, market, limit=DEFAULT_LIMIT, *, previous_ses
         "as_of_session": str(as_of) if as_of else None,
         "generated_at": generated_at if isinstance(generated_at, str) else None,
         "limit": int(limit),
-        "ranking_basis": "composite_score_desc",
+        "ranking_basis": "discovery_score_desc",
+        "coverage_floor": DISCOVERY_COVERAGE_FLOOR,
         "read_only": True,
         "inline_signal": False,
         "evaluated_rows": len(candidates) + incomplete,
@@ -387,7 +440,7 @@ def _ranking_items(ranking, limit=None):
 
 def _header_line(as_of):
     date_text = f"{str(as_of)[5:7]}/{str(as_of)[8:10]}" if as_of else "기준일 미확인"
-    return (f"기준: 종합점수순 · {date_text} 종가 · 주문·매수 계획 아님"
+    return (f"기준: 결측보정 점수순 · {date_text} 종가 · 주문·매수 계획 아님"
             f" · ④ 매수 신호와 별개")
 
 
@@ -401,8 +454,14 @@ def format_item(item):
     symbol = item.get("symbol")
     kind = _display_kind(item)
     code = f"{symbol} · {kind}" if kind else str(symbol)
-    score = _number(item.get("composite_score"))
+    score = _number(item.get("discovery_score"))
+    if score is None:
+        score = _number(item.get("composite_score"))
     parts = [f"{rank}. {name} ({code})" + (f" {score:.1f}" if score is not None else "")]
+    if item.get("coverage_adjusted"):
+        raw_score = _number(item.get("composite_score"))
+        if raw_score is not None:
+            parts[-1] += f" (보정 전 {raw_score:.1f})"
     if item.get("buy_blocked"):
         parts.append(BUY_BLOCKED_WARNING)
     tags = _display_tags(item)
