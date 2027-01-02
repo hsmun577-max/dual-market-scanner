@@ -4229,7 +4229,15 @@ def main():
         theme_observations = {code: item for code, item in theme_observations.items()
                               if code not in filing_observations}
         if overseas:
-            symbols = us_market_watch.subscriptions(us_ranked, economic_symbols)
+            import us_policy_watch
+            policy_picks, policy_audit = us_policy_watch.observe(
+                us_ranked, previous_session.isoformat(),
+                calendar.session_close(previous_session).to_pydatetime(),
+                datetime.now(local_zone))
+            symbols = us_market_watch.subscriptions(
+                us_ranked, [*economic_symbols, *(p["code"] for p in policy_picks)])
+            policy_audit["assigned"] = [p["symbol"] for p in policy_picks if p["code"] in symbols]
+            us_discovery["official_policy_watch"] = policy_audit
             us_discovery['stream_assigned'] = len(symbols)
             us_discovery['stream_ids'] = symbols
             us_discovery['stream_selection'] = 'dynamic_no_fixed_symbols'

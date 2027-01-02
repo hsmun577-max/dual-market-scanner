@@ -31,7 +31,7 @@ def load(symbol, market, *, request=requests.get):
         return None
 
 
-def choose(stale, failed, day, *, limit=MAX_RETRY):
+def choose(stale, failed, day, *, limit=MAX_RETRY, prior=None):
     """Give both failure kinds chances, and rotate large groups between trading dates."""
     def rotate(items):
         pool = sorted(set(items))
@@ -40,10 +40,13 @@ def choose(stale, failed, day, *, limit=MAX_RETRY):
         offset = (day.toordinal() * 127) % len(pool)
         return pool[offset:] + pool[:offset]
 
-    old, empty = rotate(stale), rotate(failed)
-    reserve = min(len(empty), limit // 2)
-    take_old = min(len(old), limit - reserve)
-    return old[:take_old] + empty[:limit - take_old]
+    targets = set(stale) | set(failed)
+    priority = sorted(targets & (prior or {}).keys(), key=lambda s: (-prior[s], s))[:limit // 2]
+    remaining = limit - len(priority)
+    old, empty = rotate(set(stale) - set(priority)), rotate(set(failed) - set(priority))
+    reserve = min(len(empty), remaining // 2)
+    take_old = min(len(old), remaining - reserve)
+    return priority + old[:take_old] + empty[:remaining - take_old]
 
 
 def batch(symbols, market):

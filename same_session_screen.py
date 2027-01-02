@@ -61,3 +61,39 @@ def load(root=Path("prior-daily")):
                 yield json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError, TypeError):
             continue
+
+
+def prior_liquidity(archives, market, expected, now, gap_codes):
+    """Previous completed-session turnover is queue priority, never a replacement price."""
+    from exchange_calendars import get_calendar
+    from candidate_selection import MIN_AVERAGE_TURNOVER, meets_price_floor, instrument_rejection_reason
+    cal = get_calendar("XNYS" if market == "US" else "XKRX")
+    prior = cal.previous_session(expected).date().isoformat()
+    close = cal.session_close(prior).to_pydatetime()
+    candidates = set(gap_codes)
+    latest = {}
+    for archive in archives:
+        generated = _time(archive.get("generated_at"))
+        if (not archive.get("full_market_scan") or not generated or not close <= generated <= now
+                or (archive.get("price_freshness") or {}).get(market, {}).get("expected_session") != prior):
+            continue
+        for row in archive.get("results") or ():
+            symbol = row.get("symbol")
+            values = row.get("indicators") or {}
+            observed = _time(row.get("data_checked_at"))
+            if (symbol not in candidates or row.get("market") != market
+                    or values.get("data_date") != prior or not observed or not close <= observed <= generated):
+                continue
+            price = values.get("price")
+            turnover = values.get("average_turnover_20d")
+            if (not isinstance(turnover, (int, float)) or isinstance(turnover, bool)
+                    or not math.isfinite(turnover) or turnover < 0
+                    or not isinstance(price, (int, float)) or isinstance(price, bool)
+                    or not math.isfinite(price) or price <= 0):
+                continue
+            previous = latest.get(symbol)
+            if previous is None or generated > previous[0]:
+                latest[symbol] = (generated, turnover, price, row.get("name"), row.get("asset_type", ""))
+    return {symbol: turnover for symbol, (_, turnover, price, name, asset) in latest.items()
+            if turnover >= MIN_AVERAGE_TURNOVER[market] and meets_price_floor(symbol, market, price)
+            and not instrument_rejection_reason(symbol, name, asset)}
