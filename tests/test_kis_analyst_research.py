@@ -70,7 +70,7 @@ def test_bad_source_and_unavailable_data_do_not_make_a_signal_or_fake_read():
                   now=lambda:AT,clock=lambda:0)
     assert out["reads"][CODE]["estimate"]["status"]=="provider_unavailable"
     assert "eps_changes" not in out["reads"][CODE] and out["history"][CODE]==[old]
-    r0=report();r0["results"][0]["indicators"]["average_turnover_20d"]=3_999_999_999
+    r0=report();r0["results"][0]["indicators"]["average_turnover_20d"]=3_699_999_999
     assert r.shortlist(r0,"2026-12-23",AT)==[]
 
 
