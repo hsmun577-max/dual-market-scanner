@@ -1,7 +1,7 @@
 """Private Telegram status for recorded scanner-signal positions, never account holdings."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import json
 import math
 import os
@@ -190,6 +190,35 @@ def load_states(at, runner=subprocess.run):
     return states, max(recent, default=None), fully_covered
 
 
+NXT_AFTER_HOURS = (time(15, 40), time(20, 0))
+
+
+def nxt_after_hours(market, at):
+    """Whether NXT's after-market (15:40–20:00 KST) is trading on a KRX session day."""
+    local = at.astimezone(KR_ZONE)
+    if market != "KR" or not NXT_AFTER_HOURS[0] <= local.time() < NXT_AFTER_HOURS[1]:
+        return False
+    from exchange_calendars import get_calendar
+    return bool(get_calendar("XKRX").is_session(local.date().isoformat()))
+
+
+def nxt_quote(symbol, at, client):
+    """The NXT after-market last trade with a real two-sided book, or None.
+
+    Only names listed on NXT trade there; any other name has no NXT book and keeps the
+    KRX close.
+    """
+    import rest_fallback
+    try:
+        quote = rest_fallback.domestic_quote(client, symbol.split(".")[0], market="NXT")
+    except Exception:
+        return None
+    value = positive((quote or {}).get("price"))
+    if value is None:
+        return None
+    return value, f"{at.astimezone(KR_ZONE):%m/%d %H:%M} NXT 애프터장", at
+
+
 def quote_for(market, symbol, at, client=None):
     from live_quote import fetch, session_state
     if session_state(market, at) == "open" and client is not None:
@@ -197,6 +226,10 @@ def quote_for(market, symbol, at, client=None):
         value = positive(tick.get("price")) if tick.get("status") == "observed" else None
         if value is not None:
             return value, f"{at.astimezone(KR_ZONE):%m/%d %H:%M} 장중 조회", at
+    if client is not None and nxt_after_hours(market, at):
+        after = nxt_quote(symbol, at, client)
+        if after is not None:
+            return after
 
     # Without a verified current quote, use only the most recent completed close.
     # A suspended name or a stale data provider is not advertised as current.
@@ -216,13 +249,16 @@ def quote_for(market, symbol, at, client=None):
     from exchange_calendars import get_calendar
     close = get_calendar("XKRX" if market == "KR" else "XNYS").session_close(
         session.isoformat()).to_pydatetime()
-    return value, f"{session:%m/%d} 종가", close
+    # During the session a close is not today's price: say the live read failed.
+    missed = " · 현재가 조회 실패" if session_state(market, at) == "open" else ""
+    return value, f"{session:%m/%d} 종가{missed}", close
 
 
 def quotes_for(rows, at):
     from live_quote import _client, session_state
     client = None
-    if any(session_state(row["market"], at) == "open" for row in rows):
+    if any(session_state(row["market"], at) == "open" or nxt_after_hours(row["market"], at)
+           for row in rows):
         client, _ = _client()
 
     def worker(row):
@@ -236,13 +272,33 @@ def quotes_for(rows, at):
         return list(pool.map(worker, rows))
 
 
-def reply(at, load=load_states, lookup=quotes_for):
+def manual_lines(market, at, compact):
+    """The user's own registered holdings; never fails the scanner part of the reply."""
+    try:
+        from manual_holdings import market_lines
+        return market_lines(market, at, compact=compact)
+    except Exception as exc:
+        print(f"Manual holdings unavailable ({type(exc).__name__})", flush=True)
+        return ["직접 등록한 보유 종목을 읽지 못했어요."]
+
+
+def reply(at, load=load_states, lookup=quotes_for, manual=None):
+    own = (manual or manual_lines)(None, at, False)
+    scanner = scanner_reply(at, load, lookup)
+    return "\n\n".join([*(["\n".join(own)] if own else []), scanner])
+
+
+def scanner_reply(at, load=load_states, lookup=quotes_for):
     states, newest, complete = load(at)
     if newest is None:
         return "스캐너 보유 기록을 확인할 수 없어요. 실제 보유 여부를 뜻하지 않아요."
     rows = merged_positions(states, at)
     stamp = newest.astimezone(KR_ZONE).strftime("%m/%d %H:%M")
-    lines = [f"스캐너 보유 감시 {len(rows)}건 · 저장 기록 {stamp} (한국시간)",
+    from market_labels import MIXED_BADGE, badge, tag
+    markets = [name for name in ("KR", "US") if any(row.get("market") == name for row in rows)]
+    mixed = len(markets) > 1
+    head = badge(markets[0]) if len(markets) == 1 else MIXED_BADGE if mixed else ""
+    lines = [((head + " · ") if head else "") + f"스캐너 보유 감시 {len(rows)}건 · 저장 기록 {stamp} (한국시간)",
              "매수 신호 기준 가정 · 실제 체결 미확인 · 진행 중 알림 미반영"]
     if not complete:
         lines.append("일부 감시 기록을 확인하지 못했어요.")
@@ -252,6 +308,7 @@ def reply(at, load=load_states, lookup=quotes_for):
     shown_return = False
     for row, tick in zip(rows, prices, strict=True):
         us = row["market"] == "US"
+        prefix = (tag(row["market"]) + " ") if mixed and tag(row["market"]) else ""
         def fmt(value):
             if value is None:
                 return "미확인"
@@ -264,7 +321,7 @@ def reply(at, load=load_states, lookup=quotes_for):
         expiry = contract.get("hold_sessions", row.get("hold_sessions"))
         code = row["symbol"] if us else row["symbol"].split(".")[0]
         entered = timestamp(row.get("entry_at"))
-        lines += ["", f"• {row.get('name') or code} ({code}) · {entered.astimezone(KR_ZONE):%m/%d}",
+        lines += ["", f"• {prefix}{row.get('name') or code} ({code}) · {entered.astimezone(KR_ZONE):%m/%d}",
                   f"  매수가(신호) {fmt(entry)}"]
         if contract.get("mode") == "time_only":
             lines.append(f"  목표·고정 손절 없음 · {expiry or '미확인'}거래일 기준")
@@ -289,7 +346,13 @@ if __name__ == "__main__":
     print(json.dumps(result, ensure_ascii=False))
 
 
-def compact_report_rows(market, at, load=load_states):
+def compact_report_rows(market, at, load=load_states, manual=None):
+    """The user's registered holdings first, then saved scanner signals."""
+    own = (manual or manual_lines)(market, at, True)
+    return [*own, *scanner_report_rows(market, at, load)]
+
+
+def scanner_report_rows(market, at, load=load_states):
     """Read saved scanner signals only; ongoing actions and fills are not inferred."""
     from exit_watch import format_block
     try:

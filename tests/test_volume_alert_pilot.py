@@ -44,7 +44,7 @@ def test_only_incremental_alerts_are_labelled_against_existing_policy():
 
 
 def test_liquidity_type_quote_support_and_continuation_gates_remain():
-    assert verdict(140, turnover=3_999_999_999)[0] != "buy_signal"
+    assert verdict(140, turnover=3_699_999_999)[0] != "buy_signal"
     assert verdict(140, turnover=None)[0] != "buy_signal"
     assert verdict(140, stock_type="ETF")[0] != "buy_signal"
     assert verdict(140, stock_type=None)[0] != "buy_signal"

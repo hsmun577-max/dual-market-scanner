@@ -31,16 +31,37 @@ FRESH_WINDOWS = {
 }
 KR_LEADERS_FRESH_AFTER, KR_LEADERS_FRESH_UNTIL = FRESH_WINDOWS["KRX-leaders"]
 
+# Windows timed from the regular open. On a late-open session (the first session of the year
+# opens at 10:00) they move with it; the 13:15 afternoon window and NXT do not.
+LATE_OPEN_WINDOWS = ("KRX", "KRX-leaders")
+
+
+def late_open_delay(day) -> timedelta:
+    """How much later than 09:00 KRX opens on ``day`` (offline calendar); 0 when on time or unknown."""
+    try:
+        import exchange_calendars
+        cal = exchange_calendars.get_calendar("XKRX")
+        if not cal.is_session(day.isoformat()):
+            return timedelta(0)
+        opens = cal.session_open(day.isoformat()).tz_convert("Asia/Seoul")
+    except Exception:
+        return timedelta(0)
+    delay = timedelta(hours=opens.hour - 9, minutes=opens.minute)
+    return delay if delay > timedelta(0) else timedelta(0)
+
 
 def plan(window: str, now: datetime) -> dict:
     zone = ZoneInfo("America/New_York" if window.startswith("US-") else "Asia/Seoul")
     local = now.astimezone(zone)
     hour, minute, lead = WINDOWS[window]
-    opens = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    usual = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    late = late_open_delay(local.date()) if window in LATE_OPEN_WINDOWS else timedelta(0)
+    opens = usual + late
     start = opens - timedelta(minutes=lead)
     reason = (
         "weekend" if local.weekday() >= 5 else
-        "outside_prep_window" if local < start - timedelta(minutes=75) else
+        # The usual crons still start the preparation on a late-open day.
+        "outside_prep_window" if local < usual - timedelta(minutes=lead + 75) else
         "collection_window_already_started" if local >= opens else
         "ready"
     )
@@ -50,6 +71,88 @@ def plan(window: str, now: datetime) -> dict:
         "eligible": reason == "ready", "reason": reason,
     }
 
+
+
+def exchange_session(window: str, day: str):
+    """True or False from the exchange calendar for the window's venue; None if unavailable.
+
+    The calendar is offline data (no network), read only when a window was missed.
+    """
+    try:
+        import exchange_calendars
+    except ImportError:
+        return None
+    venue = "XNYS" if window.startswith("US-") else "XKRX"
+    return bool(exchange_calendars.get_calendar(venue).is_session(day))
+
+
+def _gh(path):
+    import subprocess
+    out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=30)
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip()[:200])
+    return json.loads(out.stdout)
+
+
+def covered_by_other_run(window: str, session: str, gh=_gh):
+    """Id of another successful run of this workflow that collected ``window`` for ``session``.
+
+    GitHub often starts a scheduled run hours late; by then the watchdog's recovery run (or an
+    earlier on-time run) has already collected the window and sent its alerts. Such a late run
+    missed nothing. A run counts only when its own collect step succeeded. Any lookup problem
+    returns None, so the miss stays an error.
+    """
+    repo, own = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
+    if not repo or not own or not session or not os.environ.get("GH_TOKEN"):
+        return None
+    zone = ZoneInfo("America/New_York" if window.startswith("US-") else "Asia/Seoul")
+    try:
+        workflow = _gh_value(gh(f"repos/{repo}/actions/runs/{own}"), "workflow_id")
+        runs = gh(f"repos/{repo}/actions/workflows/{workflow}/runs?per_page=60&status=success").get("workflow_runs", [])
+        for run in runs:
+            words = (run.get("display_title") or "").split()
+            created = datetime.fromisoformat(run.get("created_at", "").replace("Z", "+00:00"))
+            if (str(run.get("id")) == str(own) or run.get("conclusion") != "success" or len(words) < 3
+                    or words[2] != window or created.astimezone(zone).date().isoformat() != session):
+                continue
+            jobs = gh(f"repos/{repo}/actions/runs/{run['id']}/jobs").get("jobs", [])
+            if any(step.get("name", "").startswith("Collect") and step.get("conclusion") == "success"
+                   for job in jobs for step in job.get("steps", [])):
+                return run["id"]
+    except Exception as exc:
+        print(f"::warning::Could not check other runs for {window} {session}: {type(exc).__name__}")
+    return None
+
+
+def _gh_value(body, key):
+    value = body.get(key)
+    if value is None:
+        raise KeyError(key)
+    return value
+
+
+def missed_window(window: str, records, covered=covered_by_other_run) -> str | None:
+    """The error to raise for a missed window, or None.
+
+    A window that "already started" on a market holiday (Christmas, Lunar New Year, ...)
+    missed nothing: there was no session to collect. Neither did a late run whose window
+    another run of the same workflow already collected (the watchdog's recovery, or an
+    on-time run). Only a missed trading session that nothing collected, or one whose
+    calendar or runs cannot be read, stays an error.
+    """
+    for row in records:
+        if row.get("eligible") is False and row.get("reason") == "collection_window_already_started":
+            session = row.get("session", "")
+            if exchange_session(window, session) is False:
+                print(f"::notice::{window} {session}: market holiday, no collection needed.")
+                return None
+            other = covered(window, session)
+            if other:
+                print(f"::notice::{window} {session}: started late, but run {other} already collected "
+                      "this window; nothing was missed.")
+                return None
+            return "Trading window missed; collector and Telegram were not run."
+    return None
 
 
 def fresh_ready(window: str, now: datetime, created: datetime) -> bool:
@@ -93,10 +196,17 @@ def run(window: str, phase: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("window", choices=WINDOWS)
-    parser.add_argument("phase", choices=("prep", "collect", "fresh"))
+    parser.add_argument("phase", choices=("prep", "collect", "fresh", "missed"))
     parser.add_argument("created", nargs="?")
     args = parser.parse_args()
-    if args.phase == "fresh":
+    if args.phase == "missed":
+        records = [json.loads(p.read_text()) for p in
+                   (Path(f"{args.window}-launch-{phase}.json") for phase in ("prep", "collect")) if p.exists()]
+        error = missed_window(args.window, records)
+        if error:
+            print(f"::error::{error}")
+            raise SystemExit(1)
+    elif args.phase == "fresh":
         if args.created is None or args.window not in FRESH_WINDOWS or not fresh_ready(
             args.window,
             datetime.now(ZoneInfo("UTC")),

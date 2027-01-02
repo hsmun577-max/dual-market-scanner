@@ -13,6 +13,20 @@ HEADING = '[하락장 관찰 후보] · 매수 신호 아님'
 MARKET_LABELS = {'KR': '국내', 'US': '미국'}
 # 블록 전체에 한 번만 붙는 안내. 계획 한 건마다 반복하지 않는다(2026-11-25 지시).
 NOTE = '※ 지수 20일선 아래에서 상대강도가 높은 종목'
+# `[하락장 관찰 후보]`는 지수 20일선 아래에서 게이트(추세 확인·점수·손익비·시장 방향
+# 라우팅) 때문에 계획이 보류된 이름만 싣는다. 유동성·최소가격·과열·붕괴·리스크 공시·
+# 자료 결측처럼 안전 필터에서 먼저 탈락한 이름은 게이트 보류가 아니므로 제외한다
+# (2026-12-31, PR #199 검토 P2-4: 001080.KS가 insufficient_liquidity·overheated인데도
+# 이 블록에 실렸다).
+GATE_HOLD_STATUSES = frozenset({
+    'composite_score_below_policy',
+    'unconfirmed_uptrend',
+    'weak_relative_trend',
+    'unconfirmed_demand',
+    'insufficient_demand_expansion',
+    'insufficient_expected_reward',
+    'strategy_market_mismatch',
+})
 
 
 def _number(value):
@@ -33,6 +47,22 @@ def qualifies(row):
     volume = values.get('volume_ratio')
     return (_number(relative) and _number(volume)
             and relative >= MIN_RELATIVE_STRENGTH and volume >= MIN_VOLUME_RATIO)
+
+
+def gate_held(row, status=None):
+    """게이트가 막은 이름인가 — 유동성·과열 같은 안전 필터 탈락이 아닌가.
+
+    `status`는 `preopen_decision`(판정 사유)이다. 게이트 보류 사유에 없거나 지표가
+    과열·붕괴 상태면 관찰 후보로 올리지 않는다.
+    """
+    if not isinstance(row, dict):
+        return False
+    values = row.get('indicators') or {}
+    if values.get('overheated') or values.get('breakdown'):
+        return False
+    if status is None:
+        status = row.get('preopen_decision')
+    return status in GATE_HOLD_STATUSES
 
 
 def observation(row):
@@ -130,11 +160,14 @@ def format_block(items, market=None):
     if not groups:
         return []
     lines = [HEADING]
+    from market_labels import section, tag
     for name in sorted(groups):
         rows = groups[name]
-        if market is None and len(groups) > 1:
-            lines.append(f"[{MARKET_LABELS.get(name, name)}]")
-        lines.extend(format_line(item) for item in rows[:MAX_PER_MARKET])
+        mixed = market is None and len(groups) > 1
+        if mixed:
+            lines.append(section(name))
+        prefix = (tag(name) + " ") if mixed and tag(name) else ""
+        lines.extend(format_line(item).replace("• ", f"• {prefix}", 1) for item in rows[:MAX_PER_MARKET])
         if len(rows) > MAX_PER_MARKET:
             lines.append(f"   외 {len(rows) - MAX_PER_MARKET}건 (분석자료 참고)")
     lines.append(NOTE)

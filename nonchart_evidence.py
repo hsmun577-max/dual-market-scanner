@@ -443,7 +443,7 @@ def supply_lead_pool(report, market="KR"):
             continue
         (quiet if reason else rows).append(row)
     # Preserve existing research priority; only spend remaining budget on quiet
-    # prior sessions whose measured 20-day average still meets the 40억 floor.
+    # prior sessions whose measured 20-day average still meets the 37억 floor.
     return rows + sorted(quiet, key=lambda row: (
         -row["indicators"]["average_turnover_20d"], row["symbol"]))
 
@@ -601,10 +601,12 @@ def format_block(watch, market=None):
     lines = [HEADING]
     markets = {item.get("market") for item in items}
     if len(markets) > 1 and market is None:
+        from market_labels import section, tag
         for name in sorted(markets):
             rows = [item for item in items if item.get("market") == name]
-            lines.append(f"[{MARKET_LABELS.get(name, name)}]")
-            lines.extend(format_line(item) for item in rows[:MAX_PER_MARKET])
+            lines.append(section(name))
+            prefix = (tag(name) + " ") if tag(name) else ""
+            lines.extend(format_line(item).replace("• ", f"• {prefix}", 1) for item in rows[:MAX_PER_MARKET])
             if len(rows) > MAX_PER_MARKET:
                 lines.append(f"   외 {len(rows) - MAX_PER_MARKET}건 (분석자료 참고)")
     else:

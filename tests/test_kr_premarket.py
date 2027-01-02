@@ -300,7 +300,7 @@ class MessageBlockTests(unittest.TestCase):
 
     def test_block_heading_lines_and_no_buy_language(self):
         lines = format_block(self.items(), 'nxt_premarket')
-        self.assertEqual(lines[0], HEADING)
+        self.assertEqual(lines[0], f'🇰🇷 국장 · NXT 프리마켓 · {HEADING}')
         self.assertIn('매수 신호 아님', lines[0])  # 부제 대신 머리줄 한 줄에
         self.assertTrue(lines[1].startswith('• 삼성전자 (005930) · NXT 장전 +6.4% (08:15)'))
         self.assertIn('촉매: 수주·M&A', lines[1])

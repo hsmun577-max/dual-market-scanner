@@ -55,7 +55,7 @@ def test_no_pinned_ticker_no_extra_slot_when_full(tmp_path):
     p.write_text(json.dumps({"results":[row("987654"),row("456789"),row("234567","2026-12-07")]}))
     assert set(early.select(p,PRIOR,["987654"],capacity=1))=={"987654"}
     assert set(early.select(p,PRIOR,["987654"],capacity=2))=={"987654","456789"}
-    illiquid=row();illiquid["indicators"]["average_turnover_20d"]=3_999_999_999
+    illiquid=row();illiquid["indicators"]["average_turnover_20d"]=3_699_999_999
     assert early.candidate(illiquid,PRIOR) is None
 
 

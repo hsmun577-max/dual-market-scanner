@@ -45,7 +45,7 @@ class DispatchLedger:
             db.execute("UPDATE attempts SET accepted=1 WHERE key=?", (key,))
 
 
-def check(now, *, repo, ledger, get_runs, dispatch, live, clock=None):
+def check(now, *, repo, ledger, get_runs, dispatch, live, clock=None, missed_launch=None):
     slots = [(file, field, market, target)
              for file, field, market, _title, target in today_slots(now)]
 
@@ -79,7 +79,7 @@ def check(now, *, repo, ledger, get_runs, dispatch, live, clock=None):
             ledger.confirm(key)
         return result
 
-    return audit(now, get_runs=get_runs, dispatch=dispatch_once, enabled=live)
+    return audit(now, get_runs=get_runs, dispatch=dispatch_once, enabled=live, clock=clock, missed_launch=missed_launch)
 
 
 def main():
@@ -94,7 +94,7 @@ def main():
     token = (Path(token_file).read_text() if token_file else os.environ.get("GH_TOKEN", "")).strip()
     if not token:
         parser.error("Provide a repo-scoped GitHub token through GH_TOKEN_FILE or GH_TOKEN.")
-    get, send = client(repo, token)
+    get, send, missed = client(repo, token)
     if args.verify:
         try:
             since = datetime.now(timezone.utc) - timedelta(hours=6)
@@ -112,7 +112,8 @@ def main():
         now = datetime.now(timezone.utc)
         try:
             rows = check(now, repo=repo, ledger=ledger, get_runs=get,
-                         dispatch=send, live=args.live, clock=lambda: datetime.now(timezone.utc))
+                         dispatch=send, live=args.live, clock=lambda: datetime.now(timezone.utc),
+                         missed_launch=missed)
             healthy = not any(row["reason"] == "github_api_unavailable" or
                               row.get("dispatch_run") == "previous_attempt_unconfirmed" for row in rows)
             message = {"checked_at": now.isoformat(), "dry_run": not args.live,

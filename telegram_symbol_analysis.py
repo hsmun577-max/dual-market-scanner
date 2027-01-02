@@ -23,6 +23,7 @@ from candidate_selection import is_inverse
 from company_forecast import build_company_forecast
 from execution_quotes import execution_quote
 from issuer_consensus import consensus_for
+from entry_policy import MIN_NET_REWARD_RISK
 from nonchart_evidence import attach_candidate_evidence
 from preopen_signals import evaluate_preopen, next_session
 from research_asset import is_fund
@@ -260,7 +261,8 @@ def render(row, at, entry=None, reason=None):
         title = "🟡 매수 대기"
 
     code = symbol.split(".")[0] if market == "KR" else symbol
-    lines = [f"{title} | {name} ({code})"]
+    from market_labels import badge
+    lines = [f"{badge(market)} · {title} | {name} ({code})"]
     if ready:
         levels = [f"진입 확인가 {indicative}"]
         for key, label in (("take_profit_price", "목표가"), ("stop_price", "손절가")):
@@ -301,6 +303,33 @@ def render(row, at, entry=None, reason=None):
     if reason and not ready:
         label = DECISION_LABELS.get(reason) or HOLD_REASON_LABELS.get(reason) or "매수 조건 재확인 필요"
         lines.append(f"대기 이유: {label}")
+    # An absent plan must explain its price economics without calling a study a buy band.
+    diag = entry.get("reward_diagnostics") or row.get("reward_diagnostics") or {}
+    if not ready and diag.get("mode") == "comparison_only" and (not plan or reason == "insufficient_expected_reward"):
+        support, resistance = price(diag.get("support")), price(diag.get("resistance"))
+        if support and resistance:
+            lines.append(f"일봉 지지 {support} · 저항 {resistance}")
+        current = next((r for r in diag.get("alternatives", ()) if
+                        r.get("minimum_ratio") == MIN_NET_REWARD_RISK), {})
+        target = price(diag.get("base_scenario"))
+        cap = price(current.get("scenario_cap"))
+        if target:
+            lines.append(f"5일 분석 시나리오 {target} (예상 확정가 아님)")
+        if cap:
+            basis = "현재 호가 비용" if diag.get("reference_basis") == "actual_ask" else "종가·최소 비용"
+            lines.append(f"손익비상 이론 상한 {cap} ({basis}, 매수 계획 아님)")
+        elif target:
+            lines.append("기본 익절·비용 조건에서 손익비 상한 산출 불가")
+        if support and resistance and current.get("structural_band_exists"):
+            ceiling = price(current.get("structural_cap"))
+            if ceiling:
+                lines.append(f"수학적 검토 가격대 {support} 초과~{ceiling} (진입 조건 별도)")
+        elif support and resistance:
+            lines.append("지지·저항과 손익비가 겹치는 가격대 없음")
+        elif not support or not resistance:
+            lines.append("검증된 일봉 지지·저항 부족으로 가격대 산출 보류")
+        if diag.get("net_reward_risk") is not None:
+            lines.append(f"기준가 순손익비 {diag['net_reward_risk']:.2f}:1 · 비용 {diag['cost_pct']:.2f}%")
     company = row.get("company_analysis") or {}
     if market == "KR" and not is_fund(row):
         if reason in {"analysis_incomplete", "analysis_stale_or_missing", "filings_unverified", "price_session_mismatch"}:

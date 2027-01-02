@@ -38,12 +38,66 @@ def attach_exit_watch(report, market, artifact_market=None):
         return []
 
 
+def record_scorecard(report, market, delivery, now=None):
+    """발송 성공 뒤 로컬 성적표 산출물(`scorecard-YYYY-MM-DD-<MARKET>.json`)만 남긴다.
+
+    실패는 print만 하고 None을 돌려준다 — 이미 확인된 발송 성공 상태를 망가뜨리지 않는다.
+    원격 브랜치 push는 여기서 하지 않는다(`pick_scorecard.SCORECARD_PUSH_DATA_BRANCH` opt-in).
+    """
+    if not isinstance(delivery,dict) or not delivery.get('sent'):
+        return None
+    try:
+        import pick_scorecard
+        captured=pick_scorecard.capture_local(report,market,now or datetime.now(timezone.utc))
+        print('SCORECARD='+json.dumps(captured,ensure_ascii=False),flush=True)
+        return captured
+    except Exception as exc:
+        print('Scorecard capture unavailable: '+type(exc).__name__,flush=True)
+        return None
+
+
 def skip_delivery(market, now, reason, window=None):
     snapshot = dict(window or {"market": market})
     snapshot.update(checked_at=now.isoformat(), sent=False, parts_sent=0,
                     suppressed_by_gate=True, reason=reason)
     dump("preopen-delivery.json", snapshot)
     print("PREOPEN_SKIPPED=" + reason, flush=True)
+
+
+def delivered_earlier(market, target, now, get=None):
+    """Id of a successful run for this market's window that ended before ``now``, else None.
+
+    GitHub often starts the scheduled runs hours late; the watchdog's recovery run then
+    delivers on time and the late scheduled run can only refuse a stale resend. That refusal
+    is not a failure when the delivery already happened. Any API problem keeps the failure.
+    """
+    import requests
+    repo, token = os.getenv("GITHUB_REPOSITORY"), os.getenv("GH_TOKEN")
+    if not repo or not token:
+        return None
+    # The plan's times carry the venue's offset (+09:00); GitHub's filter reads UTC.
+    since = (target - timedelta(hours=6)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        response = (get or requests.get)(
+            f"https://api.github.com/repos/{repo}/actions/workflows/preopen-delivery.yml/runs",
+            params={"branch": "main", "status": "success", "created": f">={since}", "per_page": 50},
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            timeout=15)
+        response.raise_for_status()
+        runs = response.json().get("workflow_runs") or []
+    except Exception:
+        return None
+    title = f"Preopening analysis Telegram {market}"
+    for run in runs:
+        name = (run.get("display_title") or "").strip()
+        if name in (title, title + " [recovery]") and run.get("conclusion") == "success":
+            try:
+                updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+            except (KeyError, ValueError):
+                continue
+            if updated <= now and updated >= target - timedelta(hours=6):
+                return run.get("id")
+    return None
 
 
 def wait_until(target, *, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep):
@@ -106,7 +160,13 @@ def main():
     # run, if it sent, held the shared workflow lock through the target.
     scheduled = os.getenv('GITHUB_EVENT_NAME') == 'schedule' or os.getenv('SCANNER_AUTO_RECOVERY') == 'true'
     if now>=deadline or (scheduled and now>=target):
-        skip_delivery(args.market, now, 'missed_delivery_window', window); return
+        skip_delivery(args.market, now, 'missed_delivery_window', window)
+        earlier = delivered_earlier(args.market, target, now)
+        if earlier:
+            print(f"::notice::{args.market} preopen analysis was already delivered by run {earlier}; "
+                  "this late scheduled run has nothing to resend.", flush=True)
+            return
+        raise SystemExit('Preopen delivery window missed; no stale resend')
     prepare_at=target-timedelta(minutes=30)
     while datetime.now(timezone.utc)<prepare_at:
         time.sleep(min(30,max(0,(prepare_at-datetime.now(timezone.utc)).total_seconds())))
@@ -140,11 +200,13 @@ def main():
         print('Theme sectors unavailable: '+type(exc).__name__,flush=True)
     # The full report also contains old selected names. They are not today's
     # evaluated names unless the current selection actually researches them.
+    from issuer_consensus import archived_us_consensus
+    prior_us_consensus = archived_us_consensus([report], datetime.now(timezone.utc))
     for row in report["results"]:
         for field in ("company_analysis", "company_analysis_at", "company_forecast",
                       "preopen_signal", "advance_signal", "preopen_decision"):
             row.pop(field, None)
-    scanner.prepare_selected_analysis(report)
+    scanner.prepare_selected_analysis(report, prior_us_consensus=prior_us_consensus)
     # 지수만 다시 읽는다. 스캔이 15:40에 돌아 지수 봉이 아직 없었으면(2026-11-30: 지수 11-26,
     # 종목 11-27) 장전 판정이 하루 전 국면으로 나간다. 분석 대상의 지표는 회사 분석 단계가 다시
     # 계산하므로, 그 뒤에 손다. 실패해도 스캔 값을 그대로 쓴다.
@@ -241,6 +303,8 @@ def main():
         dump("kr-watch-handoff.json", report["kr_watch_handoff"])
     # Persist state after Telegram acknowledgement, not just before the send attempt.
     dump('preopen-analysis.json',report,indent=None)
+    # 사후 성적표용 픽 기록(로컬 산출물만). 실패해도 발송 성공 상태는 그대로 둔다.
+    record_scorecard(report,market,delivery)
     result=dict(**window,checked_at=datetime.now(timezone.utc).isoformat(),
                 sent=bool(delivery.get('sent')),parts_sent=delivery.get('parts_sent',0),
                 suppressed_by_gate=bool(delivery.get('suppressed_by_gate')),
@@ -256,6 +320,8 @@ def main():
             asset_regime.save_state(prepared['asset_regime'])
         except (OSError,ValueError,TypeError):
             print('Asset regime state not saved',flush=True)
+    if not result['sent'] and result['reason'] in {'missed_delivery_window', 'configuration_not_set'}:
+        raise SystemExit('Preopen delivery not sent: ' + result['reason'])
     if result['reason'] == 'telegram_acceptance_unconfirmed':
         raise SystemExit('Telegram acceptance unconfirmed; no automatic resend')
 

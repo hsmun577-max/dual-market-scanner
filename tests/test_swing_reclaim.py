@@ -46,7 +46,7 @@ def test_rebounds_enter_watch_pool_before_long_average_is_reclaimed(tmp_path):
 
 
 @pytest.mark.parametrize('key,value', [
-    ('volume_ratio', .5), ('volume_ratio', float('nan')), ('average_turnover_20d', 3_999_999_999),
+    ('volume_ratio', .5), ('volume_ratio', float('nan')), ('average_turnover_20d', 3_699_999_999),
     ('breakdown',True), ('data_date','2026-11-27'), ('obv_rising',False),
 ])
 def test_missing_demand_risk_and_stale_bars_do_not_pass(key,value):

@@ -97,7 +97,8 @@ test("generated schedule has separate Monday reporting and collection cutoffs", 
   const nxt = reports.filter(r => r[2] === "NXT");
   assert.deepEqual(nxt.map(r => r[6]),
     [when("2026-12-13T22:38:00"), when("2026-12-13T22:48:00")]);
-  assert.equal(slotsFor(actual, when("2026-12-13T21:00:00")).length, 0);
+  assert.ok(slotsFor(actual, when("2026-12-13T21:00:00")).some(r => r[0] === "preopen-delivery.yml" && r[2] === "NXT"));
+  assert.equal(slotsFor(actual, when("2026-12-13T20:00:00")).length, 0);
   assert.equal(slotsFor(actual, when("2026-12-25T13:00:00")).length, 0); // XNYS holiday
 });
 

@@ -10,14 +10,45 @@ from supply_flow import number
 from theme_sectors import theme_membership
 from surge_continuation import GAIN_CAP as LEADER_GAIN_CAP
 
-SLOTS = 2
+# 2026-12-28 owner: one more theme slot (was 2).
+SLOTS = 3
+# A name already near the 30% daily limit is usually locked and cannot be bought that day; it
+# used to take a live slot (2026-12-07: 한국정보인증 +29.9% ahead of tradable peers). It is
+# skipped live and handed to the next morning's watch instead (2026-12-28 owner).
+LIMIT_LOCK_GAIN = 29.5
 
 CONTINUATION_SLOTS = 2
 
 
+def limit_close_watch(report, session):
+    """Basket members that closed at the daily limit on ``session``, most turnover first.
+
+    The live lane skips them because a locked name cannot be filled; the next morning is
+    the first chance to see whether the move continues. Same liquidity and risk gates.
+    """
+    membership = theme_membership('KR')
+    picks = []
+    for row in report.get('results', ()):
+        symbol = row.get('symbol')
+        if row.get('market') != 'KR' or symbol not in membership or row.get('nonchart_risk') or is_fund(row):
+            continue
+        v = row.get('indicators') or {}
+        move, price, volume = map(lambda k: number(v.get(k)), ('return_1d', 'price', 'volume'))
+        if (v.get('data_date') != session or v.get('breakdown') or move is None
+                or move * 100 < LIMIT_LOCK_GAIN or price is None or volume is None
+                or liquidity_rejection_reason(row, 'KR')):
+            continue
+        picks.append((-(price * volume), -move, symbol, row.get('name') or symbol, membership[symbol][0]))
+    return sorted(picks)
+
+
 def opening_watch(report, session):
-    """Previous completed session only; accept documented leading-theme members."""
+    """Previous completed session only; accept documented leading-theme members.
+
+    Names that closed at the daily limit come first, then leading-theme members.
+    """
     rows = {r['symbol']: r for r in report.get('results', ()) if r.get('market') == 'KR'}
+    limit_choices = limit_close_watch(report, session)
     choices = []
     for snapshot in report.get('theme_sectors') or ():
         if (snapshot.get('market') != 'KR' or snapshot.get('data_date') != session
@@ -43,7 +74,16 @@ def opening_watch(report, session):
                     continue
                 choices.append((-multiple, -move, symbol,
                                 row.get('name') or symbol, theme['name']))
-    return _take(choices, 'previous_theme')
+    selected = {}
+    for _, _, symbol, name, theme in [*limit_choices, *sorted(choices)]:
+        selected.setdefault(symbol.split('.')[0], dict(symbol=symbol, name=name, theme=theme,
+                                                       source='previous_theme'))
+        if len(selected) == SLOTS:
+            break
+    for _, _, symbol, _, _ in limit_choices:
+        if symbol.split('.')[0] in selected:
+            selected[symbol.split('.')[0]]['limit_close'] = True
+    return selected
 
 
 def rank_watch(ranks, *, fund_name):
@@ -68,7 +108,7 @@ def rank_watch(ranks, *, fund_name):
             peers.setdefault(theme, set()).add(symbol)
     picks = [(-turnover, -gain, symbol, name, theme)
              for symbol, (turnover, gain, name, themes) in venues.items()
-             if gain > LEADER_GAIN_CAP
+             if LEADER_GAIN_CAP < gain < LIMIT_LOCK_GAIN
              for theme in themes if len(peers[theme]) >= 2]
     return _take(picks, 'intraday_theme')
 

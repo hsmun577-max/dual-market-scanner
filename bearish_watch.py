@@ -86,8 +86,9 @@ def attach(report, previous_us_session):
 def format_block(row, market=None):
     if not row or market not in (None, "US"):
         return []
+    from market_labels import badge
     return [
-        "[미국 하락장 모의 관찰]",
+        f"{badge('US')} · [미국 하락장 모의 관찰]",
         f"• {row['name']} ({row['symbol']}) · 최근 5일 {row['return_5d']:+.1%}"
         f" · 지수 대비 {row['relative_strength_5d'] * 100:+.1f}%p"
         f" · 거래량 {row['volume_ratio']:.2f}배 · {row['reference_session']} 종가 기준",

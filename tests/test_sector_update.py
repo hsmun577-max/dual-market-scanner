@@ -70,7 +70,7 @@ class SectorAndRecoveryTests(unittest.TestCase):
                    return_pct=1.,market_excess_pct=.5)]
         text=format_notification('KRX',[('005930',2.,.1,10000.,10020.,9819.6,(10500.,'과거 저항'))],
                                  datetime(2026,11,18,9,15,tzinfo=KST),sectors=rows)
-        self.assertTrue(text.startswith('🟡 분석 결과'))
+        self.assertTrue(text.startswith('🇰🇷 국장 · KRX 정규장 · 🟡 분석 결과'))
         self.assertIn('오늘의 주요 섹터', text)
         self.assertGreater(text.index('반도체'),text.index('분석 결과'))
         self.assertNotIn('대표 ETF',text)

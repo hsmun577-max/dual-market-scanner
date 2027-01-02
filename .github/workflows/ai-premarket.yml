@@ -1,0 +1,138 @@
+name: AI pre-open paper picks (KR)
+# [모의] An additional, paper-only strategy beside the existing scanner, which it does not change.
+# Mornings (about 08:05 KST) send at most 3 picks marked [모의]; after the close the run fills them
+# at the open and follows the stop and sell rule; Friday evening sends a weekly summary with the AI
+# cost. After the close a second [모의] record follows domestic fund buying (fund_flow_paper.py,
+# no buy alert; a Friday weekly summary only). No orders are placed. AI keys are optional:
+# GEMINI_API_KEY (free tier) is tried first, ANTHROPIC_API_KEY only when the free call fails,
+# capped by vars.AI_MONTHLY_BUDGET_USD (default 10).
+# [시험 규칙] contract_dip.py sends a short list of stocks that filed a supply contract and closed
+# 0~10% higher, with a limit plan; the user trades them. vars.CONTRACT_DIP_ALERTS=false records only.
+on:
+  schedule:
+    - cron: '5 23 * * 0-4'    # 08:05 KST morning list
+    - cron: '35 23 * * 0-4'   # 08:35 KST backup; a sent morning is skipped
+    - cron: '40 7 * * 1-5'    # 16:40 KST after the close
+    - cron: '30 9 * * 1-5'    # 18:30 KST backup
+    - cron: '15 11 * * 1-5'   # 20:15 KST final KRX fund snapshot (paper only)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'morning, evening, replay, or check (tests KRX and the AI keys, sends nothing)'
+        required: true
+        default: evening
+      dates:
+        description: 'replay only: past session dates, comma separated (YYYY-MM-DD)'
+        required: false
+        default: ''
+      force:
+        description: 'morning only: send even after 09:00'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ai-premarket
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt "anthropic>=2.25,<3"
+      - name: Restore state and price history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The newest successful run that saved state (a replay run saves none).
+          runs=$(gh run list --workflow ai-premarket.yml --branch main --status success --limit 10 --json databaseId --jq '.[].databaseId') || true
+          for run in $runs; do
+            if gh run download "$run" --name ai-premarket-state --dir restore 2>/dev/null; then
+              [[ -f restore/ai-premarket-state.json ]] && cp restore/ai-premarket-state.json .
+              [[ -f restore/ai-premarket-panel.csv.gz ]] && cp restore/ai-premarket-panel.csv.gz .
+              [[ -f restore/fund-flow-state.json ]] && cp restore/fund-flow-state.json .
+              [[ -f restore/fund-flow-panel.csv.gz ]] && cp restore/fund-flow-panel.csv.gz .
+              [[ -f restore/fund-flow-final-price-panel.csv.gz ]] && cp restore/fund-flow-final-price-panel.csv.gz .
+              [[ -f restore/contract-dip-state.json ]] && cp restore/contract-dip-state.json .
+              break
+            fi
+          done
+          # First run: start from the seed history on its own branch instead of fetching 330 sessions.
+          if [[ ! -f ai-premarket-panel.csv.gz ]]; then
+            git fetch --depth 1 origin ai-premarket-seed && git show origin/ai-premarket-seed:ai-premarket-panel.csv.gz > ai-premarket-panel.csv.gz || rm -f ai-premarket-panel.csv.gz
+          fi
+          true
+      - name: Pick or settle
+        if: github.event.schedule != '15 11 * * 1-5'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_MONTHLY_BUDGET_USD: ${{ vars.AI_MONTHLY_BUDGET_USD || '10' }}
+          MODE: ${{ inputs.mode }}
+          SCHEDULE: ${{ github.event.schedule }}
+          DATES: ${{ inputs.dates }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [[ -z "$MODE" ]]; then
+            # By the cron that fired, not the clock: scheduled runs often start hours late, and a
+            # 16:40 run that starts after midnight must still settle the evening, not send a morning.
+            case "$SCHEDULE" in
+              "40 7 * * 1-5"|"30 9 * * 1-5") MODE=evening ;;
+              *) MODE=morning ;;
+            esac
+          fi
+          extra=()
+          [[ "$FORCE" == "true" ]] && extra+=(--force)
+          [[ "$MODE" == "replay" ]] && extra+=(--dates "$DATES")
+          python ai_premarket.py --mode "$MODE" "${extra[@]}"
+          # A late evening run that lands after midnight but before 09:00 also sends that morning's
+          # list (once per session; the morning run skips a list already sent).
+          if [[ -z "${{ inputs.mode }}" && "$MODE" == "evening" ]] && (( 10#$(TZ=Asia/Seoul date +%H) < 9 )); then
+            python ai_premarket.py --mode morning || true
+          fi
+      - name: "[모의] Domestic fund buying record (after the close; no buy alert)"
+        if: always() && (inputs.mode == '' || inputs.mode == 'evening')
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python fund_flow_paper.py
+      - name: "[시험 규칙] Supply-contract dip candidates (Telegram list; the user trades)"
+        if: always() && (inputs.mode == '' || inputs.mode == 'evening')
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          CONTRACT_DIP_ALERTS: ${{ vars.CONTRACT_DIP_ALERTS || 'true' }}
+        run: python contract_dip.py
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode != 'replay' && inputs.mode != 'check'
+        with:
+          name: ai-premarket-state
+          path: |
+            ai-premarket-state.json
+            ai-premarket-panel.csv.gz
+            fund-flow-state.json
+            fund-flow-panel.csv.gz
+            fund-flow-final-price-panel.csv.gz
+            contract-dip-state.json
+          if-no-files-found: ignore
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'replay'
+        with:
+          name: ai-premarket-replay
+          path: ai-premarket-replay.json
+          if-no-files-found: ignore
+          retention-days: 30

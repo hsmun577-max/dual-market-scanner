@@ -9,7 +9,10 @@ import math
 
 import requests
 
+from candidate_selection import MIN_AVERAGE_TURNOVER
+
 KST = ZoneInfo("Asia/Seoul")
+FLOOR_KR = MIN_AVERAGE_TURNOVER["KR"]   # the scanner's domestic 20-day average turnover floor (37억)
 SPAN = timedelta(minutes=20)
 MIN_BASELINE = 3
 MAX_NAMES = 12
@@ -105,7 +108,7 @@ def rank(client):
 
 
 def daily_reference(client, code, expected):
-    """KIS completed daily candles, with the same 40억 liquidity floor."""
+    """KIS completed daily candles, with the same 37억 liquidity floor."""
     body = client.get_body("/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
            "FHKST03010100", dict(FID_COND_MRKT_DIV_CODE="J",FID_INPUT_ISCD=code,
            FID_INPUT_DATE_1=expected[0],FID_INPUT_DATE_2=expected[-1],
@@ -133,7 +136,7 @@ def prepare(client, universe, cut, days, expected, deadline, clock):
             references[code] = daily_reference(client,code,expected)
         except ERRORS:
             references[code] = None
-        if not references[code] or references[code][1] < 4_000_000_000:
+        if not references[code] or references[code][1] < FLOOR_KR:
             continue
         vols = []
         for day in days:
@@ -197,7 +200,7 @@ def run(path, *, clock=lambda: datetime.now(KST), wait=None):
             break
         name = names[code]
         ref = references.get(code)
-        if ref is None or ref[1] < 4_000_000_000:
+        if ref is None or ref[1] < FLOOR_KR:
             report["results"].append(dict(symbol=name["symbol"],observed_at=clock().isoformat(),
                 status="daily_reference_unverified" if ref is None else "turnover_below_floor"))
             continue

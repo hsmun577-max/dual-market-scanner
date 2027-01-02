@@ -9,6 +9,7 @@ import requests
 
 from scanner import brief_preopen_message
 from telegram_text import split_telegram_text
+from market_labels import MIXED_BADGE, section, strip_header
 
 
 def render(report, at, started):
@@ -20,7 +21,9 @@ def render(report, at, started):
     failed = report['failed']
     if successful <= 0 or attempted != successful + failed:
         raise ValueError('Full scan coverage is unavailable')
-    parts = [f"전체 스캔 재실행 · {at.astimezone(ZoneInfo('Asia/Seoul')):%m/%d %H:%M} 한국시간",
+    # 두 시장이 한 메시지에 실리는 유일한 통합 스캔 요약 — 맨 위에 두 시장 배지를 달고
+    # 시장별 섹션을 같은 배지로 나눈다(2026-12-31).
+    parts = [f"{MIXED_BADGE} · 전체 스캔 재실행 · {at.astimezone(ZoneInfo('Asia/Seoul')):%m/%d %H:%M} 한국시간",
              f"시도 {attempted:,} · 시세 확보 {successful:,} · 미확보 {failed:,}",
              "완료된 일봉 기준입니다. 전 종목 실시간 확인이나 체결 결과가 아닙니다."]
     results = report['results']
@@ -30,8 +33,10 @@ def render(report, at, started):
         latest = max((day for day in dates if day), default=None)
         scoped = {**report, 'results': rows,
                   'buy_evaluation': (report.get('buy_evaluation_by_market') or {}).get(market, {})}
-        parts.append(f"[{label}] 시세 확보 {len(rows):,}종목 · 최신 일봉 {latest or '미확인'}")
-        parts.append(brief_preopen_message(scoped, market).replace("장전 ·", "일봉 기준 ·", 1))
+        parts.append(section(market))
+        parts.append(f"시세 확보 {len(rows):,}종목 · 최신 일봉 {latest or '미확인'}")
+        brief = brief_preopen_message(scoped, market, venue=None).replace("장전 ·", "일봉 기준 ·", 1)
+        parts.append(strip_header(brief))
     return '\n\n'.join(parts)
 
 

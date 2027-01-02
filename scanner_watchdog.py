@@ -12,6 +12,9 @@ SEOUL = ZoneInfo("Asia/Seoul")
 NY = ZoneInfo("America/New_York")
 QUEUE_AGE = timedelta(minutes=22)
 CHECK_LEAD = timedelta(minutes=85)
+# Start preopen backup early enough to survive a missing cron wake without moving
+# its actual delivery time. The preopen runner waits until target - 30 minutes.
+PREOPEN_CHECK_LEAD = timedelta(minutes=150)
 WITHHOLD_AFTER = timedelta(minutes=12)
 # Independent new regular-session windows after a scheduled collection is missed.
 FRESH_AFTER = timedelta(minutes=15)
@@ -46,10 +49,19 @@ def today_slots(now):
         cal = exchange.get_calendar("XKRX" if market in KR else "XNYS")
         if not cal.is_session(wall.date().isoformat()):
             continue
+        target = wall.replace(hour=hour,minute=minute,second=0,microsecond=0)
         if cal.session_open(wall.date().isoformat()).tz_convert(zone).time().isoformat() != (
                 "09:00:00" if market in KR else "09:30:00"):
-            continue
-        target = wall.replace(hour=hour,minute=minute,second=0,microsecond=0)
+            # A late KRX open (10:00 on the year's first session) moves the KRX windows with
+            # it, as the collector does; other changed-open days stay skipped.
+            from scanner_launch import LATE_OPEN_WINDOWS, late_open_delay
+            delay = late_open_delay(wall.date()) if market in KR else timedelta(0)
+            if market == "KRX-afternoon" and delay > timedelta(0):
+                pass
+            elif market in LATE_OPEN_WINDOWS and delay > timedelta(0):
+                target += delay
+            else:
+                continue
         if target+timedelta(minutes=45) >= cal.session_close(wall.date().isoformat()).to_pydatetime():
             continue
         if market in KR:
@@ -85,8 +97,17 @@ def observed_runs(rows, title, now, target, lookback=timedelta(hours=5)):
         yield row,created,name.endswith(" [recovery]")
 
 
-def decision(rows, title, now, target):
-    if not target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER:
+def recovery_lead(file, market):
+    """Use the actual collector's safe prep lead, not one short global window."""
+    if file == "preopen-delivery.yml":
+        return PREOPEN_CHECK_LEAD
+    if file in FRESH_FILES and market in WINDOWS:
+        return max(CHECK_LEAD, timedelta(minutes=WINDOWS[market][2]))
+    return CHECK_LEAD
+
+
+def decision(rows, title, now, target, *, lead=CHECK_LEAD):
+    if not target-lead <= now <= target-WITHHOLD_AFTER:
         return "outside_recovery_window"
     candidates=list(observed_runs(rows,title,now,target))
     if any(row.get("status") in ACTIVE for row,_,_ in candidates):
@@ -154,7 +175,7 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_launch=None):
             fresh_after, fresh_until, lookback = FRESH_AFTER, FRESH_UNTIL, SCANNER_LOOKBACK
             fresh = target+fresh_after <= now <= target+fresh_until
         else:
-            scheduled = target-CHECK_LEAD <= now <= target-WITHHOLD_AFTER
+            scheduled = target-recovery_lead(file, market) <= now <= target-WITHHOLD_AFTER
             fresh_after, fresh_until = FRESH_WINDOWS.get(market, (FRESH_AFTER, FRESH_UNTIL))
             lookback = timedelta(hours=5)
             fresh = file in FRESH_FILES and market in FRESH_MARKETS and target+fresh_after <= now <= target+fresh_until
@@ -179,7 +200,7 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_launch=None):
                     else:
                         row["dispatch_run"]=dispatch(file,dispatch_inputs(file,key,market,True))
             else:
-                row["reason"]=decision(cache[file],title,now,target)
+                row["reason"]=decision(cache[file],title,now,target,lead=recovery_lead(file, market))
                 if row["reason"]=="recover_missing_or_failed_run" and enabled:
                     if (clock() if clock else now) > target-WITHHOLD_AFTER:
                         row["reason"]="cutoff_elapsed_during_check"
