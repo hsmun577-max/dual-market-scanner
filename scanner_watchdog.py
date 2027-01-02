@@ -35,7 +35,12 @@ SCANNER_SLOTS = (
     (9, 30, "scanner-09:30"),
     (15, 40, "scanner-15:40"),
 )
-FILES = ("kis-intraday.yml","kis-us-intraday.yml","preopen-delivery.yml",SCANNER_FILE)
+# The [모의] AI pre-open list (ai-premarket.yml) sends once around 08:05 KST. On 12/29 its
+# 08:05 and 08:35 crons started 5+ hours late and skipped as past 09:00, so nothing went out.
+AI_FILE = "ai-premarket.yml"
+AI_TITLE = "AI pre-open paper picks (KR)"
+AI_MORNING = (8, 5)
+FILES = ("kis-intraday.yml","kis-us-intraday.yml","preopen-delivery.yml",SCANNER_FILE,AI_FILE)
 
 
 def today_slots(now):
@@ -68,6 +73,11 @@ def today_slots(now):
             yield FILES[0], "market", market, "Korea intraday "+market, target
         else:
             yield FILES[1], "window", market, "US premarket "+market, target
+    kr_day = now.astimezone(SEOUL)
+    if exchange.get_calendar("XKRX").is_session(kr_day.date().isoformat()):
+        # Paper picks need only the previous session's data, so a late-open day still counts.
+        yield AI_FILE, "mode", "morning", AI_TITLE, kr_day.replace(
+            hour=AI_MORNING[0], minute=AI_MORNING[1], second=0, microsecond=0)
     for market in ("NXT","KRX","US_PRE","US"):
         row=plan(market,now)
         if row:
@@ -157,9 +167,25 @@ def fresh_regular_reason(rows, title, now, target, lookback=timedelta(hours=5), 
     return "recover_fresh_regular_session"
 
 
+def ai_morning_decision(rows, now, target, *, lead=CHECK_LEAD):
+    """Recover the morning list once; a sent morning is skipped by the run itself."""
+    if not target-lead <= now <= target-WITHHOLD_AFTER:
+        return "outside_recovery_window"
+    recent = list(observed_runs(rows, AI_TITLE, now, target))
+    if any(row.get("status") in ACTIVE | {"queued", "pending"} for row, _, _ in recent):
+        return "runner_active"
+    if any(row.get("event") == "workflow_dispatch" for row, _, _ in recent):
+        return "recovery_already_requested"
+    if any(row.get("event") == "schedule" and row.get("conclusion") == "success" for row, _, _ in recent):
+        return "morning_already_ran"
+    return "recover_missing_or_failed_run"
+
+
 def dispatch_inputs(file, key, market, fresh):
     if file == SCANNER_FILE:
         return {"mode": "full"}
+    if file == AI_FILE:
+        return {"mode": "morning"}
     if fresh:
         return {key: market, "requested_now": True}
     return {key: market, "automatic_recovery": True}
@@ -200,7 +226,8 @@ def audit(now, *, get_runs, dispatch, enabled, clock=None, missed_launch=None):
                     else:
                         row["dispatch_run"]=dispatch(file,dispatch_inputs(file,key,market,True))
             else:
-                row["reason"]=decision(cache[file],title,now,target,lead=recovery_lead(file, market))
+                row["reason"]=(ai_morning_decision(cache[file],now,target) if file == AI_FILE else
+                               decision(cache[file],title,now,target,lead=recovery_lead(file, market)))
                 if row["reason"]=="recover_missing_or_failed_run" and enabled:
                     if (clock() if clock else now) > target-WITHHOLD_AFTER:
                         row["reason"]="cutoff_elapsed_during_check"
