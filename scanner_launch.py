@@ -86,17 +86,70 @@ def exchange_session(window: str, day: str):
     return bool(exchange_calendars.get_calendar(venue).is_session(day))
 
 
-def missed_window(window: str, records) -> str | None:
+def _gh(path):
+    import subprocess
+    out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=30)
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip()[:200])
+    return json.loads(out.stdout)
+
+
+def covered_by_other_run(window: str, session: str, gh=_gh):
+    """Id of another successful run of this workflow that collected ``window`` for ``session``.
+
+    GitHub often starts a scheduled run hours late; by then the watchdog's recovery run (or an
+    earlier on-time run) has already collected the window and sent its alerts. Such a late run
+    missed nothing. A run counts only when its own collect step succeeded. Any lookup problem
+    returns None, so the miss stays an error.
+    """
+    repo, own = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
+    if not repo or not own or not session or not os.environ.get("GH_TOKEN"):
+        return None
+    zone = ZoneInfo("America/New_York" if window.startswith("US-") else "Asia/Seoul")
+    try:
+        workflow = _gh_value(gh(f"repos/{repo}/actions/runs/{own}"), "workflow_id")
+        runs = gh(f"repos/{repo}/actions/workflows/{workflow}/runs?per_page=60&status=success").get("workflow_runs", [])
+        for run in runs:
+            words = (run.get("display_title") or "").split()
+            created = datetime.fromisoformat(run.get("created_at", "").replace("Z", "+00:00"))
+            if (str(run.get("id")) == str(own) or run.get("conclusion") != "success" or len(words) < 3
+                    or words[2] != window or created.astimezone(zone).date().isoformat() != session):
+                continue
+            jobs = gh(f"repos/{repo}/actions/runs/{run['id']}/jobs").get("jobs", [])
+            if any(step.get("name", "").startswith("Collect") and step.get("conclusion") == "success"
+                   for job in jobs for step in job.get("steps", [])):
+                return run["id"]
+    except Exception as exc:
+        print(f"::warning::Could not check other runs for {window} {session}: {type(exc).__name__}")
+    return None
+
+
+def _gh_value(body, key):
+    value = body.get(key)
+    if value is None:
+        raise KeyError(key)
+    return value
+
+
+def missed_window(window: str, records, covered=covered_by_other_run) -> str | None:
     """The error to raise for a missed window, or None.
 
     A window that "already started" on a market holiday (Christmas, Lunar New Year, ...)
-    missed nothing: there was no session to collect. Only a missed trading session, or one
-    whose calendar cannot be read, stays an error.
+    missed nothing: there was no session to collect. Neither did a late run whose window
+    another run of the same workflow already collected (the watchdog's recovery, or an
+    on-time run). Only a missed trading session that nothing collected, or one whose
+    calendar or runs cannot be read, stays an error.
     """
     for row in records:
         if row.get("eligible") is False and row.get("reason") == "collection_window_already_started":
-            if exchange_session(window, row.get("session", "")) is False:
-                print(f"::notice::{window} {row.get('session')}: market holiday, no collection needed.")
+            session = row.get("session", "")
+            if exchange_session(window, session) is False:
+                print(f"::notice::{window} {session}: market holiday, no collection needed.")
+                return None
+            other = covered(window, session)
+            if other:
+                print(f"::notice::{window} {session}: started late, but run {other} already collected "
+                      "this window; nothing was missed.")
                 return None
             return "Trading window missed; collector and Telegram were not run."
     return None

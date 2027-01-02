@@ -148,3 +148,40 @@ def test_watchdog_keeps_late_open_krx_slots_shifted():
     assert slots["KRX-leaders"].strftime("%H:%M") == "11:05"
     assert slots["KRX-afternoon"].strftime("%H:%M") == "13:15"
     assert "NXT" not in slots
+
+
+def test_late_run_is_not_an_error_when_a_recovery_already_collected(monkeypatch, capsys):
+    """12/30: US-late/US-open crons started 4-5 hours late after the watchdog's recoveries had sent."""
+    from scanner_launch import covered_by_other_run, missed_window
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r"); monkeypatch.setenv("GITHUB_RUN_ID", "9")
+    monkeypatch.setenv("GH_TOKEN", "t")
+    runs = [dict(id=9, display_title="US premarket US-open", conclusion="failure", created_at="2026-12-30T18:26:17Z"),
+            dict(id=7, display_title="US premarket US-open [recovery]", conclusion="success", created_at="2026-12-30T13:01:10Z"),
+            dict(id=6, display_title="US premarket US-early [recovery]", conclusion="success", created_at="2026-12-30T06:06:10Z"),
+            dict(id=5, display_title="US premarket US-open", conclusion="success", created_at="2026-12-29T13:00:00Z")]
+    collected = {7: "success", 6: "success", 5: "success"}
+
+    def gh(path):
+        if path == "repos/o/r/actions/runs/9":
+            return {"workflow_id": 1}
+        if path.startswith("repos/o/r/actions/workflows/1/runs"):
+            return {"workflow_runs": runs}
+        run = int(path.split("/")[-2])
+        return {"jobs": [{"steps": [{"name": "Collect premarket data and notify", "conclusion": collected[run]}]}]}
+    assert covered_by_other_run("US-open", "2026-12-30", gh=gh) == 7
+    assert covered_by_other_run("US-late", "2026-12-30", gh=gh) is None       # nothing collected US-late
+    collected[7] = "skipped"
+    assert covered_by_other_run("US-open", "2026-12-30", gh=gh) is None       # its collect step did not run
+    missed = [{"eligible": False, "reason": "collection_window_already_started", "session": "2026-12-30"}]
+    assert missed_window("US-open", missed, covered=lambda w, s: 7) is None
+    assert "already collected" in capsys.readouterr().out
+    assert missed_window("US-open", missed, covered=lambda w, s: None).startswith("Trading window missed")
+    broken = lambda path: (_ for _ in ()).throw(RuntimeError("HTTP 403"))
+    assert covered_by_other_run("US-open", "2026-12-30", gh=broken) is None    # lookup fails: stays an error
+
+
+def test_covered_check_needs_the_workflow_token(monkeypatch):
+    from scanner_launch import covered_by_other_run
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r"); monkeypatch.setenv("GITHUB_RUN_ID", "9")
+    assert covered_by_other_run("US-open", "2026-12-30", gh=lambda p: 1 / 0) is None
