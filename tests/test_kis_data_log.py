@@ -79,9 +79,9 @@ def test_news_keeps_failures_as_status():
     def fetch(code, name, now):
         if code == "000660":
             raise TimeoutError("slow")
-        return {"news": [{"headline": "h"}]}
+        return {"status": "checked", "articles": [{"headline": "h"}], "attempts": [{"status": "checked", "count": 1}]}
     out = log.news_headlines(["005930", "000660", "111111"], names, at, fetch=fetch)
-    assert out["005930"] == {"status": "checked", "news": [{"headline": "h"}]}
+    assert out["005930"] == {"status": "checked", "news": [{"headline": "h"}], "attempts": [{"status": "checked", "count": 1}]}
     assert out["000660"]["status"] == "unavailable" and out["111111"] == {"status": "no_name"}
 
 
@@ -91,3 +91,17 @@ def test_after_phase_still_runs_late_the_same_evening():
     assert status == "ready" and [t.strftime("%H%M") for t in targets] == ["1610"]
     assert log.plan("after", at(23, 45)) == ("missed", [])
     assert log.plan("close", at(15, 50)) == ("missed", [])
+
+
+
+def test_news_distinguishes_provider_outage_from_verified_empty_and_invalid_schema():
+    at = datetime(2027, 1, 4, 16, 10, tzinfo=log.SEOUL)
+    rows = {
+        "005930": {"status": "unavailable", "articles": [], "attempts": [{"status": "unavailable", "http_status": 429}]},
+        "000660": {"status": "checked", "articles": [], "attempts": [{"status": "checked", "count": 0}]},
+        "035420": {"status": "checked", "news": []},
+    }
+    got = log.news_headlines(rows, {c: c for c in rows}, at, fetch=lambda c, n, a: rows[c])
+    assert got["005930"] == {"status": "unavailable", "attempts": rows["005930"]["attempts"]}
+    assert got["000660"] == {"status": "checked", "news": [], "attempts": rows["000660"]["attempts"]}
+    assert got["035420"] == {"status": "unavailable"}

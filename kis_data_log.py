@@ -134,8 +134,12 @@ def news_headlines(codes, names, at, fetch=None):
             continue
         try:
             result = fetch(code, name, at)
-            out[code] = {"status": "checked", "news": list(result.get("news") or [])[:20]} \
-                if isinstance(result, dict) else {"status": "unavailable"}
+            if isinstance(result, dict) and result.get("status") == "checked" and isinstance(result.get("articles"), list):
+                out[code] = {"status": "checked", "news": result["articles"][:20]}
+            else:
+                out[code] = {"status": "unavailable"}
+            if isinstance(result, dict) and isinstance(result.get("attempts"), list):
+                out[code]["attempts"] = result["attempts"]
         except Exception as error:
             out[code] = {"status": "unavailable", "error": type(error).__name__}
     return out
